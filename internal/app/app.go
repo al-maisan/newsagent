@@ -7,13 +7,18 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/al-maisan/newsagent/internal/llm"
 	"github.com/al-maisan/newsagent/internal/store"
 	"github.com/al-maisan/newsagent/internal/telegram"
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 )
 
 // Source is one named item fetcher. Fetch may also return a commit func that
@@ -475,9 +480,9 @@ func (a *App) renderUrgent(it store.Item) string {
 	if it.Mention {
 		icon = "💬"
 	}
-	b.WriteString(icon + " <b>" + esc(it.Title) + "</b>\n")
+	b.WriteString(icon + " <b>" + plain(it.Title) + "</b>\n")
 	if it.Summary != "" {
-		b.WriteString(esc(it.Summary) + "\n")
+		b.WriteString(plain(it.Summary) + "\n")
 	}
 	b.WriteString(a.links(it))
 	return b.String()
@@ -504,7 +509,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 		if len(lines) == 0 {
 			return
 		}
-		b.WriteString("\n<b>" + esc(clip(strings.TrimSpace(heading), 60)) + "</b>\n")
+		b.WriteString("\n<b>" + plain(clip(strings.TrimSpace(heading), 60)) + "</b>\n")
 		for _, l := range lines {
 			start := b.Len()
 			b.WriteString(l.text)
@@ -535,7 +540,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 					ids = append(ids, id)
 				}
 			}
-			lines = append(lines, line{"• " + esc(clip(text, maxEntryRunes)) + " " + strings.Join(refs, " "), shown})
+			lines = append(lines, line{"• " + plain(clip(text, maxEntryRunes)) + " " + strings.Join(refs, " "), shown})
 		}
 		block(s.Heading, lines)
 	}
@@ -543,7 +548,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 	var missed []line
 	for _, it := range items {
 		if it.Priority == store.PriorityDigest && !used[it.ID] {
-			missed = append(missed, line{"• " + esc(clip(it.Title, 200)) + " " + a.links(it), []int64{it.ID}})
+			missed = append(missed, line{"• " + plain(clip(it.Title, 200)) + " " + a.links(it), []int64{it.ID}})
 			ids = append(ids, it.ID)
 		}
 	}
@@ -565,6 +570,50 @@ func (a *App) links(it store.Item) string {
 }
 
 func esc(s string) string { return html.EscapeString(s) }
+
+// plain escapes fetched or model-written text (titles, summaries, digest
+// entries) and defangs URLs in it, so Telegram doesn't turn them into links.
+func plain(s string) string { return esc(defang(s)) }
+
+var (
+	// schemeHost matches "://" and the host after it.
+	schemeHost = regexp.MustCompile(`://[^\s/?#]*`)
+	// hostLike matches dotted names such as evil.com or 1.2.3.4.
+	hostLike = regexp.MustCompile(`[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+`)
+)
+
+// defang breaks URLs and names Telegram would link: "://" and the dots of the
+// host after it always ("https://x.example" -> "https[:]//x[.]example"), other
+// dotted names if linkable. "Node.js", "e.g." or "v1.2" stay as they are.
+func defang(s string) string {
+	s = schemeHost.ReplaceAllStringFunc(s, func(h string) string {
+		return "[:]//" + strings.ReplaceAll(h[3:], ".", "[.]")
+	})
+	return hostLike.ReplaceAllStringFunc(s, func(h string) string {
+		if !linkable(h) {
+			return h
+		}
+		return strings.ReplaceAll(h, ".", "[.]")
+	})
+}
+
+// linkable reports whether h is an IPv4 address or ends in an ICANN
+// top-level domain. Names that fail IDNA conversion count as linkable.
+func linkable(h string) bool {
+	if a, err := netip.ParseAddr(h); err == nil && a.Is4() {
+		return true
+	}
+	tld := strings.ToLower(h[strings.LastIndexByte(h, '.')+1:])
+	if len([]rune(tld)) < 2 || strings.ContainsFunc(tld, func(r rune) bool { return !unicode.IsLetter(r) }) {
+		return false
+	}
+	ascii, err := idna.ToASCII(tld)
+	if err != nil {
+		return true
+	}
+	_, icann := publicsuffix.PublicSuffix(ascii)
+	return icann
+}
 
 func clip(s string, n int) string {
 	r := []rune(s)
