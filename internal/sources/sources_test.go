@@ -225,19 +225,21 @@ func TestXFetchMentionsAndAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 2 || items[0].Priority != store.PriorityPing || items[1].Priority != store.PriorityDigest {
+	if len(items) != 2 || items[0].Priority != store.PriorityDigest || items[0].Mention ||
+		items[1].Priority != "" || !items[1].Mention {
 		t.Fatalf("bad items %+v", items)
 	}
-	// The account feed's author comes from the config; the mention's author
-	// lookup fails here (500), and the billed post is kept with an id link.
-	if items[1].URL != "https://x.com/esrtweet/status/200" || items[0].URL != "https://x.com/i/web/status/100" || items[0].Author != "" {
+	// The account feed is read first; its author comes from the config. The
+	// mention's author lookup fails here (500), and the billed post is kept
+	// with an id link.
+	if items[0].URL != "https://x.com/esrtweet/status/200" || items[1].URL != "https://x.com/i/web/status/100" || items[1].Author != "" {
 		t.Fatalf("bad authors %+v", items)
 	}
 	if strings.Contains(strings.Join(calls, "\n"), "ids=7") {
 		t.Fatalf("account author looked up: %q", calls)
 	}
-	if !strings.Contains(calls[1], "start_time=2026-11-23T10") {
-		t.Fatalf("first read must start 24h back: %q", calls[1])
+	if !strings.Contains(calls[2], "start_time=2026-11-23T10") {
+		t.Fatalf("first account read must start 24h back: %q", calls[2])
 	}
 	if kv[kvXSince+"mentions"] != "100" || kv[kvXSince+"7"] != "200" || kv[kvXUID+"esrtweet"] != "7" || kv[kvXReads+"2026-11-24"] != "2" {
 		t.Fatalf("state not saved: %v", kv)

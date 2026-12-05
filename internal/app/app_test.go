@@ -223,7 +223,7 @@ func TestMentionNeedsScore(t *testing.T) {
 				duplicates: map[string]bool{title: tc.dup},
 			}
 			it := item("1", title)
-			it.Priority = store.PriorityPing
+			it.Mention = true
 			a, sent := newApp(t, m, []store.Item{it})
 			if err := a.Poll(context.Background()); err != nil {
 				t.Fatal(err)
@@ -238,6 +238,56 @@ func TestMentionNeedsScore(t *testing.T) {
 				t.Fatalf("mention not pinged: %q", *sent)
 			}
 		})
+	}
+}
+
+func TestMentionAtDigestScore(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"@fan: hi": 7}}
+	it := item("1", "@fan: hi")
+	it.Mention = true
+	a, sent := newApp(t, m, []store.Item{it})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("mention pinged at digest score: %q", *sent)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], `href="https://e.com/1"`) {
+		t.Fatalf("mention missing from digest: %q", *sent)
+	}
+}
+
+func TestMentionSkipNotPinged(t *testing.T) {
+	m := &fakeModel{skip: map[string]bool{"@fan: hi": true}}
+	it := item("1", "@fan: hi")
+	it.Mention = true
+	a, sent := newApp(t, m, []store.Item{it})
+	for range store.MaxScoreAttempts + 1 {
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("skipped mention pinged: %q", *sent)
+	}
+	if m.scoreCall != store.MaxScoreAttempts {
+		t.Fatalf("want %d scoring attempts, got %d", store.MaxScoreAttempts, m.scoreCall)
+	}
+}
+
+func TestMentionScoreErrorNotPinged(t *testing.T) {
+	m := &fakeModel{scoreErr: errors.New("bad request")}
+	it := item("1", "@fan: hi")
+	it.Mention = true
+	a, sent := newApp(t, m, []store.Item{it})
+	if err := a.Poll(context.Background()); err == nil {
+		t.Fatal("want scoring error")
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("unscored mention pinged: %q", *sent)
 	}
 }
 

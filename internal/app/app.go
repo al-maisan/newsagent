@@ -127,6 +127,9 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		scores, err := a.Model.Score(ctx, items, reported)
 		a.usageLimitAlarm(ctx, err)
 		if err != nil {
+			if n := countMentions(items); n > 0 {
+				slog.Warn("mentions left unscored", "count", n, "err", err)
+			}
 			if llm.IsTransient(err) {
 				// Counted separately, with a higher cap, so a batch that
 				// always fails "transiently" can't block newer items forever.
@@ -149,6 +152,13 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			return fmt.Errorf("save scores: %w", err)
 		}
 		slog.Info("scored", "items", len(items), "scored", len(scores))
+		scored := make(map[int64]bool, len(scores))
+		for _, sc := range scores {
+			scored[sc.ID] = true
+		}
+		if n := countUnscoredMentions(items, scored); n > 0 {
+			slog.Warn("mentions not scored, not pinged", "count", n)
+		}
 		// Items the model skipped would come back first in the next batch;
 		// leave them for the next poll instead of using up their attempts now.
 		if len(items) < scoreBatch || len(scores) < len(items) {
@@ -276,6 +286,26 @@ func countPriority(items []store.Item, p string) int {
 	return n
 }
 
+func countMentions(items []store.Item) int {
+	n := 0
+	for _, it := range items {
+		if it.Mention {
+			n++
+		}
+	}
+	return n
+}
+
+func countUnscoredMentions(items []store.Item, scored map[int64]bool) int {
+	n := 0
+	for _, it := range items {
+		if it.Mention && !scored[it.ID] {
+			n++
+		}
+	}
+	return n
+}
+
 // delivered drops the ids whose link shows up only in rejected parts: those
 // items never reached the reader and stay pending for the next digest.
 func delivered(ids []int64, items []store.Item, sent, rejected []string) []int64 {
@@ -357,7 +387,7 @@ func (a *App) Clear(ctx context.Context, key string) {
 func (a *App) renderUrgent(it store.Item) string {
 	var b strings.Builder
 	icon := "⚡"
-	if it.Priority == store.PriorityPing {
+	if it.Mention {
 		icon = "💬"
 	}
 	b.WriteString(icon + " <b>" + esc(it.Title) + "</b>\n")

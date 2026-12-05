@@ -41,10 +41,10 @@ const (
 	alarmRepeat    = 6 * time.Hour
 )
 
-// X reads, in this order: mentions of the authenticated user, new posts of
-// selected accounts, and the home timeline. X bills per post read, so reads
+// X reads, in this order: new posts of selected accounts, mentions of the
+// authenticated user, and the home timeline. X bills per post read, so reads
 // are capped per request and per UTC day; the order decides what gets the
-// budget first.
+// budget first. Only selected accounts are guaranteed to reach the digest.
 type X struct {
 	Client         *http.Client
 	BaseURL        string
@@ -167,17 +167,14 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, erro
 	var items []store.Item
 	var errs []error
 	// author: the feed's only author if known (x.accounts), else "".
-	read := func(name, path, sinceKey, priority, author string, excludeReplies bool) {
-		got, err := x.read(ctx, kv, b, now, path, sinceKey, priority, author, excludeReplies)
+	read := func(name, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) {
+		got, err := x.read(ctx, kv, b, now, path, sinceKey, mention, priority, author, excludeReplies)
 		if err != nil {
 			slog.Warn("x read failed", "feed", name, "err", err)
 			errs = append(errs, fmt.Errorf("x %s: %w", name, err))
 			return
 		}
 		items = append(items, got...)
-	}
-	if x.Mentions {
-		read("mentions", "/users/"+uid+"/mentions", kvXSince+"mentions", store.PriorityPing, "", false)
 	}
 	if len(x.Accounts) > 0 {
 		ids, err := x.accountIDs(ctx, kv)
@@ -186,12 +183,15 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, erro
 		}
 		for _, a := range x.Accounts {
 			if id := ids[strings.ToLower(a)]; id != "" {
-				read("@"+a, "/users/"+id+"/tweets", kvXSince+id, store.PriorityDigest, a, x.ExcludeReplies)
+				read("@"+a, "/users/"+id+"/tweets", kvXSince+id, false, store.PriorityDigest, a, x.ExcludeReplies)
 			}
 		}
 	}
+	if x.Mentions {
+		read("mentions", "/users/"+uid+"/mentions", kvXSince+"mentions", true, "", "", false)
+	}
 	if x.HomeTimeline {
-		read("home", "/users/"+uid+"/timelines/reverse_chronological", kvXSinceID, "", "", x.ExcludeReplies)
+		read("home", "/users/"+uid+"/timelines/reverse_chronological", kvXSinceID, false, "", "", x.ExcludeReplies)
 	}
 	// Spend and since ids are saved already: dropping the items now would
 	// lose billed posts for good. At worst the next poll comes early.
@@ -209,7 +209,7 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, erro
 // Authors come from the username cache, not from expansions=author_id: X
 // bills every expanded user ($0.010 per author per UTC day), while a cached
 // name costs one lookup per author every nameMaxAge.
-func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sinceKey, priority, author string, excludeReplies bool) ([]store.Item, error) {
+func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) ([]store.Item, error) {
 	n := min(x.MaxPerPoll, b.left(), 100)
 	if n < 5 {
 		return nil, nil
@@ -294,6 +294,7 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 			Text:      fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes), p.PublicMetrics.Likes, p.PublicMetrics.Reposts, p.PublicMetrics.Replies),
 			Published: parseTime(p.CreatedAt),
 			Priority:  priority,
+			Mention:   mention,
 		})
 	}
 	return out, nil

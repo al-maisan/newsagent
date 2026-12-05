@@ -25,19 +25,15 @@ type Item struct {
 	Published  time.Time
 	Score      int
 	Summary    string
-	Priority   string // "", PriorityDigest or PriorityPing
+	Priority   string // "", PriorityDigest
+	Mention    bool   // an X mention of the reader; pinged only with the urgent score
 }
 
-// Item priorities: digest items always reach the digest. Ping items are
-// mentions; they are sent right away only when they also pass the urgent
-// score check.
-const (
-	PriorityDigest = "digest"
-	PriorityPing   = "ping"
-)
+// Item priorities: digest items always reach the digest.
+const PriorityDigest = "digest"
 
 // rank orders priorities so an item never loses one it already has.
-const rank = `CASE %s WHEN 'ping' THEN 2 WHEN 'digest' THEN 1 ELSE 0 END`
+const rank = `CASE %s WHEN 'digest' THEN 1 ELSE 0 END`
 
 // Score is the model's rating of one item.
 type Score struct {
@@ -69,6 +65,7 @@ CREATE TABLE IF NOT EXISTS items (
 	digest_sent_at INTEGER,
 	hourly_sent_at INTEGER,
 	priority       TEXT    NOT NULL DEFAULT '',
+	mention        INTEGER NOT NULL DEFAULT 0,
 	UNIQUE (source, ext_id)
 );
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at);
@@ -122,6 +119,7 @@ func migrate(db *sql.DB) error {
 	}
 	for _, c := range []struct{ name, def string }{
 		{"priority", "TEXT NOT NULL DEFAULT ''"},
+		{"mention", "INTEGER NOT NULL DEFAULT 0"},
 		{"hourly_sent_at", "INTEGER"},
 		{"score_retries", "INTEGER NOT NULL DEFAULT 0"},
 		{"urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
@@ -135,6 +133,12 @@ func migrate(db *sql.DB) error {
 			conn.ExecContext(ctx, `ROLLBACK`)
 			return err
 		}
+	}
+	// Older databases used priority "ping" for mentions. Mentions are a
+	// separate flag now, so they no longer outrank digest items.
+	if _, err := conn.ExecContext(ctx, `UPDATE items SET mention = 1, priority = '' WHERE priority = 'ping'`); err != nil {
+		conn.ExecContext(ctx, `ROLLBACK`)
+		return err
 	}
 	_, err = conn.ExecContext(ctx, `COMMIT`)
 	return err
@@ -153,8 +157,8 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO items
-		(source, ext_id, title, url, discuss_url, author, text, published_at, fetched_at, priority)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(source, ext_id, title, url, discuss_url, author, text, published_at, fetched_at, priority, mention)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, err
 	}
@@ -165,10 +169,16 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 		return 0, err
 	}
 	defer upd.Close()
+	markMention, err := tx.PrepareContext(ctx, `UPDATE items SET mention = 1
+		WHERE source = ? AND ext_id = ? AND mention = 0`)
+	if err != nil {
+		return 0, err
+	}
+	defer markMention.Close()
 	n := 0
 	for _, it := range items {
 		res, err := stmt.ExecContext(ctx, it.Source, it.ExtID, it.Title, it.URL, it.DiscussURL,
-			it.Author, it.Text, unix(it.Published), now.Unix(), it.Priority)
+			it.Author, it.Text, unix(it.Published), now.Unix(), it.Priority, bit(it.Mention))
 		if err != nil {
 			return 0, fmt.Errorf("insert %s/%s: %w", it.Source, it.ExtID, err)
 		}
@@ -180,6 +190,11 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 		if c == 0 && it.Priority != "" {
 			if _, err := upd.ExecContext(ctx, it.Priority, it.Source, it.ExtID, it.Priority); err != nil {
 				return 0, fmt.Errorf("update priority %s/%s: %w", it.Source, it.ExtID, err)
+			}
+		}
+		if c == 0 && it.Mention {
+			if _, err := markMention.ExecContext(ctx, it.Source, it.ExtID); err != nil {
+				return 0, fmt.Errorf("mark mention %s/%s: %w", it.Source, it.ExtID, err)
 			}
 		}
 	}
@@ -234,7 +249,7 @@ func (s *Store) SaveScores(ctx context.Context, attempted []int64, scores []Scor
 func (s *Store) PendingUrgent(ctx context.Context, minScore int, since time.Time, limit int) ([]Item, error) {
 	return s.query(ctx, `WHERE score >= ? AND duplicate = 0
 		AND urgent_sent_at IS NULL AND fetched_at > ?
-		ORDER BY priority = 'ping' DESC, score DESC, id LIMIT ?`, minScore, since.Unix(), limit)
+		ORDER BY mention DESC, score DESC, id LIMIT ?`, minScore, since.Unix(), limit)
 }
 
 // UrgentTitles returns titles of items pinged after since and of items
@@ -408,7 +423,7 @@ func (s *Store) DeleteBefore(ctx context.Context, prefix, bound string) error {
 
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Item, error) {
 	q := `SELECT id, source, ext_id, title, url, discuss_url, author, text, published_at,
-		COALESCE(score, 0), summary, priority FROM items ` + strings.TrimSpace(where)
+		COALESCE(score, 0), summary, priority, mention FROM items ` + strings.TrimSpace(where)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -418,10 +433,12 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Item, e
 	for rows.Next() {
 		var it Item
 		var pub int64
+		var mention int
 		if err := rows.Scan(&it.ID, &it.Source, &it.ExtID, &it.Title, &it.URL, &it.DiscussURL,
-			&it.Author, &it.Text, &pub, &it.Score, &it.Summary, &it.Priority); err != nil {
+			&it.Author, &it.Text, &pub, &it.Score, &it.Summary, &it.Priority, &mention); err != nil {
 			return nil, err
 		}
+		it.Mention = mention != 0
 		if pub > 0 {
 			it.Published = time.Unix(pub, 0).UTC()
 		}
@@ -435,4 +452,11 @@ func unix(t time.Time) int64 {
 		return 0
 	}
 	return t.Unix()
+}
+
+func bit(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
