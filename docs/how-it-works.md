@@ -1,0 +1,124 @@
+# How newsagent works
+
+The details behind the [README](../README.md). Config keys are explained in the [config reference](setup.md#config-reference).
+
+- [Runs](#runs)
+- [Scoring](#scoring)
+- [Urgent pings](#urgent-pings)
+- [Digests](#digests)
+- [X](#x)
+- [Feedback](#feedback)
+- [Alarms](#alarms)
+- [Safety](#safety)
+- [Reliability](#reliability)
+
+## Runs
+
+| Command | Run by | What it does |
+|---|---|---|
+| `newsagent poll` | `newsagent-poll.timer`, every 15 min at :07/:22/:37/:52 | read your votes (only with `telegram.feedback`) → fetch sources → store new items in SQLite → send pings still pending → score with Claude → send new urgent pings |
+| `newsagent digest` | `newsagent-digest.timer`, 08:00 and 18:00 Europe/Istanbul | group notable items that no digest showed yet into a digest → send |
+| `newsagent hourly` | `newsagent-hourly.timer` (optional), 09:00–23:00 Europe/Istanbul, not 18:00 | short update with notable items that were in no digest yet → send; nothing is sent if there is nothing new |
+
+A poll runs for at most 14 minutes.
+
+## Scoring
+
+**What Claude sees.** Claude rates every new item 0–10 against your interests (`llm.interests`). Besides title and text, it sees each item's source, author, link domain and age in hours.
+
+**What it's told.** The prompt says what each score leads to (a ping, a digest line or nothing, from `thresholds.urgent` and `thresholds.digest`). Unclear items get a low score: 3, or less when `thresholds.digest` is lower.
+
+**Tuning:**
+- `llm.examples`: past titles with the score you wanted, to calibrate the scale.
+- `thresholds.bias`: adds -2..2 per source to Claude's score (clamped to 0–10, not for mentions). The result counts for pings and digests alike; a ping still needs the [second check](#urgent-pings).
+- `filter.drop`: items whose title or text contains one of these words or phrases (any case, whole words) are never sent to Claude. They are stored with score -1, so they never ping or reach the digest and are not fetched as new again. Mentions and posts that always go into the digest are never dropped; one dropped earlier is scored after all once it shows up as such. The log shows only how many items were dropped.
+
+**Batches.** A poll sends up to 200 items to Claude, in batches of `llm.score_batch` (default 25).
+- X posts and items from other sources go into separate batches, so text in one post can sway fewer other items. The batch with the oldest waiting item goes first.
+- Smaller batches are rated more evenly but cost more calls (each call has a fixed overhead against the plan).
+- A batch starts only while a full CLI call (5 minutes) plus 4 minutes is left, so a check before a ping, the pings and cleanup still run. The rest is scored on the next poll.
+
+**Same story, several sources.** The same story is scored, pinged and put into digests once.
+- A new item whose link matches the link of an item from another source fetched in the last 48 hours is stored as a duplicate of the first one. The first one gets its discussion link (e.g. HN comments) if it had none.
+- Links are compared without scheme, `www.`, default port, trailing slash, fragment (except `#/…` and `#!…` routes) and tracking parameters (`utm_*`, `fbclid`, `gclid`, `ref_src`, …).
+- A merged story may ping if any of its items comes from a source not in `thresholds.never_ping`.
+- Items of one source are never merged. X mentions and always-digest posts (`x.accounts`, `xsearch.always_digest`) always keep their own path.
+- If the first item can't be scored (given up, older than 48 hours, pruned), the duplicate is scored itself.
+- Similar titles with different links are still left to the model.
+
+**Stories that take off.** HN points and comments (and X likes, reposts, replies) are updated whenever an item is fetched again; they only go up. An HN story that scored low is rated once more when it takes off later (200 points by default, `thresholds.rescore_hn_points`). It can then reach the digest, but never pings. X posts are rarely fetched twice, so this mostly works for HN.
+
+## Urgent pings
+
+Items scoring 9 or higher are sent right away, at most 3 per poll, with repeats of the same story skipped. Pings still pending from earlier polls go out before scoring.
+
+**Second check.** Before each ping, a second short Claude call looks at the item alone. It pings only if the item must interrupt you now and its text doesn't try to steer the rating (prompt injection). Vetoed items can still reach the digest.
+- An item never pings without a successful check.
+- When the plan's usage limit stops the check, the item waits (until it is 12 hours old or was fetched 24 hours ago, then it is left to the digest) and isn't counted against it.
+- Other check failures are counted; after 3 the item is left to the digest.
+- Each check gets at most 90 seconds, and a check starts only while 3 minutes are left in the run. A timeout or crash ends the run's checks; unchecked items wait for the next poll.
+- Vetoed items don't count against the 3 pings per poll, but at most 6 items are checked per poll.
+
+**Never pinged** (they can still reach the digest):
+- items from sources in `thresholds.never_ping`;
+- old news: items published more than 12 hours ago (`thresholds.max_ping_age`). X reposts count from when the original was posted, items without a publish date from when they were fetched.
+
+## Digests
+
+Twice a day, the items scoring 6 or higher are grouped into short themed sections. An optional hourly mode adds short updates in between.
+
+- **Each item once:** by default each item appears in one message only. A daily digest carries what no hourly update showed yet, and vice versa. Set `digest.each_item_once` to `false` to make the dailies recap the day's hourly updates.
+- **No repeats:** each digest is told what went out in the last 24 hours and leaves out items that only repeat those stories.
+- Items the digest leaves out stay pending for the next digest (within 36 hours).
+
+## X
+
+**Priorities.** Every post from the accounts in `x.accounts` is in the digest, and it's pinged when it scores 9 or higher.
+
+**Mentions** of you are scored as direct messages. They are pinged only when they score 9 or higher, aren't duplicates, and come from someone you follow: an account in `x.accounts` or `xsearch.accounts`, or an author seen in your home timeline or those feeds in the last 30 days. Anyone can write a mention, so mentions from anyone else reach the digest at most.
+
+**Costs (official API).** X bills per post read.
+- Reads are capped per request and per UTC day (`x.max_posts_per_poll`, `x.max_posts_per_day`). Set a spend cap in the X Developer Console as a hard limit.
+- X also bills each user object it returns, so authors' usernames are looked up once and cached for 30 days. These lookups ($0.010 per new author) are not counted by `x.max_posts_per_day`. They are high only while the cache fills (at most one per post read, so up to ~$2 on a 200-post day) and small after that.
+- The order is accounts, then mentions, then home timeline, so the daily budget goes to the feeds with guaranteed delivery first.
+- Each feed only reads posts newer than its last read. If more posts arrive than the cap allows, the excess is skipped.
+
+## Feedback
+
+Optional, off by default. React with 👍 or 👎 to a ping, or reply to it with `/good` or `/bad`.
+
+- The scoring prompt then gets the titles of the last 20 items you liked and the last 20 you disliked, as a hint to your taste.
+- Votes also count on digest messages that show at most 3 items (for every item in them). Votes on larger digest messages are ignored, since they are likely about the whole digest.
+- Needs `telegram.feedback: true` and a bot token that **only newsagent uses** (see [setup](setup.md#feedback-optional)).
+
+## Alarms
+
+A ⚠️ Telegram message when something stops newsagent:
+- the Claude plan's usage limit (with the reset time);
+- X credits used up (402);
+- X access denied (401, or 403 on your own endpoints);
+- a daily read cap reached (`x.max_posts_per_day` or `xsearch.max_posts_per_day`).
+
+While a problem lasts the alarm is repeated every 6 hours (the daily cap once per day). It ends when things work again.
+
+## Safety
+
+**Links and text**
+- Links in messages always come from the fetched data, never from model output. Feed text is treated as untrusted data.
+- URLs and domain names inside titles, summaries and digest text are shown defanged (`https[:]//evil[.]com`), so Telegram doesn't make them clickable; only the source link next to each item is.
+- Links longer than 2,048 bytes (HTML-escaped) are not used, with a warning in the log: a discussion link that long is dropped, and an item link that long is replaced by the discussion link; if there is none, the item is skipped. Cutting such a link would break it, and keeping it could break the HTML when a message is split into parts.
+
+**Network**
+- newsagent refuses to connect to loopback, private, CGNAT (Tailscale), NAT64, reserved (240.0.0.0/4), link-local or multicast addresses, so a compromised feed can't point it at internal services.
+- Exceptions: feeds whose URL is an IP address, and feeds marked `"private": true` (their DNS is then trusted). The exception covers only that feed's own requests: another feed can't redirect to its host.
+- The check runs on the address actually connected to, so DNS rebinding can't get around it.
+- Redirects from https to http are refused. Plain `http://` feeds work but log a warning at every run.
+
+**Claude CLI.** It runs with every tool, MCP server and settings file disabled, and with a clean environment (so no `ANTHROPIC_API_KEY` can switch it to API billing).
+
+## Reliability
+
+- **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
+- **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours), so one batch that keeps failing can't block newer items.
+- **Sending:** an item is marked as sent only after Telegram accepts it, so failed sends are retried on the next run.
+- **Rejected messages:** a message Telegram rejects for its content (bad HTML, too long) is resent once as plain text. If that fails too, it is logged and skipped, so it cannot block the messages behind it. Digest items in a skipped part stay pending for the next digest, unless a sent part showed the same item too (another item with the same link does not count).
