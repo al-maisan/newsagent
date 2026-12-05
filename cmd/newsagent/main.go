@@ -113,6 +113,8 @@ func run() error {
 		NeverPing:     cfg.Thresholds.NeverPing,
 		Bias:          cfg.Thresholds.Bias,
 		MaxPingAge:    time.Duration(cfg.Thresholds.MaxPingAge),
+		RescoreHN:     cfg.Thresholds.RescoreHNPoints,
+		RescoreX:      cfg.Thresholds.RescoreXLikes,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 	}
 	// Mentions ping only from accounts the reader follows (or reads).

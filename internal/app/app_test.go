@@ -29,6 +29,7 @@ type fakeModel struct {
 	steer      map[string]bool // titles CheckUrgent flags as steering
 	checkErr   error
 	checked    []string // titles passed to CheckUrgent
+	texts      []string // texts passed to Score
 }
 
 func (f *fakeModel) CheckUrgent(_ context.Context, it store.Item) (llm.Check, error) {
@@ -50,6 +51,7 @@ func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []stri
 	}
 	var out []store.Score
 	for _, it := range items {
+		f.texts = append(f.texts, it.Text)
 		if !f.skip[it.Title] {
 			out = append(out, store.Score{
 				ID:        it.ID,
@@ -1438,5 +1440,38 @@ func TestFilteredItemSkipsBias(t *testing.T) {
 	all := strings.Join(*sent, "\n")
 	if strings.Contains(all, "https://e.com/1") || !strings.Contains(all, "https://e.com/2") {
 		t.Fatalf("filtered item reached the digest or kept item missing: %q", all)
+	}
+}
+
+func TestPollRescoresRisingItem(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Story": 3}}
+	hn := store.Item{Source: "hn", ExtID: "1", Title: "Story", URL: "https://e.com/1", Published: now.Add(-time.Hour),
+		Text: "10 points, 0 comments", Metrics: true, Points: 10}
+	a, sent := newApp(t, m, nil)
+	a.RescoreHN = 200
+	a.Sources = []Source{{Name: "hn", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		return []store.Item{hn}, nil, nil
+	}}}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// It took off: one more score, with the new numbers. Scored urgent now,
+	// it still must not ping (it may be old news by now).
+	hn.Text, hn.Points = "400 points, 120 comments", 400
+	m.scores["Story"] = 10
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m.scoreCall != 2 || len(*sent) != 0 || m.texts[1] != hn.Text {
+		t.Fatalf("want one re-score with new numbers and no ping: scoreCalls=%d texts=%q sent=%q", m.scoreCall, m.texts, *sent)
+	}
+	if err := a.Poll(context.Background()); err != nil || m.scoreCall != 2 {
+		t.Fatalf("re-scored again: %v scoreCalls=%d", err, m.scoreCall)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], `href="https://e.com/1"`) {
+		t.Fatalf("re-scored item not in digest: %q", *sent)
 	}
 }

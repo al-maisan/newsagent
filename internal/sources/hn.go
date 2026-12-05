@@ -79,6 +79,9 @@ func (h *HN) Fetch(ctx context.Context) ([]store.Item, error) {
 			Author:     it.By,
 			Text:       fmt.Sprintf("%d points, %d comments", it.Score, it.Descendants),
 			Published:  time.Unix(it.Time, 0).UTC(),
+			Metrics:    true,
+			Points:     it.Score,
+			Comments:   it.Descendants,
 		})
 	}
 	if len(out) == 0 && len(ids) > 0 {

@@ -125,6 +125,11 @@ type Config struct {
 		// MaxPingAge: items published (undated: fetched) longer ago never
 		// ping; they can still reach the digest.
 		MaxPingAge Duration `json:"max_ping_age"`
+		// An item that scored below Digest is scored once more when, at a
+		// later fetch, its HN points or X likes reach these (0: off). A
+		// re-scored item can reach the digest but never pings.
+		RescoreHNPoints int `json:"rescore_hn_points"`
+		RescoreXLikes   int `json:"rescore_x_likes"`
 	} `json:"thresholds"`
 	Telegram struct {
 		ChatID string `json:"chat_id"`
@@ -186,6 +191,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	c.Thresholds.Digest = 6
 	c.Thresholds.MaxUrgentPoll = 3
 	c.Thresholds.MaxPingAge = Duration(12 * time.Hour)
+	c.Thresholds.RescoreHNPoints = 200
 
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
@@ -290,6 +296,8 @@ func (c *Config) validate() error {
 		"thresholds must be 0..10")
 	check(c.Thresholds.MaxUrgentPoll >= 0, "thresholds.max_urgent_per_poll must be >= 0")
 	check(c.Thresholds.MaxPingAge > 0, "thresholds.max_ping_age must be > 0")
+	check(c.Thresholds.RescoreHNPoints >= 0 && c.Thresholds.RescoreXLikes >= 0,
+		"thresholds.rescore_hn_points and thresholds.rescore_x_likes must be >= 0 (0: off)")
 	seen := map[string]bool{}
 	for _, src := range c.Thresholds.NeverPing {
 		check(names[src], fmt.Sprintf("thresholds.never_ping: %q is not hn, x or a feed name", src))

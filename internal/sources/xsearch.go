@@ -292,6 +292,10 @@ func xsItem(t xsPost, orig *xsPost) store.Item {
 		Text:              fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes), post.LikeCount, post.RetweetCount, post.ReplyCount),
 		Published:         pub.UTC(),
 		OriginalPublished: origPub.UTC(),
+		Metrics:           true,
+		Points:            post.LikeCount,
+		Comments:          post.ReplyCount,
+		Reposts:           post.RetweetCount,
 	}
 }
 

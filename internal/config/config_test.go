@@ -159,6 +159,23 @@ func TestLoadExamples(t *testing.T) {
 	}
 }
 
+func TestLoadRescore(t *testing.T) {
+	c, err := Load(write(t, `{"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+	if err != nil || c.Thresholds.RescoreHNPoints != 200 || c.Thresholds.RescoreXLikes != 0 {
+		t.Fatalf("rescore defaults: %v %+v", err, c.Thresholds)
+	}
+	for th, want := range map[string]string{
+		`{"rescore_hn_points":0,"rescore_x_likes":1000}`: "",
+		`{"rescore_hn_points":-1}`:                       "must be >= 0",
+		`{"rescore_x_likes":-5}`:                         "must be >= 0",
+	} {
+		_, err := Load(write(t, `{"thresholds":`+th+`,"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: got %v, want %q", th, err, want)
+		}
+	}
+}
+
 func TestLoadAcceptsChatIDsAndDisabledHN(t *testing.T) {
 	for _, cfg := range []string{
 		`{"llm":{"interests":"x"},"telegram":{"chat_id":"-1001234567890"}}`,
