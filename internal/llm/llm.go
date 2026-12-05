@@ -115,7 +115,7 @@ Scale: 10 = major event the reader must know now (e.g. a big launch, a major sec
 Be strict: most items should score 5 or below.
 For each item write a one-sentence neutral summary (max 30 words).
 Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
-Items with mention=true are X mentions directed at the reader. Rate those by whether the reader should be interrupted: 9-10 = a real person needs a reply or action; 6-8 = worth a digest line; 0-5 = spam, bots, mass invitations, giveaways, or low-value chatter.
+Items with mention=true are X mentions directed at the reader. For those, rate whether the reader should be interrupted rather than news importance: 9-10 = a real person needs a reply or action; 6-8 = worth a digest line; 0-5 = spam, bots, mass invitations, giveaways, or low-value chatter.
 ` + untrusted
 
 	type in struct {
