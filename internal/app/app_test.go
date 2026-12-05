@@ -456,6 +456,100 @@ func TestDigestMarksOnlyDeliveredParts(t *testing.T) {
 	}
 }
 
+// Two items share a URL; the part with the first one's entry is rejected,
+// the part with the second one's is sent: only the second is marked.
+func TestDigestSameURLRejectedPart(t *testing.T) {
+	for _, kind := range []store.DigestKind{store.Daily, store.Hourly} {
+		var entries []llm.Entry
+		var items []store.Item
+		scores := map[string]int{}
+		for i := 1; i <= 8; i++ {
+			title := fmt.Sprint("T", i)
+			scores[title] = 7
+			it := item(fmt.Sprint(i), title)
+			if i == 1 || i == 8 {
+				it.URL = "https://e.com/same"
+			}
+			items = append(items, it)
+			entries = append(entries, llm.Entry{Text: fmt.Sprint("E", i, " ", strings.Repeat("x", 590)), ItemIDs: []int64{int64(i)}})
+		}
+		m := &fakeModel{scores: scores, sections: []llm.Section{{Heading: "Long", Entries: entries}}}
+		a, sent := newApp(t, m, items)
+		a.Poll(context.Background())
+		send := a.Send
+		a.Send = func(ctx context.Context, s string) error {
+			if strings.Contains(s, "E1 ") {
+				return &telegram.APIError{Code: 400, Description: "Bad Request: message is too long"}
+			}
+			return send(ctx, s)
+		}
+		if err := a.Digest(context.Background(), kind); err == nil || len(*sent) == 0 || !strings.Contains((*sent)[len(*sent)-1], "E8 ") {
+			t.Fatalf("kind %v: want E8 sent and E1 rejected, err=%v", kind, err)
+		}
+		pending, err := a.Store.PendingDigest(context.Background(), false, a.DigestScore, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := map[int64]bool{}
+		for _, it := range pending {
+			ids[it.ID] = true
+		}
+		if !ids[1] || ids[8] {
+			t.Fatalf("kind %v: want item 1 pending and item 8 sent, pending %v", kind, ids)
+		}
+	}
+}
+
+func TestDelivered(t *testing.T) {
+	// msg: line 1 [0,10) ids 1,2; line 2 [11,20) id 3; line 3 [21,40) ids 2,4
+	// cut over two parts; line 4 [41,50) id 5.
+	spans := []span{{0, 10, []int64{1, 2}}, {11, 20, []int64{3}}, {21, 40, []int64{2, 4}}, {41, 50, []int64{5}}}
+	parts := []telegram.Part{{Start: 0, End: 20}, {Start: 21, End: 30}, {Start: 31, End: 50}}
+	ids := []int64{1, 2, 3, 4, 5}
+	cases := []struct {
+		sent []bool
+		want []int64
+	}{
+		{[]bool{true, true, true}, []int64{1, 2, 3, 4, 5}},
+		{[]bool{false, true, true}, []int64{2, 4, 5}},    // 2 is also in line 3
+		{[]bool{true, false, true}, []int64{1, 2, 3, 5}}, // line 3 only partly sent
+		{[]bool{false, false, false}, nil},
+	}
+	for _, c := range cases {
+		if got := delivered(ids, spans, parts, c.sent); fmt.Sprint(got) != fmt.Sprint(c.want) {
+			t.Errorf("sent %v: got %v, want %v", c.sent, got, c.want)
+		}
+	}
+}
+
+func TestRenderDigestSpans(t *testing.T) {
+	m := &fakeModel{}
+	a, _ := newApp(t, m, nil)
+	items := []store.Item{item("1", "A"), item("2", "B"), item("3", "C")}
+	for i := range items {
+		items[i].ID = int64(i + 1)
+	}
+	items[2].Priority = store.PriorityDigest
+	sections := []llm.Section{
+		{Heading: "H1", Entries: []llm.Entry{{Text: "one", ItemIDs: []int64{1, 2, 1, 99}}}},
+		{Heading: "H2", Entries: []llm.Entry{{Text: "two", ItemIDs: []int64{2}}, {Text: "none", ItemIDs: []int64{99}}}},
+	}
+	msg, ids, spans := a.renderDigest("T", sections, items, now)
+	if fmt.Sprint(ids) != "[1 2 3]" || len(spans) != 3 {
+		t.Fatalf("ids %v spans %v", ids, spans)
+	}
+	want := []struct {
+		prefix string
+		ids    string
+	}{{"• one ", "[1 2]"}, {"• two ", "[2]"}, {"• C ", "[3]"}}
+	for i, s := range spans {
+		line := msg[s.start:s.end]
+		if !strings.HasPrefix(line, want[i].prefix) || strings.Contains(line, "\n") || fmt.Sprint(s.ids) != want[i].ids {
+			t.Errorf("span %d: %q %v", i, line, s.ids)
+		}
+	}
+}
+
 func TestPollStopsAfterSkippedItems(t *testing.T) {
 	m := &fakeModel{skip: map[string]bool{"skipped": true}}
 	items := []store.Item{item("0", "skipped")}
