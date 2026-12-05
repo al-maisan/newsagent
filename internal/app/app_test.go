@@ -1138,6 +1138,32 @@ func TestNeverPing(t *testing.T) {
 	}
 }
 
+func TestBias(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Up": 8, "Down": 9, "Top": 10, "Low": 1, "Mention": 9, "Plain": 8}}
+	other := func(id, title string) store.Item { it := item(id, title); it.Source = "other"; return it }
+	down, low := other("2", "Down"), other("4", "Low")
+	low.Source = "feed"
+	mention := item("5", "Mention")
+	mention.Source, mention.Mention, mention.Author, mention.Priority = "x", true, "friend", store.PriorityDigest
+	a, sent := newApp(t, m, []store.Item{item("1", "Up"), down, item("3", "Top"), low, mention, other("6", "Plain")})
+	a.Bias = map[string]int{"feed": 1, "other": -2, "x": -2}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Up 8+1 and Top 10+1 (clamped) ping; Down 9-2 doesn't; the mention keeps its 9.
+	if got := strings.Join(m.checked, ","); got != "Mention,Top,Up" || len(*sent) != 3 {
+		t.Fatalf("checked %q, sent %d", got, len(*sent))
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	// Down (7) reaches the digest, Plain (6) too; Low (2) doesn't.
+	d := (*sent)[3]
+	if !strings.Contains(d, "https://e.com/2") || !strings.Contains(d, "https://e.com/6") || strings.Contains(d, "https://e.com/4") {
+		t.Fatalf("bad digest: %q", d)
+	}
+}
+
 func TestUrgentVetoesDontUseUpPingCap(t *testing.T) {
 	scores := map[string]int{"Real": 9}
 	veto := map[string]bool{}

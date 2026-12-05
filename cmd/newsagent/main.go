@@ -105,6 +105,7 @@ func run() error {
 		CheckBudget:   checkBudget,
 		DailyRecap:    !cfg.Digest.EachItemOnce,
 		NeverPing:     cfg.Thresholds.NeverPing,
+		Bias:          cfg.Thresholds.Bias,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 	}
 	// Mentions ping only from accounts the reader follows (or reads).

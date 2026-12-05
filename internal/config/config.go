@@ -111,6 +111,9 @@ type Config struct {
 		// NeverPing are sources ("hn", "x" or a feed name) whose items
 		// reach the digest but never ping.
 		NeverPing []string `json:"never_ping"`
+		// Bias maps sources ("hn", "x" or a feed name) to -2..2, added to
+		// the model's scores of their items (not mentions).
+		Bias map[string]int `json:"bias"`
 	} `json:"thresholds"`
 	Telegram struct {
 		ChatID string `json:"chat_id"`
@@ -135,6 +138,10 @@ var xUsername = regexp.MustCompile(`^[A-Za-z0-9_]{1,15}$`)
 // chatID is a Telegram chat id: a number (negative for groups) or a public
 // channel's @username.
 var chatID = regexp.MustCompile(`^(-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32})$`)
+
+// MaxBias bounds thresholds.bias, so a source can be nudged, not
+// rescored.
+const MaxBias = 2
 
 var efforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
 
@@ -261,6 +268,10 @@ func (c *Config) validate() error {
 		check(names[src], fmt.Sprintf("thresholds.never_ping: %q is not hn, x or a feed name", src))
 		check(!seen[src], fmt.Sprintf("thresholds.never_ping: %q is listed twice", src))
 		seen[src] = true
+	}
+	for src, b := range c.Thresholds.Bias {
+		check(names[src], fmt.Sprintf("thresholds.bias: %q is not hn, x or a feed name", src))
+		check(b >= -MaxBias && b <= MaxBias, fmt.Sprintf("thresholds.bias: %q must be -%d..%d", src, MaxBias, MaxBias))
 	}
 	check(chatID.MatchString(c.Telegram.ChatID), fmt.Sprintf("telegram.chat_id %q must be a number or @channelname", c.Telegram.ChatID))
 	check(c.Secrets.ClaudeOAuthToken != "", "CLAUDE_CODE_OAUTH_TOKEN is missing (run: claude setup-token)")
