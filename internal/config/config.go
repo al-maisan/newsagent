@@ -98,8 +98,15 @@ type Config struct {
 		Interests    string `json:"interests"`
 		// Examples calibrate scoring: past titles with the score wanted,
 		// on the model's scale (before thresholds.bias).
-		Examples []llm.Example `json:"examples"`
+		Examples   []llm.Example `json:"examples"`
+		ScoreBatch int           `json:"score_batch"` // items per scoring call
 	} `json:"llm"`
+	Filter struct {
+		// Drop are words or phrases (any case) whose items are left out of
+		// scoring, to save plan usage on obvious noise. Never applies to
+		// mentions or to posts that always go into the digest.
+		Drop []string `json:"drop"`
+	} `json:"filter"`
 	Digest struct {
 		// EachItemOnce: every item appears in one message only. Off, the
 		// daily digests also repeat what hourly updates showed.
@@ -146,6 +153,7 @@ var chatID = regexp.MustCompile(`^(-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32})$`)
 // MaxBias bounds thresholds.bias, so a source can be nudged, not
 // rescored.
 const MaxBias = 2
+const maxDrop = 200 // filter.drop entries
 
 var efforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
 
@@ -172,6 +180,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	c.LLM.Model = "claude-opus-5-5"
 	c.LLM.ScoreEffort = "low"
 	c.LLM.DigestEffort = "medium"
+	c.LLM.ScoreBatch = 25
 	c.Digest.EachItemOnce = true
 	c.Thresholds.Urgent = 9
 	c.Thresholds.Digest = 6
@@ -264,6 +273,18 @@ func (c *Config) validate() error {
 		check(strings.TrimSpace(e.Title) != "" && n <= llm.MaxExampleRunes && !strings.ContainsFunc(e.Title, unicode.IsControl),
 			fmt.Sprintf("llm.examples[%d]: title must be 1..%d characters, without control characters", i, llm.MaxExampleRunes))
 		check(e.Score >= 0 && e.Score <= 10, fmt.Sprintf("llm.examples[%d]: score must be 0..10", i))
+	}
+	check(c.LLM.ScoreBatch >= 5 && c.LLM.ScoreBatch <= 50, "llm.score_batch must be 5..50")
+	check(len(c.Filter.Drop) <= maxDrop, fmt.Sprintf("filter.drop: at most %d entries", maxDrop))
+	dropSeen := map[string]bool{}
+	for _, p := range c.Filter.Drop {
+		n := utf8.RuneCountInString(p)
+		check(n >= 2 && n <= 100 && strings.TrimSpace(p) == p && !strings.ContainsFunc(p, unicode.IsControl) &&
+			strings.ContainsFunc(p, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }),
+			fmt.Sprintf("filter.drop: %q must be 2..100 characters with a letter or digit, no control characters and no leading or trailing space", p))
+		k := strings.ToLower(strings.Join(strings.Fields(p), " "))
+		check(!dropSeen[k], fmt.Sprintf("filter.drop: %q is listed twice", p))
+		dropSeen[k] = true
 	}
 	check(c.Thresholds.Urgent >= 0 && c.Thresholds.Urgent <= 10 && c.Thresholds.Digest >= 0 && c.Thresholds.Digest <= 10,
 		"thresholds must be 0..10")

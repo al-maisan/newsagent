@@ -678,3 +678,78 @@ func TestKeepAccountsInDigest(t *testing.T) {
 		t.Fatalf("only the followed account's mention gets digest priority: %v", got)
 	}
 }
+
+func TestScoreBatchGroupsXApart(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	var items []Item
+	for i, src := range []string{"hn", "x", "lwn", "x", "hn"} {
+		items = append(items, Item{Source: src, ExtID: fmt.Sprint(i), Title: fmt.Sprint(i), URL: "https://e"})
+	}
+	s.Insert(ctx, items, now)
+	var got []string
+	for {
+		b, err := s.ScoreBatch(ctx, since, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) == 0 {
+			break
+		}
+		var ids []int64
+		var scores []Score
+		titles := ""
+		for _, it := range b {
+			ids = append(ids, it.ID)
+			scores = append(scores, Score{ID: it.ID})
+			titles += it.Title
+		}
+		s.SaveScores(ctx, ids, scores)
+		got = append(got, titles)
+	}
+	// Oldest first; each batch is X posts only or other sources only.
+	if want := []string{"02", "13", "4"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("batches %q, want %q", got, want)
+	}
+}
+
+func TestFilteredScoreResetOnUpgrade(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	post := func(id string) Item { return Item{Source: "x", ExtID: id, Title: id, URL: "https://x/" + id} }
+	s.Insert(ctx, []Item{post("m"), post("d"), post("keep")}, now)
+	un, _ := s.Unscored(ctx, since, 10)
+	var ids []int64
+	var scores []Score
+	for _, it := range un {
+		ids = append(ids, it.ID)
+		scores = append(scores, Score{ID: it.ID, Score: ScoreFiltered})
+	}
+	s.SaveScores(ctx, ids, scores)
+	if got, _ := s.PendingDigest(ctx, false, 0, since, 10, 10); len(got) != 0 {
+		t.Fatalf("filtered items must not reach the digest: %+v", got)
+	}
+	if got, _ := s.PendingUrgent(ctx, PingRules{MinScore: 0}, since, 10); len(got) != 0 {
+		t.Fatalf("filtered items must not ping: %+v", got)
+	}
+	// Seen again as a mention or an always-digest post: scored after all.
+	m, d := post("m"), post("d")
+	m.Mention, d.Priority = true, PriorityDigest
+	s.Insert(ctx, []Item{m, d, post("keep")}, now)
+	un, _ = s.Unscored(ctx, since, 10)
+	if len(un) != 2 || un[0].ExtID != "m" || un[1].ExtID != "d" {
+		t.Fatalf("want m and d unscored again, got %+v", un)
+	}
+}

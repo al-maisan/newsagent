@@ -38,6 +38,11 @@ const PriorityDigest = "digest"
 // rank orders priorities so an item never loses one it already has.
 const rank = `CASE %s WHEN 'digest' THEN 1 ELSE 0 END`
 
+// ScoreFiltered is the score of an item filter.drop matched: it was never
+// shown to the model, never pings and never reaches the digest (model scores
+// are 0..10).
+const ScoreFiltered = -1
+
 // Score is the model's rating of one item.
 type Score struct {
 	ID        int64
@@ -158,6 +163,8 @@ func migrate(db *sql.DB) error {
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
+var filteredSQL = fmt.Sprint(ScoreFiltered)
+
 // Insert stores items that are not known yet and returns how many were new.
 // A known item gets the higher of its old and new priority, so a post seen
 // in the home timeline first still counts once it shows up as a mention.
@@ -174,13 +181,15 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 		return 0, err
 	}
 	defer stmt.Close()
-	upd, err := tx.PrepareContext(ctx, `UPDATE items SET priority = ?
+	// An item that gains a priority or becomes a mention is exempt from
+	// filter.drop: a filtered score is reset, so the model scores it.
+	upd, err := tx.PrepareContext(ctx, `UPDATE items SET priority = ?, score = NULLIF(score, `+filteredSQL+`)
 		WHERE source = ? AND ext_id = ? AND `+fmt.Sprintf(rank, "priority")+` < `+fmt.Sprintf(rank, "?"))
 	if err != nil {
 		return 0, err
 	}
 	defer upd.Close()
-	markMention, err := tx.PrepareContext(ctx, `UPDATE items SET mention = 1
+	markMention, err := tx.PrepareContext(ctx, `UPDATE items SET mention = 1, score = NULLIF(score, `+filteredSQL+`)
 		WHERE source = ? AND ext_id = ? AND mention = 0`)
 	if err != nil {
 		return 0, err
@@ -212,10 +221,25 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 	return n, tx.Commit()
 }
 
+// unscored is the SQL condition for items that still need a score; args:
+// MaxScoreAttempts, MaxScoreRetries, fetched-after time.
+const unscored = `score IS NULL AND score_attempts < ? AND score_retries < ? AND fetched_at > ?`
+
 // Unscored returns items fetched after since that still need a score.
 func (s *Store) Unscored(ctx context.Context, since time.Time, limit int) ([]Item, error) {
-	return s.query(ctx, `WHERE score IS NULL AND score_attempts < ? AND score_retries < ? AND fetched_at > ?
-		ORDER BY id LIMIT ?`, MaxScoreAttempts, MaxScoreRetries, since.Unix(), limit)
+	return s.query(ctx, `WHERE `+unscored+` ORDER BY id LIMIT ?`, MaxScoreAttempts, MaxScoreRetries, since.Unix(), limit)
+}
+
+// ScoreBatch returns the next items to score, oldest first: unscored items
+// of one group, X posts or all other sources, whichever has the oldest
+// unscored item, so no group waits behind the other. Anyone can write an X
+// post; scoring them apart from web news limits how far text in one item
+// can sway the scores of others.
+func (s *Store) ScoreBatch(ctx context.Context, since time.Time, limit int) ([]Item, error) {
+	args := []any{MaxScoreAttempts, MaxScoreRetries, since.Unix()}
+	return s.query(ctx, `WHERE `+unscored+` AND (source = 'x') =
+		(SELECT source = 'x' FROM items WHERE `+unscored+` ORDER BY id LIMIT 1)
+		ORDER BY id LIMIT ?`, append(append(args, args...), limit)...)
 }
 
 // CountScoreRetry counts a transient scoring failure for every id.

@@ -2,6 +2,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -57,7 +58,12 @@ type App struct {
 	// included: a check starts only while at least this much is left before
 	// the context's deadline (0: no check). Unchecked items wait.
 	CheckBudget time.Duration
-	until       func(time.Time) time.Duration // time left until a deadline; nil: time.Until (tests)
+	// ScoreBatch is the number of items per scoring call (0: scoreBatch).
+	ScoreBatch int
+	// Drop matches items to leave out of scoring (see DropPattern); nil:
+	// none. Mentions and digest items are never dropped.
+	Drop  *regexp.Regexp
+	until func(time.Time) time.Duration // time left until a deadline; nil: time.Until (tests)
 	// DailyRecap makes daily digests repeat what hourly updates showed since
 	// the last daily; off, every item appears in one message only.
 	DailyRecap bool
@@ -75,8 +81,8 @@ type App struct {
 }
 
 const (
-	scoreBatch      = 50
-	maxScoreBatches = 4
+	scoreBatch      = 25
+	maxScoreItems   = 200 // per poll, in batches of ScoreBatch; deadline checks may stop earlier
 	scoreWindow     = 48 * time.Hour
 	urgentWindow    = 24 * time.Hour
 	digestWindow    = 36 * time.Hour
@@ -184,11 +190,21 @@ func (a *App) Poll(ctx context.Context) error {
 }
 
 func (a *App) score(ctx context.Context, now time.Time) error {
-	for range maxScoreBatches {
-		items, err := a.Store.Unscored(ctx, now.Add(-scoreWindow), scoreBatch)
+	batch := cmp.Or(a.ScoreBatch, scoreBatch)
+	for done := 0; done < maxScoreItems; {
+		items, err := a.Store.ScoreBatch(ctx, now.Add(-scoreWindow), min(batch, maxScoreItems-done))
 		if err != nil || len(items) == 0 {
 			return err
 		}
+		// Dropped items leave the queue without a model call, so they don't
+		// count against maxScoreItems.
+		if items, err = a.drop(ctx, items); err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			continue
+		}
+		done += len(items)
 		if left, ok := a.timeLeft(ctx); ok && a.ScoreBudget > 0 && left < a.ScoreBudget {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
 			return nil
@@ -239,7 +255,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		}
 		// Items the model skipped would come back first in the next batch;
 		// leave them for the next poll instead of using up their attempts now.
-		if len(items) < scoreBatch || len(scores) < len(items) {
+		if len(scores) < len(items) {
 			return nil
 		}
 	}
@@ -263,6 +279,51 @@ func (a *App) applyBias(items []store.Item, scores []store.Score) {
 			scores[i].Score = max(0, min(10, scores[i].Score+a.Bias[it.Source]))
 		}
 	}
+}
+
+// drop marks the items a.Drop matches as filtered, without a model call,
+// and returns the others. Mentions and digest items are always scored.
+func (a *App) drop(ctx context.Context, items []store.Item) ([]store.Item, error) {
+	if a.Drop == nil {
+		return items, nil
+	}
+	var keep []store.Item
+	var ids []int64
+	var scores []store.Score
+	for _, it := range items {
+		if it.Mention || it.Priority == store.PriorityDigest || !a.Drop.MatchString(norm.NFKC.String(it.Title+"\n"+it.Text)) {
+			keep = append(keep, it)
+			continue
+		}
+		ids = append(ids, it.ID)
+		scores = append(scores, store.Score{ID: it.ID, Score: store.ScoreFiltered})
+	}
+	if len(ids) == 0 {
+		return items, nil
+	}
+	if err := a.Store.SaveScores(ctx, ids, scores); err != nil {
+		return nil, fmt.Errorf("save filtered: %w", err)
+	}
+	slog.Info("filtered by filter.drop", "items", len(ids))
+	return keep, nil
+}
+
+// DropPattern returns a pattern that matches text containing any of phrases
+// as whole words, ignoring case and runs of whitespace; nil if there are none.
+// Text is matched after NFKC normalization, so "ｆｒｅｅ" matches "free".
+func DropPattern(phrases []string) (*regexp.Regexp, error) {
+	if len(phrases) == 0 {
+		return nil, nil
+	}
+	alts := make([]string, len(phrases))
+	for i, p := range phrases {
+		words := strings.Fields(norm.NFKC.String(p))
+		for j, w := range words {
+			words[j] = regexp.QuoteMeta(w)
+		}
+		alts[i] = strings.Join(words, `\s+`)
+	}
+	return regexp.Compile(`(?i)(?:^|[^\p{L}\p{N}_])(?:` + strings.Join(alts, "|") + `)(?:$|[^\p{L}\p{N}_])`)
 }
 
 func (a *App) pingRules(now time.Time) store.PingRules {
