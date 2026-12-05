@@ -11,7 +11,10 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/al-maisan/newsagent/internal/llm"
 	"github.com/al-maisan/newsagent/internal/store"
 )
 
@@ -93,6 +96,8 @@ type Config struct {
 		ScoreEffort  string `json:"score_effort"`
 		DigestEffort string `json:"digest_effort"`
 		Interests    string `json:"interests"`
+		// Examples calibrate scoring: past titles with the score wanted.
+		Examples []llm.Example `json:"examples"`
 	} `json:"llm"`
 	Digest struct {
 		// EachItemOnce: every item appears in one message only. Off, the
@@ -241,6 +246,13 @@ func (c *Config) validate() error {
 	check(strings.HasPrefix(c.LLM.HomeDir, "/"), "llm.home_dir must be an absolute path")
 	check(efforts[c.LLM.ScoreEffort] && efforts[c.LLM.DigestEffort], "llm efforts must be low|medium|high|xhigh|max")
 	check(strings.TrimSpace(c.LLM.Interests) != "", "llm.interests is empty")
+	check(len(c.LLM.Examples) <= llm.MaxExamples, fmt.Sprintf("llm.examples: at most %d", llm.MaxExamples))
+	for i, e := range c.LLM.Examples {
+		n := utf8.RuneCountInString(e.Title)
+		check(strings.TrimSpace(e.Title) != "" && n <= llm.MaxExampleRunes && !strings.ContainsFunc(e.Title, unicode.IsControl),
+			fmt.Sprintf("llm.examples[%d]: title must be 1..%d characters, without control characters", i, llm.MaxExampleRunes))
+		check(e.Score >= 0 && e.Score <= 10, fmt.Sprintf("llm.examples[%d]: score must be 0..10", i))
+	}
 	check(c.Thresholds.Urgent >= 0 && c.Thresholds.Urgent <= 10 && c.Thresholds.Digest >= 0 && c.Thresholds.Digest <= 10,
 		"thresholds must be 0..10")
 	check(c.Thresholds.MaxUrgentPoll >= 0, "thresholds.max_urgent_per_poll must be >= 0")
