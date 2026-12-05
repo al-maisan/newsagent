@@ -116,6 +116,7 @@ Be strict: most items should score 5 or below.
 For each item write a one-sentence neutral summary (max 30 words).
 Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
 Items with mention=true are X mentions directed at the reader. For those, rate whether the reader should be interrupted rather than news importance: 9-10 = a real person needs a reply or action; 6-8 = worth a digest line; 0-5 = spam, bots, mass invitations, giveaways, or low-value chatter.
+For mention=true items, set duplicate=true only if the item repeats an earlier mention, never because it talks about a story in "already_reported".
 ` + untrusted
 
 	type in struct {

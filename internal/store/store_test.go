@@ -472,3 +472,34 @@ func TestDailyRecapMode(t *testing.T) {
 		t.Fatalf("recap titles: %q", got)
 	}
 }
+
+func TestKeepAccountsInDigest(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Insert(ctx, []Item{
+		{Source: "x", ExtID: "1", Title: "a", URL: "https://x/1", Author: "ESR", Mention: true},
+		{Source: "x", ExtID: "2", Title: "b", URL: "https://x/2", Author: "fan", Mention: true},
+		{Source: "x", ExtID: "3", Title: "c", URL: "https://x/3", Author: "esr"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.KeepAccountsInDigest(ctx, []string{"Esr"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.KeepAccountsInDigest(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 5)
+	got := map[string]string{}
+	for _, it := range un {
+		got[it.ExtID] = it.Priority
+	}
+	if got["1"] != PriorityDigest || got["2"] != "" || got["3"] != "" {
+		t.Fatalf("only the followed account's mention gets digest priority: %v", got)
+	}
+}

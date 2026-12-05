@@ -53,6 +53,13 @@ func run() error {
 		return err
 	}
 	defer st.Close()
+	// Replies are not in the account feeds when excluded, so they get no
+	// digest priority there either.
+	if cfg.X.Enabled && !cfg.X.ExcludeReplies {
+		if err := st.KeepAccountsInDigest(ctx, cfg.X.Accounts); err != nil {
+			slog.Warn("keep account mentions in digest", "err", err)
+		}
+	}
 
 	loc, _ := time.LoadLocation(cfg.Timezone) // validated in config.Load
 	for _, f := range cfg.Feeds {

@@ -244,6 +244,23 @@ func (s *Store) SaveScores(ctx context.Context, attempted []int64, scores []Scor
 	return tx.Commit()
 }
 
+// KeepAccountsInDigest gives X mentions written by one of accounts the digest
+// priority their account feed gives them. Databases from before the mention
+// flag stored such posts as plain mentions.
+func (s *Store) KeepAccountsInDigest(ctx context.Context, accounts []string) error {
+	if len(accounts) == 0 {
+		return nil
+	}
+	args := make([]any, len(accounts))
+	for i, a := range accounts {
+		args[i] = strings.ToLower(a)
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE items SET priority = 'digest'
+		WHERE source = 'x' AND mention = 1 AND priority = '' AND lower(author) IN (`+
+		strings.TrimSuffix(strings.Repeat("?,", len(accounts)), ",")+`)`, args...)
+	return err
+}
+
 // PendingUrgent returns high-scoring, non-duplicate items not sent yet,
 // mentions first.
 func (s *Store) PendingUrgent(ctx context.Context, minScore int, since time.Time, limit int) ([]Item, error) {
