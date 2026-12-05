@@ -585,13 +585,17 @@ var (
 	// hostLike matches dotted names such as evil.com or 1.2.3.4.
 	hostLike = regexp.MustCompile(`[\p{L}\p{M}\p{N}_-]+(?:[` + dots + `][\p{L}\p{M}\p{N}_-]+)+`)
 	dot      = regexp.MustCompile(`[` + dots + `]`)
+	// zwDot matches a dot with the zero-width characters around it, which
+	// could otherwise split a name ("evil\u200b.com").
+	zwDot = regexp.MustCompile(`[\x{200B}-\x{200D}\x{2060}\x{FEFF}]*([` + dots + `])[\x{200B}-\x{200D}\x{2060}\x{FEFF}]*`)
 )
 
 // defang breaks URLs and names Telegram would link: "://" and the dots of the
 // host after it always ("https://x.example" -> "https[:]//x[.]example"), other
 // dotted names if linkable. "Node.js", "e.g." or "v1.2" stay as they are.
 func defang(s string) string {
-	s = schemeHost.ReplaceAllStringFunc(norm.NFC.String(s), func(h string) string {
+	s = zwDot.ReplaceAllString(norm.NFC.String(s), "$1")
+	s = schemeHost.ReplaceAllStringFunc(s, func(h string) string {
 		return "[:]//" + dot.ReplaceAllString(h[3:], "[.]")
 	})
 	return hostLike.ReplaceAllStringFunc(s, func(h string) string {
@@ -605,7 +609,7 @@ func defang(s string) string {
 // linkable reports whether h is an IPv4 address or may end in an ICANN
 // top-level domain. When unsure (punycode, failed IDNA mapping) it says yes.
 func linkable(h string) bool {
-	if a, err := netip.ParseAddr(h); err == nil && a.Is4() {
+	if a, err := netip.ParseAddr(dot.ReplaceAllString(h, ".")); err == nil && a.Is4() {
 		return true
 	}
 	parts := dot.Split(h, -1)
