@@ -42,6 +42,10 @@ type App struct {
 	UrgentScore   int
 	DigestScore   int
 	MaxUrgentPoll int
+	// ScoreBudget is the time a scoring batch may take: a batch starts only
+	// while at least this much is left before the context's deadline, so
+	// pings and pruning still get to run (0: no check).
+	ScoreBudget time.Duration
 	// DailyRecap makes daily digests repeat what hourly updates showed since
 	// the last daily; off, every item appears in one message only.
 	DailyRecap bool
@@ -127,11 +131,19 @@ func (a *App) Poll(ctx context.Context) error {
 	if failed > 0 && failed == len(a.Sources) {
 		errs = append(errs, errors.New("all sources failed"))
 	}
+	// Pings left over from earlier polls go out before scoring, which can
+	// take most of the run; both rounds share the per-poll cap. After a
+	// failed first round the second is skipped: a ping that went out but
+	// could not be marked would be sent again.
+	sent, uerr := a.sendUrgent(ctx, now, a.MaxUrgentPoll)
 	if err := a.score(ctx, now); err != nil {
 		errs = append(errs, err)
 	}
-	if err := a.sendUrgent(ctx, now); err != nil {
-		errs = append(errs, err)
+	if uerr == nil {
+		_, uerr = a.sendUrgent(ctx, now, a.MaxUrgentPoll-sent)
+	}
+	if uerr != nil {
+		errs = append(errs, uerr)
 	}
 	if n, err := a.Store.Prune(ctx, now); err != nil {
 		errs = append(errs, fmt.Errorf("prune: %w", err))
@@ -146,6 +158,10 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		items, err := a.Store.Unscored(ctx, now.Add(-scoreWindow), scoreBatch)
 		if err != nil || len(items) == 0 {
 			return err
+		}
+		if dl, ok := ctx.Deadline(); ok && a.ScoreBudget > 0 && time.Until(dl) < a.ScoreBudget {
+			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", time.Until(dl).Round(time.Second), "need", a.ScoreBudget)
+			return nil
 		}
 		reported, err := a.Store.UrgentTitles(ctx, a.UrgentScore, now.Add(-urgentWindow))
 		if err != nil {
@@ -199,32 +215,41 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-func (a *App) sendUrgent(ctx context.Context, now time.Time) error {
-	items, err := a.Store.PendingUrgent(ctx, a.UrgentScore, now.Add(-urgentWindow), a.MaxUrgentPoll)
+// sendUrgent sends up to limit pending urgent items and returns how many it
+// handled (sent or rejected). Each item is marked right after its send, so a
+// later call never pings it again.
+func (a *App) sendUrgent(ctx context.Context, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	items, err := a.Store.PendingUrgent(ctx, a.UrgentScore, now.Add(-urgentWindow), limit)
 	if err != nil || len(items) == 0 {
-		return err
+		return 0, err
 	}
 	// A message Telegram rejects is marked anyway: resending it would fail
 	// again and block every ping behind it.
 	var errs []error
+	n := 0
 	for _, it := range items {
 		if err := a.Send(ctx, a.renderUrgent(it)); err != nil {
 			if !telegram.IsRejected(err) {
-				return errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
+				return n, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
 			}
 			slog.Error("urgent rejected, skipped", "id", it.ID, "source", it.Source, "err", err)
 			errs = append(errs, fmt.Errorf("urgent %d rejected: %w", it.ID, err))
 			if err := a.Store.MarkUrgentRejected(ctx, it.ID, now); err != nil {
-				return errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)
+				return n, errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)
 			}
+			n++
 			continue
 		}
 		slog.Info("urgent sent", "id", it.ID, "source", it.Source, "score", it.Score)
 		if err := a.Store.MarkUrgentSent(ctx, it.ID, now); err != nil {
-			return errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)
+			return n, errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)
 		}
+		n++
 	}
-	return errors.Join(errs...)
+	return n, errors.Join(errs...)
 }
 
 // Digest sends a themed summary of the notable items since the last digest.

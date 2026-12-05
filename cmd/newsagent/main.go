@@ -23,6 +23,13 @@ import (
 	"github.com/al-maisan/newsagent/internal/telegram"
 )
 
+// runTimeout bounds one run. A scoring batch starts only while a full CLI
+// call plus scoreMargin (pings, pruning) still fits.
+const (
+	runTimeout  = 14 * time.Minute
+	scoreMargin = time.Minute
+)
+
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if err := run(); err != nil {
@@ -44,7 +51,7 @@ func run() error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	ctx, cancel = context.WithTimeout(ctx, 14*time.Minute)
+	ctx, cancel = context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 
 	st, err := store.Open(cfg.DBPath)
@@ -86,6 +93,7 @@ func run() error {
 		UrgentScore:   cfg.Thresholds.Urgent,
 		DigestScore:   cfg.Thresholds.Digest,
 		MaxUrgentPoll: cfg.Thresholds.MaxUrgentPoll,
+		ScoreBudget:   llm.DefaultTimeout + scoreMargin,
 		DailyRecap:    !cfg.Digest.EachItemOnce,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 	}

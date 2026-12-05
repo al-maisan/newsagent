@@ -24,10 +24,14 @@ type fakeModel struct {
 	reported   [][]string // alreadyReported per Score call
 	skipped    []int64    // Digest's skipped_ids
 	sentTitles [][]string // alreadySent per Digest call
+	onScore    func()     // called at the start of each Score call
 }
 
 func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []string) ([]store.Score, error) {
 	f.scoreCall++
+	if f.onScore != nil {
+		f.onScore()
+	}
 	f.reported = append(f.reported, reported)
 	if f.scoreErr != nil {
 		return nil, f.scoreErr
@@ -812,5 +816,92 @@ func TestPollSkipsLongURLs(t *testing.T) {
 		if len(p) > chunkLimit || strings.Count(p, "<a ") != strings.Count(p, "</a>") {
 			t.Fatalf("bad part %q", p)
 		}
+	}
+}
+
+func TestPollSendsPendingUrgentBeforeScoring(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10, "Next": 10}}
+	items := []store.Item{item("1", "Huge")}
+	a, sent := newApp(t, m, nil)
+	a.Sources[0].Fetch = func(context.Context) ([]store.Item, func(context.Context) error, error) { return items, nil, nil }
+	send := a.Send
+	a.Send = func(context.Context, string) error { return errors.New("down") }
+	if err := a.Poll(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+	a.Send = send
+	items = append(items, item("2", "Next"))
+	var atScore []string
+	m.onScore = func() { atScore = append([]string(nil), *sent...) }
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(atScore) != 1 || !strings.Contains(atScore[0], "Huge") {
+		t.Fatalf("pending ping not sent before scoring: %q", atScore)
+	}
+	if len(*sent) != 2 || !strings.Contains((*sent)[1], "Next") {
+		t.Fatalf("want Huge then Next once each, got %q", *sent)
+	}
+}
+
+func TestPollUrgentCapSharedByBothRounds(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10, "Big": 9, "Next": 10}}
+	items := []store.Item{item("1", "Huge"), item("2", "Big")}
+	a, sent := newApp(t, m, nil)
+	a.Sources[0].Fetch = func(context.Context) ([]store.Item, func(context.Context) error, error) { return items, nil, nil }
+	a.MaxUrgentPoll = 1
+	for i, want := range []string{"Huge", "Big", "Next"} {
+		if i == 1 {
+			items = append(items, item("3", "Next"))
+		}
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(*sent) != i+1 || !strings.Contains((*sent)[i], want) {
+			t.Fatalf("poll %d: want %s as ping %d, got %q", i, want, i+1, *sent)
+		}
+	}
+}
+
+func TestPollNoScoringNearDeadline(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10}}
+	items := []store.Item{item("1", "Huge")}
+	a, sent := newApp(t, m, nil)
+	a.Sources[0].Fetch = func(context.Context) ([]store.Item, func(context.Context) error, error) { return items, nil, nil }
+	send := a.Send
+	a.Send = func(context.Context, string) error { return errors.New("down") }
+	a.Poll(context.Background())
+	a.Send = send
+	items = append(items, item("2", "Later"))
+	a.ScoreBudget = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.scoreCall != 1 || len(*sent) != 1 || !strings.Contains((*sent)[0], "Huge") {
+		t.Fatalf("want no new batch but the pending ping: calls=%d sent=%q", m.scoreCall, *sent)
+	}
+	unscored, err := a.Store.Unscored(context.Background(), now.Add(-scoreWindow), scoreBatch)
+	if err != nil || len(unscored) != 1 || unscored[0].Title != "Later" {
+		t.Fatalf("item must wait for the next poll: %v %v", unscored, err)
+	}
+}
+
+func TestPollScoringStopsBetweenBatches(t *testing.T) {
+	m := &fakeModel{onScore: func() { time.Sleep(700 * time.Millisecond) }}
+	var items []store.Item
+	for i := range scoreBatch + 1 {
+		items = append(items, item(fmt.Sprint(i), fmt.Sprint("minor ", i)))
+	}
+	a, _ := newApp(t, m, items)
+	a.ScoreBudget = time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.scoreCall != 1 {
+		t.Fatalf("want 1 batch before the deadline check stops scoring, got %d", m.scoreCall)
 	}
 }
