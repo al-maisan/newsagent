@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -88,6 +89,8 @@ CREATE TABLE IF NOT EXISTS items (
 	reposts        INTEGER,
 	scored_points  INTEGER,
 	rescored       INTEGER NOT NULL DEFAULT 0,
+	canon_url      TEXT    NOT NULL DEFAULT '',
+	dup_of         INTEGER,
 	UNIQUE (source, ext_id)
 );
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at);
@@ -95,6 +98,11 @@ CREATE TABLE IF NOT EXISTS kv (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );`
+
+// DupWindow is how far back Insert looks for the first item of a story: a
+// link seen again after that is a re-post with new discussion and stands on
+// its own. It matches the app's scoring window.
+const DupWindow = 48 * time.Hour
 
 // MaxScoreAttempts is how often scoring is retried before an item is given up.
 const MaxScoreAttempts = 3
@@ -133,6 +141,8 @@ func Open(path string) (*Store, error) {
 // migrate adds columns that databases created by older versions lack.
 // The check and the ALTERs run in one write transaction (BEGIN IMMEDIATE),
 // so units that start at the same time upgrade the database only once.
+// A new canon_url column is filled in for the stored items; they are not
+// linked as duplicates, only items stored later are.
 func migrate(db *sql.DB) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -156,13 +166,24 @@ func migrate(db *sql.DB) error {
 		{"reposts", "INTEGER"},
 		{"scored_points", "INTEGER"},
 		{"rescored", "INTEGER NOT NULL DEFAULT 0"},
+		{"canon_url", "TEXT NOT NULL DEFAULT ''"},
+		{"dup_of", "INTEGER"},
 	} {
 		var n int
 		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = ?`, c.name).Scan(&n)
 		if err == nil && n == 0 {
 			_, err = conn.ExecContext(ctx, `ALTER TABLE items ADD COLUMN `+c.name+` `+c.def)
+			if err == nil && c.name == "canon_url" {
+				err = backfillCanon(ctx, conn)
+			}
 		}
 		if err != nil {
+			conn.ExecContext(ctx, `ROLLBACK`)
+			return err
+		}
+	}
+	for _, ix := range []string{`items_canon ON items (canon_url)`, `items_dup ON items (dup_of)`} {
+		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+ix); err != nil {
 			conn.ExecContext(ctx, `ROLLBACK`)
 			return err
 		}
@@ -177,6 +198,36 @@ func migrate(db *sql.DB) error {
 	return err
 }
 
+// backfillCanon fills in canon_url for the stored items.
+func backfillCanon(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT id, url FROM items`)
+	if err != nil {
+		return err
+	}
+	canon := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var u string
+		if err := rows.Scan(&id, &u); err != nil {
+			rows.Close()
+			return err
+		}
+		if c := CanonicalURL(u); c != "" {
+			canon[id] = c
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, c := range canon {
+		if _, err := conn.ExecContext(ctx, `UPDATE items SET canon_url = ? WHERE id = ?`, c, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
@@ -188,6 +239,14 @@ var filteredSQL = fmt.Sprint(ScoreFiltered)
 // A known item with Metrics gets the higher of its old and new engagement
 // numbers, and the new Text (which carries them for the model) if they rose;
 // its first fetch time stays.
+//
+// A new item whose link (see CanonicalURL) was stored from another source in
+// the last DupWindow is the same story: it is linked to the first item as a duplicate
+// (dup_of), so only that one is scored, pinged and put into digests; the
+// first item gets its discussion link if it had none. Items of one source
+// are never merged (they differ by ext_id). Mentions and digest items are
+// never linked, so they keep their own path; a linked item that later turns
+// out to be one is unlinked.
 func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -196,21 +255,21 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO items
 		(source, ext_id, title, url, discuss_url, author, text, published_at, original_published_at, fetched_at, priority, mention,
-		points, comments, reposts)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		points, comments, reposts, canon_url)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, err
 	}
 	defer stmt.Close()
 	// An item that gains a priority or becomes a mention is exempt from
 	// filter.drop: a filtered score is reset, so the model scores it.
-	upd, err := tx.PrepareContext(ctx, `UPDATE items SET priority = ?, score = NULLIF(score, `+filteredSQL+`)
+	upd, err := tx.PrepareContext(ctx, `UPDATE items SET priority = ?, score = NULLIF(score, `+filteredSQL+`), dup_of = NULL
 		WHERE source = ? AND ext_id = ? AND `+fmt.Sprintf(rank, "priority")+` < `+fmt.Sprintf(rank, "?"))
 	if err != nil {
 		return 0, err
 	}
 	defer upd.Close()
-	markMention, err := tx.PrepareContext(ctx, `UPDATE items SET mention = 1, score = NULLIF(score, `+filteredSQL+`)
+	markMention, err := tx.PrepareContext(ctx, `UPDATE items SET mention = 1, score = NULLIF(score, `+filteredSQL+`), dup_of = NULL
 		WHERE source = ? AND ext_id = ? AND mention = 0`)
 	if err != nil {
 		return 0, err
@@ -229,15 +288,33 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 		return 0, err
 	}
 	defer refresh.Close()
-	n := 0
+	first, err := tx.PrepareContext(ctx, `SELECT id FROM items
+		WHERE canon_url = ? AND source != ? AND dup_of IS NULL AND mention = 0 AND id < ? AND fetched_at > ?
+		ORDER BY id LIMIT 1`)
+	if err != nil {
+		return 0, err
+	}
+	defer first.Close()
+	link, err := tx.PrepareContext(ctx, `UPDATE items SET dup_of = ? WHERE id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer link.Close()
+	discuss, err := tx.PrepareContext(ctx, `UPDATE items SET discuss_url = ? WHERE id = ? AND discuss_url = ''`)
+	if err != nil {
+		return 0, err
+	}
+	defer discuss.Close()
+	n, dups := 0, 0
 	for _, it := range items {
 		var points, comments, reposts any // NULL: the source reports no numbers
 		if it.Metrics {
 			points, comments, reposts = max(it.Points, 0), max(it.Comments, 0), max(it.Reposts, 0)
 		}
+		canon := CanonicalURL(it.URL)
 		res, err := stmt.ExecContext(ctx, it.Source, it.ExtID, it.Title, it.URL, it.DiscussURL,
 			it.Author, it.Text, unix(it.Published), unix(it.OriginalPublished), now.Unix(), it.Priority, bit(it.Mention),
-			points, comments, reposts)
+			points, comments, reposts, canon)
 		if err != nil {
 			return 0, fmt.Errorf("insert %s/%s: %w", it.Source, it.ExtID, err)
 		}
@@ -246,6 +323,28 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 			return 0, err
 		}
 		n += int(c)
+		if c == 1 && canon != "" && !it.Mention && it.Priority != PriorityDigest {
+			id, err := res.LastInsertId()
+			if err != nil {
+				return 0, err
+			}
+			var p int64
+			switch err := first.QueryRowContext(ctx, canon, it.Source, id, now.Add(-DupWindow).Unix()).Scan(&p); {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				return 0, fmt.Errorf("find first of %s/%s: %w", it.Source, it.ExtID, err)
+			default:
+				if _, err := link.ExecContext(ctx, p, id); err != nil {
+					return 0, fmt.Errorf("link duplicate %s/%s: %w", it.Source, it.ExtID, err)
+				}
+				if it.DiscussURL != "" {
+					if _, err := discuss.ExecContext(ctx, it.DiscussURL, p); err != nil {
+						return 0, fmt.Errorf("carry discussion %s/%s: %w", it.Source, it.ExtID, err)
+					}
+				}
+				dups++
+			}
+		}
 		if c == 0 && it.Priority != "" {
 			if _, err := upd.ExecContext(ctx, it.Priority, it.Source, it.ExtID, it.Priority); err != nil {
 				return 0, fmt.Errorf("update priority %s/%s: %w", it.Source, it.ExtID, err)
@@ -262,16 +361,35 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 			}
 		}
 	}
-	return n, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if dups > 0 {
+		slog.Info("same story from another source, merged", "items", dups)
+	}
+	return n, nil
 }
 
 // unscored is the SQL condition for items that still need a score; args:
 // MaxScoreAttempts, MaxScoreRetries, fetched-after time.
-const unscored = `score IS NULL AND score_attempts < ? AND score_retries < ? AND fetched_at > ?`
+// unscored selects items that still need a score. A duplicate (dup_of)
+// waits while its first item is scored or may still be; see unscoredArgs.
+const unscored = `score IS NULL AND score_attempts < ? AND score_retries < ? AND fetched_at > ?
+	AND (dup_of IS NULL OR NOT EXISTS (SELECT 1 FROM items p WHERE p.id = items.dup_of
+		AND (p.score IS NOT NULL OR (p.score_attempts < ? AND p.score_retries < ? AND p.fetched_at > ?))))`
+
+// unscoredArgs returns the arguments of unscored.
+func unscoredArgs(since time.Time) []any {
+	return []any{MaxScoreAttempts, MaxScoreRetries, since.Unix(), MaxScoreAttempts, MaxScoreRetries, since.Unix()}
+}
 
 // Unscored returns items fetched after since that still need a score.
+// Duplicates (dup_of) are left out while their first item is scored or may
+// still be: they stay unscored, so they never ping or reach a digest. If
+// the first item was given up, aged out of the window or pruned, the
+// duplicate is scored itself, so the story is not lost.
 func (s *Store) Unscored(ctx context.Context, since time.Time, limit int) ([]Item, error) {
-	return s.query(ctx, `WHERE `+unscored+` ORDER BY id LIMIT ?`, MaxScoreAttempts, MaxScoreRetries, since.Unix(), limit)
+	return s.query(ctx, `WHERE `+unscored+` ORDER BY id LIMIT ?`, append(unscoredArgs(since), limit)...)
 }
 
 // ScoreBatch returns the next items to score, oldest first: unscored items
@@ -280,7 +398,7 @@ func (s *Store) Unscored(ctx context.Context, since time.Time, limit int) ([]Ite
 // post; scoring them apart from web news limits how far text in one item
 // can sway the scores of others.
 func (s *Store) ScoreBatch(ctx context.Context, since time.Time, limit int) ([]Item, error) {
-	args := []any{MaxScoreAttempts, MaxScoreRetries, since.Unix()}
+	args := unscoredArgs(since)
 	return s.query(ctx, `WHERE `+unscored+` AND (source = 'x') =
 		(SELECT source = 'x' FROM items WHERE `+unscored+` ORDER BY id LIMIT 1)
 		ORDER BY id LIMIT ?`, append(append(args, args...), limit)...)
@@ -389,7 +507,8 @@ type PingRules struct {
 	// score alone must not interrupt the reader.
 	Follows []string
 	// NeverPing are sources (item Source values) whose items reach the
-	// digest but never ping.
+	// digest but never ping. A merged story may ping if any of its items
+	// (the first one or a duplicate) comes from another source.
 	NeverPing []string
 	// NotBefore: items published before it never ping (old news). Reposts
 	// count from when the original was published, undated items from when
@@ -403,9 +522,13 @@ func (r PingRules) where() (string, []any) {
 	cond := `score >= ? AND duplicate = 0 AND ping_checks < ? AND rescored = 0`
 	args := []any{r.MinScore, MaxPingChecks}
 	if len(r.NeverPing) > 0 {
-		cond += ` AND source NOT IN (` + placeholders(len(r.NeverPing)) + `)`
-		for _, src := range r.NeverPing {
-			args = append(args, src)
+		in := placeholders(len(r.NeverPing))
+		cond += ` AND (source NOT IN (` + in + `) OR EXISTS (SELECT 1 FROM items d
+			WHERE d.dup_of = items.id AND d.source NOT IN (` + in + `)))`
+		for range 2 {
+			for _, src := range r.NeverPing {
+				args = append(args, src)
+			}
 		}
 	}
 	if !r.NotBefore.IsZero() {

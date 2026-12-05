@@ -343,14 +343,16 @@ func TestMigrateAddsPriority(t *testing.T) {
 	for _, c := range []string{"points         INTEGER,\n", "comments       INTEGER,\n", "reposts        INTEGER,\n", "scored_points  INTEGER,\n", "rescored       INTEGER NOT NULL DEFAULT 0,\n"} {
 		old = strings.Replace(old, c, "", 1)
 	}
+	old = strings.Replace(old, "canon_url      TEXT    NOT NULL DEFAULT '',\n", "", 1)
+	old = strings.Replace(old, "dup_of         INTEGER,\n", "", 1)
 	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") || strings.Contains(old, "ping_checks") ||
-		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") {
+		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") || strings.Contains(old, "canon_url") || strings.Contains(old, "dup_of") {
 		t.Fatal("test setup: a migrated column was not found in schema")
 	}
 	if _, err := db.Exec(old); err != nil {
 		t.Fatal(err)
 	}
-	db.Exec(`INSERT INTO items (source, ext_id, title, url, fetched_at) VALUES ('a', '1', 't', 'https://e', 1)`)
+	db.Exec(`INSERT INTO items (source, ext_id, title, url, fetched_at) VALUES ('a', '1', 't', 'https://e', 1), ('a', '2', 't2', 'https://e/two', ?)`, time.Now().Unix())
 	db.Close()
 	s, err := Open(path)
 	if err != nil {
@@ -363,7 +365,7 @@ func TestMigrateAddsPriority(t *testing.T) {
 	if err := s.MarkDigestSent(context.Background(), Hourly, []int64{1}, time.Now()); err != nil {
 		t.Fatalf("hourly column after migration: %v", err)
 	}
-	un, err := s.Unscored(context.Background(), time.Unix(0, 0), 10)
+	un, err := s.Unscored(context.Background(), time.Unix(0, 0), 1)
 	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != PriorityDigest {
 		t.Fatalf("mention/priority columns after migration: %v %+v", err, un)
 	}
@@ -382,6 +384,17 @@ func TestMigrateAddsPriority(t *testing.T) {
 	}
 	if _, err := s.RescoreRising(context.Background(), Rising{MinScore: 6, HNPoints: 1}, time.Unix(0, 0)); err != nil {
 		t.Fatalf("rescore after migration: %v", err)
+	}
+	var canon string
+	if err := s.db.QueryRow(`SELECT canon_url FROM items WHERE id = 2`).Scan(&canon); err != nil || canon != "e/two" {
+		t.Fatalf("canon_url not backfilled: %q %v", canon, err)
+	}
+	// A new item with the same link from another source is linked to it.
+	if _, err := s.Insert(context.Background(), []Item{{Source: "b", ExtID: "1", Title: "t", URL: "https://www.e/two/"}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if dupOf(t, s, "b", "1") != 2 {
+		t.Fatal("new item not linked to the migrated one")
 	}
 }
 
@@ -707,7 +720,7 @@ func TestScoreBatchGroupsXApart(t *testing.T) {
 	since := now.Add(-time.Hour)
 	var items []Item
 	for i, src := range []string{"hn", "x", "lwn", "x", "hn"} {
-		items = append(items, Item{Source: src, ExtID: fmt.Sprint(i), Title: fmt.Sprint(i), URL: "https://e"})
+		items = append(items, Item{Source: src, ExtID: fmt.Sprint(i), Title: fmt.Sprint(i), URL: "https://e/" + fmt.Sprint(i)})
 	}
 	s.Insert(ctx, items, now)
 	var got []string
@@ -920,5 +933,214 @@ func TestRescoreRising(t *testing.T) {
 	// X likes have their own threshold.
 	if n, err := s.RescoreRising(ctx, Rising{MinScore: 6, XLikes: 5000}, t0.Add(-time.Hour)); err != nil || n != 1 {
 		t.Fatalf("x item: %d %v", n, err)
+	}
+}
+
+func TestCanonicalURL(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"https://www.Example.com/a/b/?utm_source=hn&utm_Medium=x&id=3&fbclid=z#comments", "example.com/a/b?id=3"},
+		{"http://example.com/a/b?id=3", "example.com/a/b?id=3"},
+		{"https://example.com:443/", "example.com"},
+		{"https://example.com:8443/x", "example.com:8443/x"},
+		{"https://example.com/x?b=2&a=1&ref_src=hn", "example.com/x?a=1&b=2"},
+		{"https://gitlab.example/p/-/blob/f?ref=main", "gitlab.example/p/-/blob/f?ref=main"},
+		{"https://example.com/x?UTM_SOURCE=a", "example.com/x"},
+		{"https://example.com/Case/Path", "example.com/Case/Path"},
+		{"https://example.com/app#/post/1", "example.com/app#/post/1"},
+		{"https://example.com/app#!/post/1", "example.com/app#!/post/1"},
+		{"https://example.com/x?a=1;b=2", "example.com/x?a=1;b=2"},
+		{"https://example.com./x", "example.com/x"},
+		{"https://[2001:db8::1]/x", "[2001:db8::1]/x"},
+		{"https://www2.example.com/x", "www2.example.com/x"},
+		{"https://x.com/alice/status/1", "x.com/alice/status/1"},
+		{"ftp://example.com/x", ""},
+		{"not a url", ""},
+		{"", ""},
+	} {
+		if got := CanonicalURL(c.in); got != c.want {
+			t.Errorf("CanonicalURL(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// dupOf returns the dup_of of the item, 0 if none.
+func dupOf(t *testing.T, s *Store, source, extID string) int64 {
+	t.Helper()
+	var d sql.NullInt64
+	if err := s.db.QueryRow(`SELECT dup_of FROM items WHERE source = ? AND ext_id = ?`, source, extID).Scan(&d); err != nil {
+		t.Fatal(err)
+	}
+	return d.Int64
+}
+
+func TestInsertLinksSameStory(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	items := []Item{
+		{Source: "feed", ExtID: "f1", Title: "Story", URL: "https://blog.example/post/"},
+		{Source: "hn", ExtID: "1", Title: "Story (HN)", URL: "https://www.blog.example/post?utm_source=hn", DiscussURL: "https://news.ycombinator.com/item?id=1"},
+		{Source: "lobsters", ExtID: "l1", Title: "Story (L)", URL: "http://blog.example/post#c", DiscussURL: "https://lobste.rs/s/l1"},
+		{Source: "feed", ExtID: "f2", Title: "Same feed, same link", URL: "https://blog.example/post"},
+		{Source: "x", ExtID: "m1", Title: "@bob: mention", URL: "https://blog.example/post", Mention: true},
+		{Source: "x", ExtID: "a1", Title: "@acct: post", URL: "https://blog.example/post", Priority: PriorityDigest},
+		{Source: "x", ExtID: "t1", Title: "@a: tweet 1", URL: "https://x.com/a/status/1"},
+		{Source: "x", ExtID: "t2", Title: "@a: tweet 2", URL: "https://x.com/a/status/2"},
+		{Source: "x", ExtID: "t3", Title: "@c: tweet 3", URL: "https://x.com/c/status/3"},
+		{Source: "hn", ExtID: "3", Title: "HN on tweet 3", URL: "https://x.com/c/status/3"},
+	}
+	if n, err := s.Insert(ctx, items, now); err != nil || n != len(items) {
+		t.Fatalf("insert: %d %v", n, err)
+	}
+	for _, c := range []struct {
+		source, extID string
+		dup           bool
+	}{
+		{"feed", "f1", false}, {"hn", "1", true}, {"lobsters", "l1", true},
+		{"feed", "f2", false},                  // one source never merges its own items
+		{"x", "m1", false}, {"x", "a1", false}, // mentions and digest items keep their own path
+		{"x", "t1", false}, {"x", "t2", false}, // different tweets
+		{"x", "t3", false}, {"hn", "3", true}, // HN post about a tweet
+	} {
+		if got := dupOf(t, s, c.source, c.extID) != 0; got != c.dup {
+			t.Errorf("%s/%s: duplicate=%v, want %v", c.source, c.extID, got, c.dup)
+		}
+	}
+	un, err := s.Unscored(ctx, now.Add(-time.Hour), 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, it := range un {
+		got = append(got, it.Source+"/"+it.ExtID)
+		if it.ExtID == "f1" && it.DiscussURL != "https://news.ycombinator.com/item?id=1" {
+			t.Errorf("first item should get the first discussion link, got %q", it.DiscussURL)
+		}
+	}
+	if strings.Join(got, " ") != "feed/f1 feed/f2 x/m1 x/a1 x/t1 x/t2 x/t3" {
+		t.Fatalf("unscored: %v", got)
+	}
+
+	// The HN item shows up as a digest item later: it is unlinked and scored.
+	if _, err := s.Insert(ctx, []Item{{Source: "hn", ExtID: "1", Title: "Story (HN)", URL: "https://www.blog.example/post", Priority: PriorityDigest}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if dupOf(t, s, "hn", "1") != 0 {
+		t.Fatal("digest item must be unlinked")
+	}
+}
+
+func TestDuplicateScoredWhenFirstGivenUp(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Insert(ctx, []Item{{Source: "feed", ExtID: "1", Title: "a", URL: "https://e.example/a"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Insert(ctx, []Item{{Source: "hn", ExtID: "1", Title: "a", URL: "https://e.example/a"}}, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	since := now.Add(-time.Hour)
+	if un, _ := s.Unscored(ctx, since, 10); len(un) != 1 || un[0].Source != "feed" {
+		t.Fatalf("only the first item is scored: %v", un)
+	}
+	// The first item ages out of the window: the duplicate is scored itself.
+	if un, _ := s.Unscored(ctx, now.Add(time.Minute), 10); len(un) != 1 || un[0].Source != "hn" {
+		t.Fatalf("duplicate of an aged-out item: %v", un)
+	}
+	// The first item is given up: the duplicate is scored itself.
+	for range MaxScoreAttempts {
+		s.SaveScores(ctx, []int64{1}, nil)
+	}
+	if un, _ := s.Unscored(ctx, since, 10); len(un) != 1 || un[0].Source != "hn" {
+		t.Fatalf("duplicate of a given-up item: %v", un)
+	}
+	// Once the first item has a score, the duplicate is not scored.
+	s.db.Exec(`UPDATE items SET score = 5 WHERE id = 1`)
+	if un, _ := s.Unscored(ctx, since, 10); len(un) != 0 {
+		t.Fatalf("duplicate of a scored item: %v", un)
+	}
+	// The first item is pruned: the duplicate is scored itself.
+	s.db.Exec(`DELETE FROM items WHERE id = 1`)
+	if un, _ := s.Unscored(ctx, since, 10); len(un) != 1 || un[0].Source != "hn" {
+		t.Fatalf("duplicate of a pruned item: %v", un)
+	}
+}
+
+func TestDuplicateOnlyWithinWindow(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Insert(ctx, []Item{{Source: "feed", ExtID: "1", Title: "a", URL: "https://e.example/a"}}, now.Add(-DupWindow-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Insert(ctx, []Item{{Source: "feed", ExtID: "2", Title: "b", URL: "https://e.example/b"}}, now.Add(-DupWindow+time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Insert(ctx, []Item{{Source: "hn", ExtID: "1", Title: "a", URL: "https://e.example/a"}, {Source: "hn", ExtID: "2", Title: "b", URL: "https://e.example/b"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if dupOf(t, s, "hn", "1") != 0 {
+		t.Fatal("a re-post after DupWindow must stand on its own")
+	}
+	if dupOf(t, s, "hn", "2") == 0 {
+		t.Fatal("a re-post within DupWindow must be linked")
+	}
+}
+
+func TestNeverPingFirstItemDuplicateMayPing(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	items := []Item{
+		{Source: "quiet", ExtID: "1", Title: "a", URL: "https://e.example/a"},
+		{Source: "hn", ExtID: "1", Title: "a (HN)", URL: "https://e.example/a"},
+		{Source: "quiet", ExtID: "2", Title: "b", URL: "https://e.example/b"},
+		{Source: "quiet2", ExtID: "2", Title: "b (quiet2)", URL: "https://e.example/b"},
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveScores(ctx, []int64{1, 3}, []Score{{ID: 1, Score: 10}, {ID: 3, Score: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	r := PingRules{MinScore: 9, NeverPing: []string{"quiet", "quiet2"}}
+	urg, err := s.PendingUrgent(ctx, r, now.Add(-time.Hour), 10)
+	if err != nil || len(urg) != 1 || urg[0].ID != 1 {
+		t.Fatalf("story also on HN may ping, one only on never_ping sources may not: %v %+v", err, urg)
+	}
+}
+
+// ScoreBatch (like Unscored) leaves out a duplicate while its first item
+// is still to be scored.
+func TestScoreBatchSkipsDuplicates(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	s.Insert(ctx, []Item{{Source: "hn", ExtID: "1", Title: "a", URL: "https://e.com/story"}}, now)
+	s.Insert(ctx, []Item{{Source: "lwn", ExtID: "2", Title: "a", URL: "https://www.e.com/story?utm_source=x"}}, now)
+	b, err := s.ScoreBatch(ctx, now.Add(-time.Hour), 10)
+	if err != nil || len(b) != 1 || b[0].Source != "hn" {
+		t.Fatalf("want only the first item, got %+v (%v)", b, err)
 	}
 }
