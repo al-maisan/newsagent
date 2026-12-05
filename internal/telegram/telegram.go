@@ -38,18 +38,25 @@ type Client struct {
 // rejection only if the plain text was rejected too; any other failure of
 // the retry is returned as is, so the caller retries later.
 func (c *Client) Send(ctx context.Context, html string) error {
-	err := c.send(ctx, html, "HTML")
+	_, err := c.SendID(ctx, html)
+	return err
+}
+
+// SendID is Send that also returns the id of the message Telegram created.
+func (c *Client) SendID(ctx context.Context, html string) (int64, error) {
+	id, err := c.send(ctx, html, "HTML")
 	if !IsRejected(err) {
-		return err
+		return id, err
 	}
-	if perr := c.send(ctx, PlainText(html), ""); perr != nil {
+	id, perr := c.send(ctx, PlainText(html), "")
+	if perr != nil {
 		if IsRejected(perr) {
-			return err
+			return 0, err
 		}
-		return fmt.Errorf("plain-text resend after %v: %w", err, perr)
+		return 0, fmt.Errorf("plain-text resend after %v: %w", err, perr)
 	}
 	slog.Warn("telegram rejected HTML, sent as plain text", "err", err)
-	return nil
+	return id, nil
 }
 
 // maxRetryAfter is the longest rate-limit wait Send sits out; a longer one
@@ -58,27 +65,27 @@ const maxRetryAfter = 60 * time.Second
 
 // send posts once and, if Telegram rate-limits it (429 with retry_after),
 // waits as asked and posts once more.
-func (c *Client) send(ctx context.Context, text, parseMode string) error {
-	err := c.post(ctx, text, parseMode)
+func (c *Client) send(ctx context.Context, text, parseMode string) (int64, error) {
+	id, err := c.post(ctx, text, parseMode)
 	var e *APIError
 	if !errors.As(err, &e) || e.Code != http.StatusTooManyRequests || e.RetryAfter <= 0 {
-		return err
+		return id, err
 	}
 	wait := time.Duration(e.RetryAfter) * time.Second
 	if wait > maxRetryAfter {
-		return err
+		return 0, err
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
-		return err
+		return 0, err
 	case <-t.C:
 	}
 	return c.post(ctx, text, parseMode)
 }
 
-func (c *Client) post(ctx context.Context, text, parseMode string) error {
+func (c *Client) post(ctx context.Context, text, parseMode string) (int64, error) {
 	msg := map[string]any{
 		"chat_id":              c.ChatID,
 		"text":                 text,
@@ -87,13 +94,28 @@ func (c *Client) post(ctx context.Context, text, parseMode string) error {
 	if parseMode != "" {
 		msg["parse_mode"] = parseMode
 	}
-	body, err := json.Marshal(msg)
+	res, err := c.call(ctx, "sendMessage", msg, 1<<20)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/bot"+c.Token+"/sendMessage", bytes.NewReader(body))
+	// The message went out: a result without an id only costs its votes.
+	var sent struct {
+		MessageID int64 `json:"message_id"`
+	}
+	json.Unmarshal(res, &sent)
+	return sent.MessageID, nil
+}
+
+// call posts body to a Bot API method and returns the response's result,
+// reading at most maxBytes of the response.
+func (c *Client) call(ctx context.Context, method string, body any, maxBytes int64) (json.RawMessage, error) {
+	data, err := json.Marshal(body)
 	if err != nil {
-		return errors.New("telegram: build request failed") // the URL holds the token
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/bot"+c.Token+"/"+method, bytes.NewReader(data))
+	if err != nil {
+		return nil, errors.New("telegram: build request failed") // the URL holds the token
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(req)
@@ -103,24 +125,104 @@ func (c *Client) post(ctx context.Context, text, parseMode string) error {
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return fmt.Errorf("telegram: %w", err)
+		return nil, fmt.Errorf("telegram: %w", err)
 	}
 	defer resp.Body.Close()
 	var r struct {
-		OK          bool   `json:"ok"`
-		Description string `json:"description"`
+		OK          bool            `json:"ok"`
+		Description string          `json:"description"`
+		Result      json.RawMessage `json:"result"`
 		Parameters  struct {
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err := json.Unmarshal(raw, &r); err != nil {
-		return fmt.Errorf("telegram: http %d: bad response", resp.StatusCode)
+		return nil, fmt.Errorf("telegram: http %d: bad response", resp.StatusCode)
 	}
 	if !r.OK {
-		return &APIError{Code: resp.StatusCode, Description: r.Description, RetryAfter: r.Parameters.RetryAfter}
+		return nil, &APIError{Code: resp.StatusCode, Description: r.Description, RetryAfter: r.Parameters.RetryAfter}
 	}
-	return nil
+	return r.Result, nil
+}
+
+// Update is the part of a Bot API update newsagent reads: a message, or a
+// change of the reactions a user set on a message.
+type Update struct {
+	UpdateID        int64            `json:"update_id"`
+	Message         *Message         `json:"message"`
+	MessageReaction *MessageReaction `json:"message_reaction"`
+}
+
+// Message is an incoming message.
+type Message struct {
+	MessageID int64  `json:"message_id"`
+	From      *User  `json:"from"`
+	Chat      Chat   `json:"chat"`
+	Date      int64  `json:"date"`
+	Text      string `json:"text"`
+	// ReplyTo is the message this one replies to; only its id is read.
+	ReplyTo *struct {
+		MessageID int64 `json:"message_id"`
+	} `json:"reply_to_message"`
+}
+
+// MessageReaction is a change of the reactions a user set on a message.
+type MessageReaction struct {
+	Chat        Chat       `json:"chat"`
+	MessageID   int64      `json:"message_id"`
+	User        *User      `json:"user"`
+	Date        int64      `json:"date"`
+	OldReaction []Reaction `json:"old_reaction"`
+	NewReaction []Reaction `json:"new_reaction"`
+}
+
+// Reaction is a reaction type; Emoji is set for type "emoji".
+type Reaction struct {
+	Type  string `json:"type"`
+	Emoji string `json:"emoji"`
+}
+
+// User is a Telegram user or bot.
+type User struct {
+	ID    int64 `json:"id"`
+	IsBot bool  `json:"is_bot"`
+}
+
+// Chat is a Telegram chat.
+type Chat struct {
+	ID   int64  `json:"id"`
+	Type string `json:"type"`
+}
+
+// UpdatesLimit is how many updates Updates asks for at once.
+const UpdatesLimit = 20
+
+// Updates fetches pending messages and reactions with getUpdates, without
+// waiting for new ones. offset > 0 confirms every update before it, so
+// Telegram drops them; offset 0 returns the earliest unconfirmed updates.
+// Only one program may read a bot's updates: never call this with a bot
+// token another program reads updates for.
+func (c *Client) Updates(ctx context.Context, offset int64) ([]Update, error) {
+	req := map[string]any{
+		"limit":           UpdatesLimit,
+		"timeout":         0,
+		"allowed_updates": []string{"message", "message_reaction"},
+	}
+	if offset > 0 {
+		req["offset"] = offset
+	}
+	// A message can carry the message it replies to, both up to 4096
+	// characters plus link entities: allow for UpdatesLimit large ones.
+	res, err := c.call(ctx, "getUpdates", req, 8<<20)
+	if err != nil {
+		return nil, err
+	}
+	var ups []Update
+	if err := json.Unmarshal(res, &ups); err != nil {
+		return nil, errors.New("telegram: getUpdates: bad result")
+	}
+	return ups, nil
 }
 
 // APIError is an error response from the Bot API.

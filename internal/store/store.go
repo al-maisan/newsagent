@@ -97,6 +97,19 @@ CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at);
 CREATE TABLE IF NOT EXISTS kv (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sent_messages (
+	message_id INTEGER NOT NULL,
+	item_id    INTEGER NOT NULL,
+	sent_at    INTEGER NOT NULL,
+	PRIMARY KEY (message_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS sent_messages_sent ON sent_messages (sent_at);
+CREATE TABLE IF NOT EXISTS feedback (
+	item_id  INTEGER PRIMARY KEY,
+	title    TEXT    NOT NULL,
+	vote     INTEGER NOT NULL CHECK (vote IN (-1, 1)),
+	voted_at INTEGER NOT NULL
 );`
 
 // DupWindow is how far back Insert looks for the first item of a story: a
@@ -691,16 +704,137 @@ const Retention = 30 * 24 * time.Hour
 // filter them, so only their row stops them from coming back as new.
 const UndatedRetention = 365 * 24 * time.Hour
 
+// FeedbackRetention is how long the reader's votes are kept.
+const FeedbackRetention = 365 * 24 * time.Hour
+
 // Prune deletes items older than Retention, or UndatedRetention for items
-// without a publish date.
+// without a publish date, the record of messages sent before Retention
+// (votes on them are no longer taken) and votes older than
+// FeedbackRetention. It returns how many items it deleted.
 func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM items
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM items
 		WHERE (published_at > 0 AND fetched_at < ?) OR fetched_at < ?`,
 		now.Add(-Retention).Unix(), now.Add(-UndatedRetention).Unix())
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sent_messages WHERE sent_at < ?`, now.Add(-Retention).Unix()); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM feedback WHERE voted_at < ?`, now.Add(-FeedbackRetention).Unix()); err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
+// RecordMessage remembers which items a sent Telegram message shows, so the
+// reader's vote on it can be attributed.
+func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []int64, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range itemIDs {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_messages (message_id, item_id, sent_at) VALUES (?, ?, ?)`,
+			messageID, id, now.Unix()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Vote is the reader's vote on a sent message: +1 (liked), -1 (disliked) or
+// 0 (vote withdrawn). At is when the reader voted.
+type Vote struct {
+	MessageID int64
+	Value     int
+	At        time.Time
+}
+
+// ApplyVotes applies votes in order to the items of their messages, in one
+// transaction: a later vote on an item replaces an earlier one. Applying the
+// same votes again gives the same result. Votes on messages that are not
+// recorded (alarms, other programs' messages, pruned) are ignored, and so
+// are votes on messages showing more than maxItems items: such a vote is
+// likely about the whole digest, not each item in it. It returns how many
+// votes were applied and how many were ignored for showing too many items.
+func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) (applied, tooMany int, err error) {
+	if len(votes) == 0 {
+		return 0, 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	for _, v := range votes {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_messages WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
+			return 0, 0, err
+		}
+		if n == 0 {
+			continue
+		}
+		if n > maxItems {
+			tooMany++
+			continue
+		}
+		applied++
+		switch v.Value {
+		case 1, -1:
+			_, err = tx.ExecContext(ctx, `INSERT INTO feedback (item_id, title, vote, voted_at)
+				SELECT i.id, i.title, ?, ? FROM sent_messages m JOIN items i ON i.id = m.item_id WHERE m.message_id = ?
+				ON CONFLICT (item_id) DO UPDATE SET title = excluded.title, vote = excluded.vote, voted_at = excluded.voted_at`,
+				v.Value, v.At.Unix(), v.MessageID)
+		case 0:
+			_, err = tx.ExecContext(ctx, `DELETE FROM feedback WHERE item_id IN
+				(SELECT item_id FROM sent_messages WHERE message_id = ?)`, v.MessageID)
+		default:
+			err = fmt.Errorf("apply votes: bad vote %d", v.Value)
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return applied, tooMany, tx.Commit()
+}
+
+// Feedback returns the titles of the items the reader liked and disliked,
+// newest vote first, at most limit of each.
+func (s *Store) Feedback(ctx context.Context, limit int) (liked, disliked []string, err error) {
+	for _, v := range []struct {
+		vote int
+		out  *[]string
+	}{{1, &liked}, {-1, &disliked}} {
+		rows, err := s.db.QueryContext(ctx, `SELECT title FROM feedback WHERE vote = ? ORDER BY voted_at DESC, item_id DESC LIMIT ?`, v.vote, limit)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var t string
+			if err := rows.Scan(&t); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			*v.out = append(*v.out, t)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return liked, disliked, nil
 }
 
 // Get returns the value for key, or "" if unset.

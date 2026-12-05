@@ -82,6 +82,9 @@ type App struct {
 	// that scored below DigestScore is scored once more (see
 	// store.RescoreRising; 0: off).
 	RescoreHN, RescoreX int
+	// Feedback, if set, reads the reader's votes at the start of each poll
+	// (off by default; see Feedback).
+	Feedback *Feedback
 }
 
 const (
@@ -112,6 +115,11 @@ const (
 func (a *App) Poll(ctx context.Context) error {
 	now := a.Now()
 	var errs []error
+	// Votes first: they are cheap and inform this poll's scoring.
+	if err := a.readFeedback(ctx); err != nil {
+		slog.Warn("reading feedback failed", "err", err)
+		errs = append(errs, err)
+	}
 	failed := 0
 	for _, src := range a.Sources {
 		items, commit, err := src.Fetch(ctx)
@@ -394,7 +402,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 			continue
 		}
 		q.pings--
-		err = a.Send(ctx, a.renderUrgent(it))
+		err = a.sendItems(ctx, a.renderUrgent(it), []int64{it.ID})
 		rejected := telegram.IsRejected(err)
 		if err != nil && !rejected {
 			return true, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
@@ -537,7 +545,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 	parts := telegram.SplitParts(msg, chunkLimit)
 	sent := make([]bool, len(parts))
 	for i, part := range parts {
-		if err := a.Send(ctx, part.Text); err != nil {
+		if err := a.sendItems(ctx, part.Text, partIDs(spans, part)); err != nil {
 			if !telegram.IsRejected(err) {
 				return errors.Join(append(errs, fmt.Errorf("send digest: %w", err))...)
 			}
@@ -592,6 +600,17 @@ func countUnscoredMentions(items []store.Item, scored map[int64]bool) int {
 type span struct {
 	start, end int
 	ids        []int64
+}
+
+// partIDs returns the ids of the items shown by lines in part.
+func partIDs(spans []span, p telegram.Part) []int64 {
+	var ids []int64
+	for _, s := range spans {
+		if p.Start < s.end && s.start < p.End {
+			ids = append(ids, s.ids...)
+		}
+	}
+	return ids
 }
 
 // delivered keeps the ids shown by at least one line whose parts were all
