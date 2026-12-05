@@ -786,11 +786,16 @@ func TestPollSkipsLongURLs(t *testing.T) {
 	edge.URL = "https://e.com/?" + strings.Repeat("&", 406) + strings.Repeat("b", 3)
 	discuss := item("discuss", "Discuss")
 	discuss.DiscussURL = "https://e.com/c/" + strings.Repeat("c", 5000)
+	fallback := item("fallback", "Fallback") // long URL, usable discussion link
+	fallback.URL = long.URL
+	fallback.DiscussURL = "https://e.com/hn"
+	both := item("both", "Both") // both links too long
+	both.URL, both.DiscussURL = long.URL, discuss.DiscussURL
 	if n := len(esc(edge.URL)); n != maxURLBytes {
 		t.Fatalf("edge URL is %d bytes escaped", n)
 	}
-	m := &fakeModel{scores: map[string]int{"Long": 6, "Escaped": 6, "Edge": 6, "Discuss": 6}}
-	a, sent := newApp(t, m, []store.Item{long, escaped, edge, discuss})
+	m := &fakeModel{scores: map[string]int{"Long": 6, "Escaped": 6, "Edge": 6, "Discuss": 6, "Fallback": 6, "Both": 6}}
+	a, sent := newApp(t, m, []store.Item{long, escaped, edge, discuss, fallback, both})
 	if err := a.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -798,9 +803,10 @@ func TestPollSkipsLongURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := strings.Join(*sent, "\n")
-	if strings.Contains(all, "aaaa") || strings.Contains(all, "cccc") || strings.Count(all, "<a ") != 2 ||
-		!strings.Contains(all, `href="`+esc(edge.URL)+`"`) || !strings.Contains(all, `href="https://e.com/discuss"`) {
-		t.Fatalf("want only the edge and discuss links, got %q", all)
+	if strings.Contains(all, "aaaa") || strings.Contains(all, "cccc") || strings.Count(all, "<a ") != 3 ||
+		!strings.Contains(all, `href="`+esc(edge.URL)+`"`) || !strings.Contains(all, `href="https://e.com/discuss"`) ||
+		!strings.Contains(all, `href="https://e.com/hn"`) {
+		t.Fatalf("want only the edge, discuss and fallback links, got %q", all)
 	}
 	for _, p := range *sent {
 		if len(p) > chunkLimit || strings.Count(p, "<a ") != strings.Count(p, "</a>") {
