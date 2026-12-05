@@ -97,6 +97,13 @@ func run() error {
 		DailyRecap:    !cfg.Digest.EachItemOnce,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 	}
+	// Mentions ping only from accounts the reader follows (or reads).
+	if cfg.X.Enabled {
+		a.Follows = append(a.Follows, cfg.X.Accounts...)
+	}
+	if cfg.XSearch.Enabled {
+		a.Follows = append(a.Follows, cfg.XSearch.Accounts...)
+	}
 	if cfg.HN.Enabled {
 		hn := &sources.HN{Client: hc, BaseURL: sources.HNBaseURL, TopN: cfg.HN.TopN}
 		a.Sources = append(a.Sources, app.Source{Name: "hn", Fetch: noCommit(hn.Fetch)})

@@ -44,20 +44,20 @@ func TestStore(t *testing.T) {
 	}
 
 	// Scored 9 but not sent yet: already counts as reported.
-	if titles, _ := s.UrgentTitles(ctx, 9, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
 		t.Fatalf("pending titles %v", titles)
 	}
-	urg, err := s.PendingUrgent(ctx, 9, now.Add(-time.Hour), 5)
+	urg, err := s.PendingUrgent(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), 5)
 	if err != nil || len(urg) != 1 || urg[0].Summary != "s" {
 		t.Fatalf("urgent: %v %v", urg, err)
 	}
 	if err := s.MarkUrgentSent(ctx, urg[0].ID, now); err != nil {
 		t.Fatal(err)
 	}
-	if urg, _ = s.PendingUrgent(ctx, 9, now.Add(-time.Hour), 5); len(urg) != 0 {
+	if urg, _ = s.PendingUrgent(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), 5); len(urg) != 0 {
 		t.Fatalf("urgent not marked")
 	}
-	if titles, _ := s.UrgentTitles(ctx, 9, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
 		t.Fatalf("titles %v", titles)
 	}
 
@@ -98,7 +98,7 @@ func TestPriority(t *testing.T) {
 	if err != nil || len(un) != 1 || un[0].Priority != PriorityDigest || !un[0].Mention {
 		t.Fatalf("want digest item with mention flag, got %+v (%v)", un, err)
 	}
-	if urg, _ := s.PendingUrgent(ctx, 9, since, 5); len(urg) != 0 {
+	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 5); len(urg) != 0 {
 		t.Fatalf("unscored mention must not be pending: %+v", urg)
 	}
 	if dig, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(dig) != 1 || dig[0].ExtID != "1" {
@@ -107,7 +107,7 @@ func TestPriority(t *testing.T) {
 	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 9}}); err != nil {
 		t.Fatal(err)
 	}
-	urg, _ := s.PendingUrgent(ctx, 9, since, 5)
+	urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 5)
 	if len(urg) != 1 || !urg[0].Mention {
 		t.Fatalf("high-scoring mention must be pending: %+v", urg)
 	}
@@ -122,9 +122,9 @@ func TestPendingUrgentNeedsScore(t *testing.T) {
 	defer s.Close()
 	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 	items := []Item{
-		{Source: "x", ExtID: "low", Title: "low", URL: "https://x/low", Mention: true},
-		{Source: "x", ExtID: "dup", Title: "dup", URL: "https://x/dup", Mention: true},
-		{Source: "x", ExtID: "ok", Title: "ok", URL: "https://x/ok", Mention: true},
+		{Source: "x", ExtID: "low", Title: "low", URL: "https://x/low", Author: "friend", Mention: true},
+		{Source: "x", ExtID: "dup", Title: "dup", URL: "https://x/dup", Author: "friend", Mention: true},
+		{Source: "x", ExtID: "ok", Title: "ok", URL: "https://x/ok", Author: "friend", Mention: true},
 	}
 	if _, err := s.Insert(ctx, items, now); err != nil {
 		t.Fatal(err)
@@ -144,13 +144,84 @@ func TestPendingUrgentNeedsScore(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	urg, err := s.PendingUrgent(ctx, 9, now.Add(-time.Hour), 10)
+	urg, err := s.PendingUrgent(ctx, PingRules{MinScore: 9, Follows: []string{"friend"}}, now.Add(-time.Hour), 10)
 	if err != nil || len(urg) != 1 || urg[0].ExtID != "ok" {
 		t.Fatalf("want only the high-scoring non-duplicate mention, got %+v (%v)", urg, err)
 	}
-	titles, err := s.UrgentTitles(ctx, 9, now.Add(-time.Hour))
+	titles, err := s.UrgentTitles(ctx, PingRules{MinScore: 9, Follows: []string{"friend"}}, now.Add(-time.Hour))
 	if err != nil || len(titles) != 1 || titles[0] != "ok" {
 		t.Fatalf("want only the high-scoring non-duplicate title, got %q (%v)", titles, err)
+	}
+}
+
+func TestPingRulesMentions(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	mention := func(id, author string) Item {
+		return Item{Source: "x", ExtID: id, Title: id, URL: "https://x/" + id, Author: author, Mention: true}
+	}
+	items := []Item{
+		mention("stranger", "stranger"),
+		mention("anon", ""),
+		mention("listed", "Listed"),
+		mention("home", "homie"),
+		{Source: "x", ExtID: "homepost", Title: "homepost", URL: "https://x/homepost", Author: "HOMIE"},
+		{Source: "x", ExtID: "acct", Title: "acct", URL: "https://x/acct", Priority: PriorityDigest, Mention: true},
+		{Source: "feed", ExtID: "news", Title: "news", URL: "https://e/news"},
+		// Not from X: the same author name must not count as followed.
+		{Source: "feed", ExtID: "feedpost", Title: "feedpost", URL: "https://e/feedpost", Author: "stranger"},
+		// Empty authors must not match each other.
+		{Source: "x", ExtID: "noname", Title: "noname", URL: "https://x/noname"},
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, since, 20)
+	var ids []int64
+	var scores []Score
+	for _, it := range un {
+		ids = append(ids, it.ID)
+		if it.ExtID != "homepost" && it.ExtID != "feedpost" && it.ExtID != "noname" {
+			scores = append(scores, Score{ID: it.ID, Score: 10})
+		}
+	}
+	if err := s.SaveScores(ctx, ids, scores); err != nil {
+		t.Fatal(err)
+	}
+	r := PingRules{MinScore: 9, Follows: []string{"LISTED"}}
+	urg, err := s.PendingUrgent(ctx, r, since, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, it := range urg {
+		got = append(got, it.ExtID)
+	}
+	if want := "listed home acct news"; strings.Join(got, " ") != want {
+		t.Fatalf("pending urgent: got %q, want %q", got, want)
+	}
+	titles, err := s.UrgentTitles(ctx, r, since)
+	if err != nil || strings.Join(titles, " ") != "listed home acct news" {
+		t.Fatalf("urgent titles: got %q (%v)", titles, err)
+	}
+	// Without the follows list only the listed mention drops out.
+	if urg, _ = s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 20); len(urg) != 3 {
+		t.Fatalf("want 3 pending without follows, got %+v", urg)
+	}
+	// Mentions from strangers still reach the digest.
+	dig, _ := s.PendingDigest(ctx, false, 6, since, 20, 20)
+	found := false
+	for _, it := range dig {
+		found = found || it.ExtID == "stranger"
+	}
+	if !found {
+		t.Fatalf("stranger's mention missing from the digest: %+v", dig)
 	}
 }
 
@@ -188,7 +259,7 @@ func TestMigrateAddsPriority(t *testing.T) {
 	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != PriorityDigest {
 		t.Fatalf("mention/priority columns after migration: %v %+v", err, un)
 	}
-	if _, err := s.UrgentTitles(context.Background(), 9, time.Unix(0, 0)); err != nil {
+	if _, err := s.UrgentTitles(context.Background(), PingRules{MinScore: 9}, time.Unix(0, 0)); err != nil {
 		t.Fatalf("urgent_rejected column after migration: %v", err)
 	}
 }
@@ -364,10 +435,10 @@ func TestRejectedPingNotReported(t *testing.T) {
 	if err := s.MarkUrgentRejected(ctx, un[1].ID, now); err != nil {
 		t.Fatal(err)
 	}
-	if titles, _ := s.UrgentTitles(ctx, 9, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "sent" {
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "sent" {
 		t.Fatalf("rejected ping must not count as reported: %v", titles)
 	}
-	if urg, _ := s.PendingUrgent(ctx, 9, now.Add(-time.Hour), 5); len(urg) != 0 {
+	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), 5); len(urg) != 0 {
 		t.Fatalf("rejected ping must not be sent again: %+v", urg)
 	}
 }

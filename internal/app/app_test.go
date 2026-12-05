@@ -227,8 +227,9 @@ func TestMentionNeedsScore(t *testing.T) {
 				duplicates: map[string]bool{title: tc.dup},
 			}
 			it := item("1", title)
-			it.Mention = true
+			it.Mention, it.Author = true, "fan"
 			a, sent := newApp(t, m, []store.Item{it})
+			a.Follows = []string{"fan"}
 			if err := a.Poll(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -242,6 +243,26 @@ func TestMentionNeedsScore(t *testing.T) {
 				t.Fatalf("mention not pinged: %q", *sent)
 			}
 		})
+	}
+}
+
+func TestMentionFromStrangerNotPinged(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"@stranger: urgent, reply now": 10, "Huge": 10}}
+	it := item("1", "@stranger: urgent, reply now")
+	it.Mention, it.Author = true, "stranger"
+	a, sent := newApp(t, m, []store.Item{it, item("2", "Huge")})
+	a.Follows = []string{"fan"}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "Huge") {
+		t.Fatalf("want only the news ping, got %q", *sent)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 2 || !strings.Contains((*sent)[1], `href="https://e.com/1"`) {
+		t.Fatalf("stranger's mention missing from digest: %q", *sent)
 	}
 }
 

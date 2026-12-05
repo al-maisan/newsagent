@@ -26,7 +26,7 @@ type Item struct {
 	Score      int
 	Summary    string
 	Priority   string // "", PriorityDigest
-	Mention    bool   // an X mention of the reader; pinged only with the urgent score
+	Mention    bool   // an X mention of the reader; pinged only per PingRules
 }
 
 // Item priorities: digest items always reach the digest.
@@ -261,22 +261,48 @@ func (s *Store) KeepAccountsInDigest(ctx context.Context, accounts []string) err
 	return err
 }
 
-// PendingUrgent returns high-scoring, non-duplicate items not sent yet,
+// PingRules decide which items may ping.
+type PingRules struct {
+	MinScore int // thresholds.urgent
+	// Follows are X usernames (any case) whose mentions may ping. Mentions
+	// from authors seen in the home timeline or an account feed, and
+	// mentions that are also posts of an account feed, may ping too. Other
+	// mentions reach the digest at most: anyone can write a mention, so its
+	// score alone must not interrupt the reader.
+	Follows []string
+}
+
+// where returns the SQL condition for items that may ping.
+func (r PingRules) where() (string, []any) {
+	cond := `score >= ? AND duplicate = 0 AND (mention = 0 OR priority = 'digest'
+		OR (author != '' AND EXISTS (SELECT 1 FROM items f WHERE f.source = 'x' AND f.mention = 0
+			AND f.author != '' AND lower(f.author) = lower(items.author)))`
+	args := []any{r.MinScore}
+	if len(r.Follows) > 0 {
+		cond += ` OR lower(author) IN (` + strings.TrimSuffix(strings.Repeat("?,", len(r.Follows)), ",") + `)`
+		for _, f := range r.Follows {
+			args = append(args, strings.ToLower(f))
+		}
+	}
+	return cond + `)`, args
+}
+
+// PendingUrgent returns the items that may ping and were not sent yet,
 // mentions first.
-func (s *Store) PendingUrgent(ctx context.Context, minScore int, since time.Time, limit int) ([]Item, error) {
-	return s.query(ctx, `WHERE score >= ? AND duplicate = 0
-		AND urgent_sent_at IS NULL AND fetched_at > ?
-		ORDER BY mention DESC, score DESC, id LIMIT ?`, minScore, since.Unix(), limit)
+func (s *Store) PendingUrgent(ctx context.Context, r PingRules, since time.Time, limit int) ([]Item, error) {
+	cond, args := r.where()
+	return s.query(ctx, `WHERE `+cond+` AND urgent_sent_at IS NULL AND fetched_at > ?
+		ORDER BY mention DESC, score DESC, id LIMIT ?`, append(args, since.Unix(), limit)...)
 }
 
 // UrgentTitles returns titles of items pinged after since and of items
 // PendingUrgent would still send, so the model can flag repeats of the same
 // story even before the first one went out.
-func (s *Store) UrgentTitles(ctx context.Context, minScore int, since time.Time) ([]string, error) {
+func (s *Store) UrgentTitles(ctx context.Context, r PingRules, since time.Time) ([]string, error) {
+	cond, args := r.where()
 	rows, err := s.db.QueryContext(ctx, `SELECT title FROM items
-		WHERE (urgent_sent_at > ? AND urgent_rejected = 0) OR (urgent_sent_at IS NULL AND fetched_at > ?
-			AND score >= ? AND duplicate = 0)
-		ORDER BY urgent_sent_at IS NULL, urgent_sent_at, id`, since.Unix(), since.Unix(), minScore)
+		WHERE (urgent_sent_at > ? AND urgent_rejected = 0) OR (urgent_sent_at IS NULL AND fetched_at > ? AND `+cond+`)
+		ORDER BY urgent_sent_at IS NULL, urgent_sent_at, id`, append([]any{since.Unix(), since.Unix()}, args...)...)
 	if err != nil {
 		return nil, err
 	}
