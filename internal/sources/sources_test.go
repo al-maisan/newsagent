@@ -106,7 +106,8 @@ func TestHNFetch(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("want 2 stories, got %+v", items)
 	}
-	if items[0].URL != "https://e.com" || items[0].Text != "100 points, 5 comments" {
+	if items[0].URL != "https://e.com" || items[0].Text != "100 points, 5 comments" ||
+		!items[0].Metrics || items[0].Points != 100 || items[0].Comments != 5 {
 		t.Fatalf("bad item %+v", items[0])
 	}
 	if items[1].URL != "https://news.ycombinator.com/item?id=2" {
@@ -139,7 +140,7 @@ func TestXFetch(t *testing.T) {
 		case "/users/me":
 			fmt.Fprint(w, `{"data":{"id":"42"}}`)
 		case "/users/42/timelines/reverse_chronological":
-			fmt.Fprint(w, `{"data":[{"id":"900","text":"hello &amp; world","author_id":"7","created_at":"2026-11-23T09:00:00.000Z","public_metrics":{"like_count":3}}],
+			fmt.Fprint(w, `{"data":[{"id":"900","text":"hello &amp; world","author_id":"7","created_at":"2026-11-23T09:00:00.000Z","public_metrics":{"like_count":3,"retweet_count":4,"reply_count":5}}],
 				"meta":{"newest_id":"900","result_count":1}}`)
 		case "/users":
 			fmt.Fprint(w, `{"data":[{"id":"7","username":"bob"}]}`)
@@ -158,7 +159,8 @@ func TestXFetch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 1 || items[0].URL != "https://x.com/bob/status/900" || items[0].Title != "@bob: hello & world" {
+	if len(items) != 1 || items[0].URL != "https://x.com/bob/status/900" || items[0].Title != "@bob: hello & world" ||
+		!items[0].Metrics || items[0].Points != 3 || items[0].Reposts != 4 || items[0].Comments != 5 {
 		t.Fatalf("unexpected %+v", items)
 	}
 	if kv[kvXUserID] != "42" || kv[kvXReads+"2026-11-23"] != "1" {

@@ -59,7 +59,8 @@ func TestXSearchFetch(t *testing.T) {
 	}
 	if len(items) != 3 || items[1].ExtID != "1009" || items[1].Source != "x" || items[1].Title != "@bob: hi & bye" ||
 		items[1].URL != "https://x.com/bob/status/1009" || !items[1].Published.Equal(time.Date(2026, 11, 24, 10, 59, 2, 0, time.UTC)) ||
-		!strings.Contains(items[1].Text, "likes 3, reposts 1, replies 2") {
+		!strings.Contains(items[1].Text, "likes 3, reposts 1, replies 2") ||
+		!items[1].Metrics || items[1].Points != 3 || items[1].Reposts != 1 || items[1].Comments != 2 {
 		t.Fatalf("bad items %+v", items)
 	}
 	first := (*queries)[0]
@@ -245,6 +246,7 @@ func TestXSearchReposts(t *testing.T) {
 	it := items[0]
 	if it.ExtID != "4001" || it.URL != "https://x.com/orig/status/4001" || it.Title != "@Bell reposted @orig: the full original text" ||
 		it.Author != "Bell" || it.Priority != store.PriorityDigest || !strings.Contains(it.Text, "reposts 9, replies 4") ||
+		it.Points != 617 || it.Reposts != 9 || it.Comments != 4 ||
 		!it.Published.Equal(time.Date(2026, 11, 24, 6, 21, 32, 0, time.UTC)) ||
 		!it.OriginalPublished.Equal(time.Date(2026, 11, 20, 2, 12, 15, 0, time.UTC)) {
 		t.Fatalf("bad repost item %+v", it)

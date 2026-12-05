@@ -30,6 +30,13 @@ type Item struct {
 	Summary           string
 	Priority          string // "", PriorityDigest
 	Mention           bool   // an X mention of the reader; pinged only per PingRules
+	// Engagement, for sources that report it (Metrics set): HN points and
+	// comments; X likes (Points), replies (Comments) and reposts. A later
+	// fetch can raise them and update Text, never lower them (see Insert).
+	Metrics  bool
+	Points   int
+	Comments int
+	Reposts  int
 }
 
 // Item priorities: digest items always reach the digest.
@@ -76,6 +83,11 @@ CREATE TABLE IF NOT EXISTS items (
 	hourly_sent_at INTEGER,
 	priority       TEXT    NOT NULL DEFAULT '',
 	mention        INTEGER NOT NULL DEFAULT 0,
+	points         INTEGER,
+	comments       INTEGER,
+	reposts        INTEGER,
+	scored_points  INTEGER,
+	rescored       INTEGER NOT NULL DEFAULT 0,
 	UNIQUE (source, ext_id)
 );
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at);
@@ -139,6 +151,11 @@ func migrate(db *sql.DB) error {
 		{"urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
 		{"ping_checks", "INTEGER NOT NULL DEFAULT 0"},
 		{"original_published_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"points", "INTEGER"},
+		{"comments", "INTEGER"},
+		{"reposts", "INTEGER"},
+		{"scored_points", "INTEGER"},
+		{"rescored", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = ?`, c.name).Scan(&n)
@@ -168,6 +185,9 @@ var filteredSQL = fmt.Sprint(ScoreFiltered)
 // Insert stores items that are not known yet and returns how many were new.
 // A known item gets the higher of its old and new priority, so a post seen
 // in the home timeline first still counts once it shows up as a mention.
+// A known item with Metrics gets the higher of its old and new engagement
+// numbers, and the new Text (which carries them for the model) if they rose;
+// its first fetch time stays.
 func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -175,8 +195,9 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO items
-		(source, ext_id, title, url, discuss_url, author, text, published_at, original_published_at, fetched_at, priority, mention)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(source, ext_id, title, url, discuss_url, author, text, published_at, original_published_at, fetched_at, priority, mention,
+		points, comments, reposts)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, err
 	}
@@ -195,10 +216,28 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 		return 0, err
 	}
 	defer markMention.Close()
+	// Numbers never go down: X sources mostly see a known post again through
+	// someone's repost, whose own numbers are lower. Text (which shows the
+	// numbers) changes only when none fell and some rose, so it matches the
+	// stored ones. SET expressions see the row's old values.
+	refresh, err := tx.PrepareContext(ctx, `UPDATE items SET
+		text = CASE WHEN ?1 >= COALESCE(points, 0) AND ?2 >= COALESCE(comments, 0) AND ?3 >= COALESCE(reposts, 0)
+			AND (?1 > COALESCE(points, 0) OR ?2 > COALESCE(comments, 0) OR ?3 > COALESCE(reposts, 0)) THEN ?4 ELSE text END,
+		points = MAX(COALESCE(points, 0), ?1), comments = MAX(COALESCE(comments, 0), ?2), reposts = MAX(COALESCE(reposts, 0), ?3)
+		WHERE source = ?5 AND ext_id = ?6`)
+	if err != nil {
+		return 0, err
+	}
+	defer refresh.Close()
 	n := 0
 	for _, it := range items {
+		var points, comments, reposts any // NULL: the source reports no numbers
+		if it.Metrics {
+			points, comments, reposts = max(it.Points, 0), max(it.Comments, 0), max(it.Reposts, 0)
+		}
 		res, err := stmt.ExecContext(ctx, it.Source, it.ExtID, it.Title, it.URL, it.DiscussURL,
-			it.Author, it.Text, unix(it.Published), unix(it.OriginalPublished), now.Unix(), it.Priority, bit(it.Mention))
+			it.Author, it.Text, unix(it.Published), unix(it.OriginalPublished), now.Unix(), it.Priority, bit(it.Mention),
+			points, comments, reposts)
 		if err != nil {
 			return 0, fmt.Errorf("insert %s/%s: %w", it.Source, it.ExtID, err)
 		}
@@ -215,6 +254,11 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 		if c == 0 && it.Mention {
 			if _, err := markMention.ExecContext(ctx, it.Source, it.ExtID); err != nil {
 				return 0, fmt.Errorf("mark mention %s/%s: %w", it.Source, it.ExtID, err)
+			}
+		}
+		if c == 0 && it.Metrics {
+			if _, err := refresh.ExecContext(ctx, points, comments, reposts, it.Text, it.Source, it.ExtID); err != nil {
+				return 0, fmt.Errorf("refresh engagement %s/%s: %w", it.Source, it.ExtID, err)
 			}
 		}
 	}
@@ -258,7 +302,8 @@ func (s *Store) CountScoreRetry(ctx context.Context, ids []int64) error {
 }
 
 // SaveScores stores scores and counts a failed attempt for every id in
-// attempted that did not get a score.
+// attempted that did not get a score. It notes the points each score saw,
+// for RescoreRising.
 func (s *Store) SaveScores(ctx context.Context, attempted []int64, scores []Score) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -271,7 +316,7 @@ func (s *Store) SaveScores(ctx context.Context, attempted []int64, scores []Scor
 		}
 	}
 	for _, sc := range scores {
-		if _, err := tx.ExecContext(ctx, `UPDATE items SET score = ?, summary = ?, duplicate = ? WHERE id = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE items SET score = ?, summary = ?, duplicate = ?, scored_points = points WHERE id = ?`,
 			sc.Score, sc.Summary, sc.Duplicate, sc.ID); err != nil {
 			return err
 		}
@@ -296,6 +341,44 @@ func (s *Store) KeepAccountsInDigest(ctx context.Context, accounts []string) err
 	return err
 }
 
+// Rising sets when an item that scored below the digest threshold is
+// scored once more because its engagement grew after it was scored: HN
+// points or X likes (Points) of at least HNPoints or XLikes (0: off).
+type Rising struct {
+	MinScore int // thresholds.digest
+	HNPoints int
+	XLikes   int
+}
+
+// RescoreRising queues items fetched after since that were scored (score
+// >= 0) below r.MinScore with fewer points than r asks for, and have reached them since,
+// for one more score (the model then sees the new numbers in Text). Each
+// item is re-scored at most once, and never pings afterwards (see
+// PingRules.where): by then the story may be hours old. Items scored before
+// their points were stored are left alone. It returns how many items were
+// queued.
+func (s *Store) RescoreRising(ctx context.Context, r Rising, since time.Time) (int64, error) {
+	var conds []string
+	var args []any
+	if r.HNPoints > 0 {
+		conds, args = append(conds, `(source = 'hn' AND scored_points < ? AND points >= ?)`), append(args, r.HNPoints, r.HNPoints)
+	}
+	if r.XLikes > 0 {
+		conds, args = append(conds, `(source = 'x' AND scored_points < ? AND points >= ?)`), append(args, r.XLikes, r.XLikes)
+	}
+	if len(conds) == 0 {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE items SET score = NULL, score_attempts = 0, score_retries = 0, rescored = 1
+		WHERE rescored = 0 AND score >= 0 AND score < ? AND priority = '' AND fetched_at > ?
+			AND urgent_sent_at IS NULL AND digest_sent_at IS NULL AND hourly_sent_at IS NULL
+			AND (`+strings.Join(conds, " OR ")+`)`, append([]any{r.MinScore, since.Unix()}, args...)...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // PingRules decide which items may ping.
 type PingRules struct {
 	MinScore int // thresholds.urgent
@@ -314,9 +397,10 @@ type PingRules struct {
 	NotBefore time.Time
 }
 
-// where returns the SQL condition for items that may ping.
+// where returns the SQL condition for items that may ping. Re-scored items
+// (see RescoreRising) never ping.
 func (r PingRules) where() (string, []any) {
-	cond := `score >= ? AND duplicate = 0 AND ping_checks < ?`
+	cond := `score >= ? AND duplicate = 0 AND ping_checks < ? AND rescored = 0`
 	args := []any{r.MinScore, MaxPingChecks}
 	if len(r.NeverPing) > 0 {
 		cond += ` AND source NOT IN (` + placeholders(len(r.NeverPing)) + `)`
@@ -527,7 +611,8 @@ func (s *Store) DeleteBefore(ctx context.Context, prefix, bound string) error {
 
 func (s *Store) query(ctx context.Context, where string, args ...any) ([]Item, error) {
 	q := `SELECT id, source, ext_id, title, url, discuss_url, author, text, published_at,
-		COALESCE(score, 0), summary, priority, mention FROM items ` + strings.TrimSpace(where)
+		COALESCE(score, 0), summary, priority, mention, points IS NOT NULL,
+		COALESCE(points, 0), COALESCE(comments, 0), COALESCE(reposts, 0) FROM items ` + strings.TrimSpace(where)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -539,7 +624,8 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Item, e
 		var pub int64
 		var mention int
 		if err := rows.Scan(&it.ID, &it.Source, &it.ExtID, &it.Title, &it.URL, &it.DiscussURL,
-			&it.Author, &it.Text, &pub, &it.Score, &it.Summary, &it.Priority, &mention); err != nil {
+			&it.Author, &it.Text, &pub, &it.Score, &it.Summary, &it.Priority, &mention, &it.Metrics,
+			&it.Points, &it.Comments, &it.Reposts); err != nil {
 			return nil, err
 		}
 		it.Mention = mention != 0

@@ -340,7 +340,11 @@ func TestMigrateAddsPriority(t *testing.T) {
 	old = strings.Replace(old, "score_retries  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	old = strings.Replace(old, "urgent_rejected INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	old = strings.Replace(old, "ping_checks    INTEGER NOT NULL DEFAULT 0,\n", "", 1)
-	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") || strings.Contains(old, "ping_checks") {
+	for _, c := range []string{"points         INTEGER,\n", "comments       INTEGER,\n", "reposts        INTEGER,\n", "scored_points  INTEGER,\n", "rescored       INTEGER NOT NULL DEFAULT 0,\n"} {
+		old = strings.Replace(old, c, "", 1)
+	}
+	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") || strings.Contains(old, "ping_checks") ||
+		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") {
 		t.Fatal("test setup: a migrated column was not found in schema")
 	}
 	if _, err := db.Exec(old); err != nil {
@@ -364,7 +368,20 @@ func TestMigrateAddsPriority(t *testing.T) {
 		t.Fatalf("mention/priority columns after migration: %v %+v", err, un)
 	}
 	if _, err := s.UrgentTitles(context.Background(), PingRules{MinScore: 9}, time.Unix(0, 0)); err != nil {
-		t.Fatalf("urgent_rejected/ping_checks columns after migration: %v", err)
+		t.Fatalf("urgent_rejected/ping_checks/rescored columns after migration: %v", err)
+	}
+	// The old row has no numbers; a later fetch fills them in.
+	if un[0].Metrics {
+		t.Fatalf("old row must have no engagement numbers: %+v", un[0])
+	}
+	if _, err := s.Insert(context.Background(), []Item{{Source: "a", ExtID: "1", Title: "t", URL: "https://e", Text: "5 points", Metrics: true, Points: 5}}, time.Now()); err != nil {
+		t.Fatalf("refresh after migration: %v", err)
+	}
+	if un, err = s.Unscored(context.Background(), time.Unix(0, 0), 10); err != nil || !un[0].Metrics || un[0].Points != 5 {
+		t.Fatalf("engagement columns after migration: %v %+v", err, un)
+	}
+	if _, err := s.RescoreRising(context.Background(), Rising{MinScore: 6, HNPoints: 1}, time.Unix(0, 0)); err != nil {
+		t.Fatalf("rescore after migration: %v", err)
 	}
 }
 
@@ -751,5 +768,157 @@ func TestFilteredScoreResetOnUpgrade(t *testing.T) {
 	un, _ = s.Unscored(ctx, since, 10)
 	if len(un) != 2 || un[0].ExtID != "m" || un[1].ExtID != "d" {
 		t.Fatalf("want m and d unscored again, got %+v", un)
+	}
+}
+
+func TestInsertRefreshesEngagement(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	t0 := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	hn := Item{Source: "hn", ExtID: "1", Title: "story", URL: "https://e/1", Text: "10 points, 0 comments", Metrics: true, Points: 10}
+	feed := Item{Source: "f", ExtID: "1", Title: "post", URL: "https://e/2", Text: "first"}
+	if n, err := s.Insert(ctx, []Item{hn, feed}, t0); err != nil || n != 2 {
+		t.Fatalf("insert: %d %v", n, err)
+	}
+	hn.Text, hn.Points, hn.Comments, hn.Reposts = "250 points, 80 comments", 250, 80, -1
+	feed.Text = "changed"
+	if n, err := s.Insert(ctx, []Item{hn, feed}, t0.Add(time.Hour)); err != nil || n != 0 {
+		t.Fatalf("re-insert: %d %v", n, err)
+	}
+	// fetched_at stays the first fetch: the item is still found after t0.
+	un, err := s.Unscored(ctx, t0.Add(-time.Minute), 10)
+	if err != nil || len(un) != 2 {
+		t.Fatalf("unscored: %v %+v", err, un)
+	}
+	if h := un[0]; !h.Metrics || h.Points != 250 || h.Comments != 80 || h.Reposts != 0 || h.Text != "250 points, 80 comments" {
+		t.Fatalf("hn not refreshed: %+v", h)
+	}
+	// Items without numbers keep their first text.
+	if f := un[1]; f.Metrics || f.Text != "first" {
+		t.Fatalf("feed item changed: %+v", f)
+	}
+	// Numbers never go down (an X repost shows lower numbers); Text changes
+	// only when none fell and some rose.
+	steps := []struct {
+		text                     string
+		points, comments, repost int
+		wantText                 string
+		wantP, wantC             int
+	}{
+		{"0 points, 0 comments", 0, 0, 0, "250 points, 80 comments", 250, 80},
+		{"300 points, 10 comments", 300, 10, 0, "250 points, 80 comments", 300, 80},
+		{"300 points, 80 comments", 300, 80, 0, "250 points, 80 comments", 300, 80},
+		{"310 points, 90 comments", 310, 90, 0, "310 points, 90 comments", 310, 90},
+	}
+	for i, st := range steps {
+		hn.Text, hn.Points, hn.Comments, hn.Reposts = st.text, st.points, st.comments, st.repost
+		if _, err := s.Insert(ctx, []Item{hn}, t0.Add(2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		un, _ = s.Unscored(ctx, t0.Add(-time.Minute), 1)
+		if h := un[0]; h.Text != st.wantText || h.Points != st.wantP || h.Comments != st.wantC {
+			t.Fatalf("step %d: %+v", i, h)
+		}
+	}
+}
+
+func TestRescoreRising(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	t0 := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	mk := func(src, id string, points int) Item {
+		return Item{Source: src, ExtID: id, Title: id, URL: "https://e/" + id, Metrics: true, Points: points}
+	}
+	digest := mk("hn", "digest", 10)
+	digest.Priority = PriorityDigest
+	// "high" had its points already when it was scored low: not re-scored.
+	first := []Item{mk("hn", "rising", 10), mk("hn", "flat", 10), mk("hn", "good", 10), mk("hn", "sent", 10), digest,
+		mk("hn", "high", 500), mk("x", "x1", 10), {Source: "f", ExtID: "f1", Title: "f1", URL: "https://e/f1"}}
+	if _, err := s.Insert(ctx, first, t0); err != nil {
+		t.Fatal(err)
+	}
+	// Filtered out without a model call (score -1): never re-scored.
+	if _, err := s.Insert(ctx, []Item{mk("hn", "filtered", 10)}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE items SET score = -1, scored_points = 10 WHERE ext_id = 'filtered'`); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, t0.Add(-time.Hour), 10)
+	ids := map[string]int64{}
+	var all []int64
+	var scores []Score
+	for _, it := range un {
+		ids[it.ExtID] = it.ID
+		all = append(all, it.ID)
+		sc := 3
+		if it.ExtID == "good" {
+			sc = 7
+		}
+		scores = append(scores, Score{ID: it.ID, Score: sc})
+	}
+	if err := s.SaveScores(ctx, all, scores); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDigestSent(ctx, Hourly, []int64{ids["sent"]}, t0); err != nil {
+		t.Fatal(err)
+	}
+	digest.Points = 500
+	later := []Item{mk("hn", "rising", 300), mk("hn", "flat", 50), mk("hn", "good", 500), mk("hn", "sent", 500), digest,
+		mk("hn", "high", 600), mk("x", "x1", 5000), mk("hn", "filtered", 900)}
+	if _, err := s.Insert(ctx, later, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	r := Rising{MinScore: 6, HNPoints: 200}
+	if n, err := s.RescoreRising(ctx, r, t0.Add(time.Minute)); err != nil || n != 0 {
+		t.Fatalf("items fetched before since must stay: %d %v", n, err)
+	}
+	if n, err := s.RescoreRising(ctx, Rising{MinScore: 6}, t0.Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("all thresholds off: %d %v", n, err)
+	}
+	if n, err := s.RescoreRising(ctx, r, t0.Add(-time.Hour)); err != nil || n != 1 {
+		t.Fatalf("want only the rising item queued: %d %v", n, err)
+	}
+	un, _ = s.Unscored(ctx, t0.Add(-time.Hour), 10)
+	if len(un) != 1 || un[0].ExtID != "rising" || un[0].Points != 300 {
+		t.Fatalf("unscored after rescore: %+v", un)
+	}
+	// Re-scored as urgent: it reaches the digest but never pings.
+	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, t0.Add(-time.Hour), 10); len(urg) != 0 {
+		t.Fatalf("re-scored item must not ping: %+v", urg)
+	}
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, t0.Add(-time.Hour)); len(titles) != 0 {
+		t.Fatalf("re-scored item counted as pending ping: %v", titles)
+	}
+	got, _ := s.PendingDigest(ctx, false, 6, t0.Add(-time.Hour), 10, 10)
+	found := false
+	for _, it := range got {
+		found = found || it.ExtID == "rising"
+	}
+	if !found {
+		t.Fatalf("re-scored item not in digest: %+v", got)
+	}
+	// Once only, even if it rises further after scoring low again.
+	s.SaveScores(ctx, []int64{ids["rising"]}, []Score{{ID: ids["rising"], Score: 2}})
+	s.Insert(ctx, []Item{mk("hn", "rising", 50)}, t0.Add(2*time.Hour))
+	s.SaveScores(ctx, []int64{ids["rising"]}, []Score{{ID: ids["rising"], Score: 2}})
+	s.Insert(ctx, []Item{mk("hn", "rising", 900)}, t0.Add(3*time.Hour))
+	if n, err := s.RescoreRising(ctx, r, t0.Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("re-scored twice: %d %v", n, err)
+	}
+	// X likes have their own threshold.
+	if n, err := s.RescoreRising(ctx, Rising{MinScore: 6, XLikes: 5000}, t0.Add(-time.Hour)); err != nil || n != 1 {
+		t.Fatalf("x item: %d %v", n, err)
 	}
 }

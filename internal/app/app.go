@@ -78,6 +78,10 @@ type App struct {
 	// MaxPingAge: items published (undated: fetched) longer ago never ping;
 	// they can still reach the digest (0: no limit).
 	MaxPingAge time.Duration
+	// RescoreHN and RescoreX are the HN points and X likes at which an item
+	// that scored below DigestScore is scored once more (see
+	// store.RescoreRising; 0: off).
+	RescoreHN, RescoreX int
 }
 
 const (
@@ -163,6 +167,14 @@ func (a *App) Poll(ctx context.Context) error {
 	}
 	if failed > 0 && failed == len(a.Sources) {
 		errs = append(errs, errors.New("all sources failed"))
+	}
+	// Items whose engagement grew since they were scored low get one more
+	// score in this poll. A failure here only delays that.
+	rising := store.Rising{MinScore: a.DigestScore, HNPoints: a.RescoreHN, XLikes: a.RescoreX}
+	if n, err := a.Store.RescoreRising(ctx, rising, now.Add(-scoreWindow)); err != nil {
+		errs = append(errs, fmt.Errorf("rescore rising: %w", err))
+	} else if n > 0 {
+		slog.Info("rising items queued for one more score", "count", n)
 	}
 	// Pings left over from earlier polls go out before scoring, which can
 	// take most of the run; both rounds share the per-poll caps. If the first

@@ -316,6 +316,10 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 			OriginalPublished: orig,
 			Priority:          priority,
 			Mention:           mention,
+			Metrics:           true,
+			Points:            p.PublicMetrics.Likes,
+			Comments:          p.PublicMetrics.Replies,
+			Reposts:           p.PublicMetrics.Reposts,
 		})
 	}
 	return out, tl.Meta.NewestID, nil
