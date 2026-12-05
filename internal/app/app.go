@@ -243,7 +243,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 	if kind == store.Hourly {
 		title = "🕐 <b>Hourly update</b>"
 	}
-	msg, ids := a.renderDigest(title, sections, items, now)
+	msg, ids, spans := a.renderDigest(title, sections, items, now)
 	if len(ids) == 0 {
 		if len(repeats) > 0 {
 			slog.Info("digest: only repeats of earlier digests, nothing sent", "repeats", len(repeats))
@@ -252,21 +252,21 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 		return fmt.Errorf("digest: model output references none of the %d items", len(items))
 	}
 	var errs []error
-	var sent, rejected []string
-	for i, part := range telegram.Split(msg, chunkLimit) {
-		if err := a.Send(ctx, part); err != nil {
+	parts := telegram.SplitParts(msg, chunkLimit)
+	sent := make([]bool, len(parts))
+	for i, part := range parts {
+		if err := a.Send(ctx, part.Text); err != nil {
 			if !telegram.IsRejected(err) {
 				return errors.Join(append(errs, fmt.Errorf("send digest: %w", err))...)
 			}
-			slog.Error("digest part rejected, skipped", "part", i, "bytes", len(part), "err", err)
+			slog.Error("digest part rejected, skipped", "part", i, "bytes", len(part.Text), "err", err)
 			errs = append(errs, fmt.Errorf("digest part %d rejected: %w", i, err))
-			rejected = append(rejected, part)
 			continue
 		}
-		sent = append(sent, part)
+		sent[i] = true
 	}
-	if len(rejected) > 0 {
-		ids = delivered(ids, items, sent, rejected)
+	if len(errs) > 0 {
+		ids = delivered(ids, spans, parts, sent)
 	}
 	shown := len(ids)
 	if err := a.Store.MarkDigestSent(ctx, kind, append(ids, repeats...), now); err != nil {
@@ -306,24 +306,33 @@ func countUnscoredMentions(items []store.Item, scored map[int64]bool) int {
 	return n
 }
 
-// delivered drops the ids whose link shows up only in rejected parts: those
-// items never reached the reader and stay pending for the next digest.
-func delivered(ids []int64, items []store.Item, sent, rejected []string) []int64 {
-	url := make(map[int64]string, len(items))
-	for _, it := range items {
-		url[it.ID] = `href="` + esc(it.URL) + `"`
-	}
-	in := func(parts []string, s string) bool {
-		for _, p := range parts {
-			if strings.Contains(p, s) {
-				return true
+// span is a line of a rendered digest, msg[start:end], and the items it shows.
+type span struct {
+	start, end int
+	ids        []int64
+}
+
+// delivered keeps the ids shown by at least one line whose parts were all
+// sent; the other items never reached the reader and stay pending for the
+// next digest. Items are matched by id, not by URL: two items can share one.
+func delivered(ids []int64, spans []span, parts []telegram.Part, sent []bool) []int64 {
+	shown := map[int64]bool{}
+	for _, s := range spans {
+		in, all := false, true
+		for i, p := range parts {
+			if p.Start < s.end && s.start < p.End {
+				in, all = true, all && sent[i]
 			}
 		}
-		return false
+		if in && all {
+			for _, id := range s.ids {
+				shown[id] = true
+			}
+		}
 	}
 	var out []int64
 	for _, id := range ids {
-		if href := url[id]; in(sent, href) || !in(rejected, href) {
+		if shown[id] {
 			out = append(out, id)
 		}
 	}
@@ -398,8 +407,9 @@ func (a *App) renderUrgent(it store.Item) string {
 	return b.String()
 }
 
-// renderDigest returns the message and the ids of the items it shows.
-func (a *App) renderDigest(title string, sections []llm.Section, items []store.Item, now time.Time) (string, []int64) {
+// renderDigest returns the message, the ids of the items it shows and where
+// each item line is in the message.
+func (a *App) renderDigest(title string, sections []llm.Section, items []store.Item, now time.Time) (string, []int64, []span) {
 	byID := make(map[int64]store.Item, len(items))
 	for _, it := range items {
 		byID[it.ID] = it
@@ -408,14 +418,34 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 	b.WriteString(title + " · " + esc(now.In(a.Loc).Format("Mon 2 Jan 15:04")) + "\n")
 	used := map[int64]bool{}
 	var ids []int64
+	var spans []span
+	type line struct {
+		text string
+		ids  []int64
+	}
+	// block writes a section: its heading, then its lines.
+	block := func(heading string, lines []line) {
+		if len(lines) == 0 {
+			return
+		}
+		b.WriteString("\n<b>" + esc(clip(strings.TrimSpace(heading), 60)) + "</b>\n")
+		for _, l := range lines {
+			start := b.Len()
+			b.WriteString(l.text)
+			spans = append(spans, span{start, b.Len(), l.ids})
+			b.WriteString("\n")
+		}
+	}
 	for _, s := range sections {
-		var lines []string
+		var lines []line
 		for _, e := range s.Entries {
 			var refs []string
+			var shown []int64
 			seen := map[int64]bool{}
 			for _, id := range e.ItemIDs {
 				if it, ok := byID[id]; ok && !seen[id] {
 					seen[id] = true
+					shown = append(shown, id)
 					refs = append(refs, a.links(it))
 				}
 			}
@@ -423,30 +453,26 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 			if len(refs) == 0 || text == "" {
 				continue // drop entries that point at nothing we fetched
 			}
-			for _, id := range e.ItemIDs {
-				if seen[id] && !used[id] {
+			for _, id := range shown {
+				if !used[id] {
 					used[id] = true
 					ids = append(ids, id)
 				}
 			}
-			lines = append(lines, "• "+esc(clip(text, maxEntryRunes))+" "+strings.Join(refs, " "))
+			lines = append(lines, line{"• " + esc(clip(text, maxEntryRunes)) + " " + strings.Join(refs, " "), shown})
 		}
-		if len(lines) > 0 {
-			b.WriteString("\n<b>" + esc(clip(strings.TrimSpace(s.Heading), 60)) + "</b>\n" + strings.Join(lines, "\n") + "\n")
-		}
+		block(s.Heading, lines)
 	}
 	// Digest items must always appear, even if the model left them out.
-	var missed []string
+	var missed []line
 	for _, it := range items {
 		if it.Priority == store.PriorityDigest && !used[it.ID] {
-			missed = append(missed, "• "+esc(clip(it.Title, 200))+" "+a.links(it))
+			missed = append(missed, line{"• " + esc(clip(it.Title, 200)) + " " + a.links(it), []int64{it.ID}})
 			ids = append(ids, it.ID)
 		}
 	}
-	if len(missed) > 0 {
-		b.WriteString("\n<b>From accounts you follow</b>\n" + strings.Join(missed, "\n") + "\n")
-	}
-	return b.String(), ids
+	block("From accounts you follow", missed)
+	return b.String(), ids, spans
 }
 
 // links renders the item's links; URLs always come from the store.

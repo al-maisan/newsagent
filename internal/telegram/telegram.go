@@ -156,29 +156,59 @@ func IsRejected(err error) bool {
 // Split cuts text into chunks of at most limit bytes at line boundaries.
 // Lines longer than limit are cut by cut, so each chunk stays valid HTML.
 func Split(text string, limit int) []string {
-	var out []string
-	var cur strings.Builder
-	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		for len(line) > limit {
-			if cur.Len() > 0 {
-				out = append(out, cur.String())
-				cur.Reset()
-			}
-			n := cut(line, limit)
-			out = append(out, line[:n])
-			line = strings.TrimLeft(line[n:], " ")
-		}
-		if cur.Len() > 0 && cur.Len()+1+len(line) > limit {
-			out = append(out, cur.String())
-			cur.Reset()
-		}
-		if cur.Len() > 0 {
-			cur.WriteByte('\n')
-		}
-		cur.WriteString(line)
+	parts := SplitParts(text, limit)
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		out[i] = p.Text
 	}
-	if strings.TrimSpace(cur.String()) != "" {
-		out = append(out, cur.String())
+	return out
+}
+
+// Part is one chunk of a split text: Text is text[Start:End].
+type Part struct {
+	Text       string
+	Start, End int
+}
+
+// SplitParts is Split that also tells where each chunk is in text. Chunks
+// are in order and never overlap; the newlines and spaces between them are
+// dropped.
+func SplitParts(text string, limit int) []Part {
+	text = strings.TrimRight(text, "\n")
+	var out []Part
+	start, end := -1, 0 // the current chunk is text[start:end]; start < 0: none
+	add := func(s, e int) { out = append(out, Part{text[s:e], s, e}) }
+	flush := func() {
+		if start >= 0 {
+			add(start, end)
+			start = -1
+		}
+	}
+	for pos := 0; pos <= len(text); {
+		ls, le := pos, len(text) // the line is text[ls:le]
+		if n := strings.IndexByte(text[pos:], '\n'); n >= 0 {
+			le = pos + n
+		}
+		pos = le + 1
+		for le-ls > limit {
+			flush()
+			n := cut(text[ls:le], limit)
+			add(ls, ls+n)
+			for ls += n; ls < le && text[ls] == ' '; ls++ {
+			}
+		}
+		if start >= 0 && end-start+1+le-ls > limit {
+			flush()
+		}
+		if start < 0 && le > ls {
+			start = ls
+		}
+		if start >= 0 {
+			end = le
+		}
+	}
+	if start >= 0 && strings.TrimSpace(text[start:end]) != "" {
+		add(start, end)
 	}
 	return out
 }

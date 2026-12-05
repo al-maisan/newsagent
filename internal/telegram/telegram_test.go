@@ -65,6 +65,13 @@ func TestSplit(t *testing.T) {
 	if got := Split("a\nb", 10); len(got) != 1 || got[0] != "a\nb" {
 		t.Fatalf("got %q", got)
 	}
+	end := 0
+	for i, p := range SplitParts(text, 10) {
+		if p.Text != parts[i] || p.Text != text[p.Start:p.End] || p.Start < end {
+			t.Fatalf("part %d: %+v", i, p)
+		}
+		end = p.End
+	}
 }
 
 func TestSplitKeepsHTMLAndRunesWhole(t *testing.T) {
