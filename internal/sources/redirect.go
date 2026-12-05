@@ -27,12 +27,20 @@ func CheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// NewClient returns an HTTP client that uses Transport(allow) and
+// CheckRedirect. Give each feed with a private host its own client, so that
+// no other source (or redirect from one) can reach that host.
+func NewClient(allow ...string) *http.Client {
+	return &http.Client{Timeout: 30 * time.Second, Transport: Transport(allow), CheckRedirect: CheckRedirect}
+}
+
 // Transport returns an HTTP transport that refuses to connect to loopback,
-// private, CGNAT, link-local, multicast or unspecified addresses, so a
-// compromised feed can't point newsagent at internal services. The check runs
-// on the address actually dialed, after DNS resolution, so DNS rebinding
+// private, CGNAT, NAT64, reserved, link-local, multicast or unspecified
+// addresses, so a compromised feed can't point newsagent at internal
+// services. The check runs on the address actually dialed, after DNS resolution, so DNS rebinding
 // can't slip past it. Hosts in allow skip the check (and their DNS is
-// trusted): pass only hosts the user marked private or IP literals.
+// trusted): pass only the private host or IP literal of the feed the
+// transport is used for.
 func Transport(allow []string) *http.Transport {
 	ok := make(map[string]bool, len(allow))
 	for _, h := range allow {
@@ -62,10 +70,34 @@ func Transport(allow []string) *http.Transport {
 	return t
 }
 
-// cgnat is the shared address space (RFC 6598); Tailscale uses it for IPv4.
-var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+// blocked are non-public ranges the net.IP methods don't cover. IPv4 ranges
+// also match IPv4-mapped IPv6 (::ffff:a.b.c.d).
+var blocked = func() []*net.IPNet {
+	var nets []*net.IPNet
+	for _, c := range []string{
+		"100.64.0.0/10",  // shared address space (RFC 6598); Tailscale uses it for IPv4
+		"240.0.0.0/4",    // reserved (RFC 1112), incl. broadcast
+		"64:ff9b::/96",   // NAT64 (RFC 6052): embeds an IPv4 address, possibly a private one
+		"64:ff9b:1::/48", // local-use NAT64 (RFC 8215)
+	} {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err)
+		}
+		nets = append(nets, n)
+	}
+	return nets
+}()
 
 func public(ip net.IP) bool {
-	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || cgnat.Contains(ip))
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	for _, n := range blocked {
+		if n.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }

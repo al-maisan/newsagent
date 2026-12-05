@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -67,7 +66,7 @@ func run() error {
 			slog.Warn("feed uses plain http: its content can be changed in transit", "feed", f.Name)
 		}
 	}
-	hc := &http.Client{Timeout: 30 * time.Second, Transport: sources.Transport(cfg.PrivateHosts()), CheckRedirect: sources.CheckRedirect}
+	hc := sources.NewClient()
 	tg := &telegram.Client{HTTP: hc, BaseURL: telegram.BaseURL, Token: cfg.Secrets.TelegramToken, ChatID: cfg.Telegram.ChatID}
 	a := &app.App{
 		Store: st,
@@ -96,6 +95,10 @@ func run() error {
 	}
 	for _, f := range cfg.Feeds {
 		feed := &sources.Feed{Client: hc, Name: f.Name, URL: f.URL}
+		if h := f.PrivateHost(); h != "" {
+			// Own client: no other feed can redirect to this private host.
+			feed.Client = sources.NewClient(h)
+		}
 		a.Sources = append(a.Sources, app.Source{Name: f.Name, Fetch: feed.Fetch})
 	}
 	if cfg.X.Enabled {

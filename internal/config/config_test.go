@@ -116,21 +116,26 @@ func TestExampleConfigPlaceholders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("example config with placeholders filled in must load: %v", err)
 	}
-	if h := c.PrivateHosts(); len(h) != 0 {
-		t.Fatalf("public example feeds must all be checked, got exempt hosts %v", h)
+	for _, f := range c.Feeds {
+		if h := f.PrivateHost(); h != "" {
+			t.Fatalf("public example feeds must all be checked, got exempt host %q", h)
+		}
 	}
 }
 
-func TestPrivateHosts(t *testing.T) {
-	c := &Config{Feeds: []Feed{
-		{Name: "public", URL: "https://lobste.rs/rss"},
-		{Name: "nas", URL: "http://nas.lan:8080/rss", Private: true},
-		{Name: "ip", URL: "http://192.168.1.5/rss"},
-		{Name: "ip6", URL: "http://[fd7a:115c::1]/rss"},
-	}}
-	got := strings.Join(c.PrivateHosts(), ",")
-	if got != "nas.lan,192.168.1.5,fd7a:115c::1" {
-		t.Fatalf("PrivateHosts = %q; a public feed host must never be exempt", got)
+func TestPrivateHost(t *testing.T) {
+	for _, tc := range []struct {
+		f    Feed
+		want string
+	}{
+		{Feed{URL: "https://lobste.rs/rss"}, ""}, // a public feed host is never exempt
+		{Feed{URL: "http://nas.lan:8080/rss", Private: true}, "nas.lan"},
+		{Feed{URL: "http://192.168.1.5/rss"}, "192.168.1.5"},
+		{Feed{URL: "http://[fd7a:115c::1]/rss"}, "fd7a:115c::1"},
+	} {
+		if got := tc.f.PrivateHost(); got != tc.want {
+			t.Errorf("PrivateHost(%s) = %q, want %q", tc.f.URL, got, tc.want)
+		}
 	}
 }
 

@@ -41,21 +41,18 @@ type Feed struct {
 	Private bool `json:"private"`
 }
 
-// PrivateHosts returns the hosts that may resolve to private addresses:
-// feeds marked private, and feeds whose host is an IP literal (no DNS, so
-// nothing to rebind). Every other host is checked on each connection.
-func (c *Config) PrivateHosts() []string {
-	var hosts []string
-	for _, f := range c.Feeds {
-		u, err := url.Parse(f.URL)
-		if err != nil {
-			continue
-		}
-		if h := u.Hostname(); f.Private || net.ParseIP(h) != nil {
-			hosts = append(hosts, h)
-		}
+// PrivateHost returns the host this feed may reach on a private address, or
+// "": the host of a feed marked private, or an IP literal (no DNS, so nothing
+// to rebind). The exemption applies to this feed's requests only.
+func (f Feed) PrivateHost() string {
+	u, err := url.Parse(f.URL)
+	if err != nil {
+		return ""
 	}
-	return hosts
+	if h := u.Hostname(); f.Private || net.ParseIP(h) != nil {
+		return h
+	}
+	return ""
 }
 
 // Config is the newsagent configuration.
