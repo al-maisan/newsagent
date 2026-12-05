@@ -37,6 +37,12 @@ func TestLoadDefaults(t *testing.T) {
 	if c2, err := Load(write(t, `{"digest":{"each_item_once":false},"llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv)); err != nil || c2.Digest.EachItemOnce {
 		t.Fatalf("each_item_once false: %v %+v", err, c2)
 	}
+	if c.LLM.ScoreBatch != 25 || len(c.Filter.Drop) != 0 {
+		t.Fatalf("score_batch/filter defaults: %+v", c.LLM)
+	}
+	if c4, err := Load(write(t, `{"filter":{"drop":["giveaway","promo code"]},"llm":{"interests":"tech","score_batch":5},"telegram":{"chat_id":"1"}}`), env(baseEnv)); err != nil || c4.LLM.ScoreBatch != 5 || len(c4.Filter.Drop) != 2 {
+		t.Fatalf("score_batch/filter: %v %+v", err, c4)
+	}
 	if c3, err := Load(write(t, `{"thresholds":{"max_ping_age":"6h"},"llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv)); err != nil || time.Duration(c3.Thresholds.MaxPingAge) != 6*time.Hour {
 		t.Fatalf("max_ping_age 6h: %v %+v", err, c3)
 	}
@@ -60,6 +66,13 @@ func TestLoadErrors(t *testing.T) {
 		"bad timezone":    `{"timezone":"Mars/Base","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"max_ping_age 0":  `{"thresholds":{"max_ping_age":"0s"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"max_ping_age <0": `{"thresholds":{"max_ping_age":"-1h"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"score_batch":     `{"llm":{"interests":"x","score_batch":51},"telegram":{"chat_id":"1"}}`,
+		"drop short":      `{"filter":{"drop":["a"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop space":      `{"filter":{"drop":[" ad "]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop no word":    `{"filter":{"drop":["--"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop twice":      `{"filter":{"drop":["Promo code","promo  CODE"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop control":    `{"filter":{"drop":["a\u0000b"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop too many":   `{"filter":{"drop":[` + strings.Repeat(`"ab",`, maxDrop) + `"cd"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 	}
 	for name, cfg := range cases {
 		if _, err := Load(write(t, cfg), env(baseEnv)); err == nil {

@@ -1335,3 +1335,108 @@ func TestUrgentChecksCappedAcrossRounds(t *testing.T) {
 		t.Fatalf("both rounds must check: %q", m.checked)
 	}
 }
+
+func TestDropPattern(t *testing.T) {
+	re, err := DropPattern([]string{"giveaway", "Sponsored  Post", "c++"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for s, want := range map[string]bool{
+		"Huge GIVEAWAY today":        true,
+		"a sponsored\npost here":     true,
+		"giveaways":                  false, // whole words only
+		"pregiveaway":                false,
+		"Learn C++ now":              true,
+		"sponsored content, no post": false,
+	} {
+		if got := re.MatchString(s); got != want {
+			t.Errorf("%q: got %v, want %v", s, got, want)
+		}
+	}
+	if re, err := DropPattern(nil); re != nil || err != nil {
+		t.Fatalf("no phrases: %v %v", re, err)
+	}
+}
+
+func TestPollDropFilter(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Big news": 7, "Win a giveaway": 10}}
+	mention := item("2", "giveaway for you")
+	mention.Source, mention.Mention, mention.Author = "x", true, "friend"
+	follow := item("3", "My giveaway")
+	follow.Source, follow.Priority = "x", store.PriorityDigest
+	noise := item("4", "Ad")
+	noise.Text = "Join the ＧＩＶＥＡＷＡＹ" // fullwidth: matched after NFKC
+	a, sent := newApp(t, m, []store.Item{item("1", "Big news"), mention, follow, noise, item("5", "Win a giveaway")})
+	a.Drop, _ = DropPattern([]string{"giveaway"})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	un, _ := a.Store.Unscored(context.Background(), now.Add(-scoreWindow), 10)
+	if len(un) != 0 || len(*sent) != 0 {
+		t.Fatalf("all items must be handled, none pinged: unscored=%v sent=%q", un, *sent)
+	}
+	got, _ := a.Store.PendingDigest(context.Background(), false, 0, now.Add(-digestWindow), 10, 10)
+	for _, it := range got {
+		seen = append(seen, it.Title)
+	}
+	if fmt.Sprint(seen) != fmt.Sprint([]string{"My giveaway", "Big news", "giveaway for you"}) {
+		t.Fatalf("filtered items must be left out, mentions and digest items kept: %q", seen)
+	}
+	if m.scoreCall != 2 {
+		t.Fatalf("want 2 calls (web, X), got %d", m.scoreCall)
+	}
+}
+
+func TestPollScoreBatchesAndCap(t *testing.T) {
+	m := &fakeModel{}
+	items := []store.Item{item("n1", "spam one"), item("n2", "spam two")}
+	for i := range maxScoreItems + 10 {
+		items = append(items, item(fmt.Sprint(i), fmt.Sprint("minor ", i)))
+	}
+	a, _ := newApp(t, m, items)
+	a.ScoreBatch = 50
+	a.Drop, _ = DropPattern([]string{"spam"})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The dropped items don't count against the cap: 48+50+50+50+2 items.
+	un, _ := a.Store.Unscored(context.Background(), now.Add(-scoreWindow), 100)
+	if m.scoreCall != 5 || len(un) != 10 {
+		t.Fatalf("want 5 calls and 10 items left, got %d calls, %d left", m.scoreCall, len(un))
+	}
+}
+
+func TestPollDroppedBatchGoesOn(t *testing.T) {
+	m := &fakeModel{}
+	a, _ := newApp(t, m, []store.Item{item("1", "spam a"), item("2", "spam b"), item("3", "news")})
+	a.ScoreBatch = 2
+	a.Drop, _ = DropPattern([]string{"spam"})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if un, _ := a.Store.Unscored(context.Background(), now.Add(-scoreWindow), 10); m.scoreCall != 1 || len(un) != 0 {
+		t.Fatalf("a fully dropped batch must not end scoring: calls=%d unscored=%v", m.scoreCall, un)
+	}
+}
+
+// A filtered item keeps its -1: the bias applies to the model's scores only,
+// so it can't lift a dropped item into a digest with threshold 0.
+func TestFilteredItemSkipsBias(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Kept": 0}}
+	spam := item("1", "Free giveaway")
+	a, sent := newApp(t, m, []store.Item{spam, item("2", "Kept")})
+	a.Drop, _ = DropPattern([]string{"giveaway"})
+	a.Bias = map[string]int{spam.Source: 2}
+	a.DigestScore = 0
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(*sent, "\n")
+	if strings.Contains(all, "https://e.com/1") || !strings.Contains(all, "https://e.com/2") {
+		t.Fatalf("filtered item reached the digest or kept item missing: %q", all)
+	}
+}

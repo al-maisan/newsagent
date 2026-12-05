@@ -79,6 +79,10 @@ func run() error {
 		}
 	}
 	hc := sources.NewClient()
+	drop, err := app.DropPattern(cfg.Filter.Drop)
+	if err != nil {
+		return fmt.Errorf("filter.drop: %w", err)
+	}
 	tg := &telegram.Client{HTTP: hc, BaseURL: telegram.BaseURL, Token: cfg.Secrets.TelegramToken, ChatID: cfg.Telegram.ChatID}
 	a := &app.App{
 		Store: st,
@@ -103,6 +107,8 @@ func run() error {
 		MaxUrgentPoll: cfg.Thresholds.MaxUrgentPoll,
 		ScoreBudget:   llm.DefaultTimeout + scoreMargin + checkBudget,
 		CheckBudget:   checkBudget,
+		ScoreBatch:    cfg.LLM.ScoreBatch,
+		Drop:          drop,
 		DailyRecap:    !cfg.Digest.EachItemOnce,
 		NeverPing:     cfg.Thresholds.NeverPing,
 		Bias:          cfg.Thresholds.Bias,

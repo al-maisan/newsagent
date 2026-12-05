@@ -107,6 +107,8 @@ Turn it off again with `sudo systemctl disable --now newsagent-hourly.timer`.
 | `llm.score_effort` / `llm.digest_effort` | `low` / `medium` | Claude effort levels; the check before each ping uses `score_effort` |
 | `llm.interests` | — (required) | what you care about; Claude scores every item against it |
 | `llm.examples` | `[]` | up to 20 past items with the score you wanted, e.g. `[{"title": "Linux 7.0 released", "score": 7}]`; shown to Claude in every scoring call to calibrate the scale. Scores are on Claude's own scale, before `thresholds.bias`: don't copy stored scores of a biased source, or the bias counts twice. Titles: 1–200 characters, no control characters; scores 0–10 |
+| `llm.score_batch` | `25` | items per scoring call, 5..50; X posts and other sources are scored in separate batches. Up to 200 items are scored per poll |
+| `filter.drop` | `[]` | words or phrases (any case, whole words, at most 200, 2..100 characters each) whose items are never sent to Claude; they are stored with score -1 and never ping or reach the digest. Never applies to mentions or to posts that always go into the digest |
 | `digest.each_item_once` | `true` | every item appears in one message only; `false`: the 08:00/18:00 digests also repeat what hourly updates showed since the previous daily |
 | `thresholds.urgent` / `thresholds.digest` | `9` / `6` | minimum score for a ping / a digest line |
 | `thresholds.max_urgent_per_poll` | `3` | cap on pings per poll; items vetoed by the check before pinging don't count, but at most twice this many items are checked per poll |
