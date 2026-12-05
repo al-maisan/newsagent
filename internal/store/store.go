@@ -28,8 +28,9 @@ type Item struct {
 	Priority   string // "", PriorityDigest or PriorityPing
 }
 
-// Item priorities: digest items always reach the digest, ping items are
-// always sent right away.
+// Item priorities: digest items always reach the digest. Ping items are
+// mentions; they are sent right away only when they also pass the urgent
+// score check.
 const (
 	PriorityDigest = "digest"
 	PriorityPing   = "ping"
@@ -228,10 +229,10 @@ func (s *Store) SaveScores(ctx context.Context, attempted []int64, scores []Scor
 	return tx.Commit()
 }
 
-// PendingUrgent returns ping items and high-scoring, non-duplicate items
-// not sent yet, ping items first.
+// PendingUrgent returns high-scoring, non-duplicate items not sent yet,
+// mentions first.
 func (s *Store) PendingUrgent(ctx context.Context, minScore int, since time.Time, limit int) ([]Item, error) {
-	return s.query(ctx, `WHERE (priority = 'ping' OR (score >= ? AND duplicate = 0))
+	return s.query(ctx, `WHERE score >= ? AND duplicate = 0
 		AND urgent_sent_at IS NULL AND fetched_at > ?
 		ORDER BY priority = 'ping' DESC, score DESC, id LIMIT ?`, minScore, since.Unix(), limit)
 }
@@ -242,7 +243,7 @@ func (s *Store) PendingUrgent(ctx context.Context, minScore int, since time.Time
 func (s *Store) UrgentTitles(ctx context.Context, minScore int, since time.Time) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT title FROM items
 		WHERE (urgent_sent_at > ? AND urgent_rejected = 0) OR (urgent_sent_at IS NULL AND fetched_at > ?
-			AND (priority = 'ping' OR (score >= ? AND duplicate = 0)))
+			AND score >= ? AND duplicate = 0)
 		ORDER BY urgent_sent_at IS NULL, urgent_sent_at, id`, since.Unix(), since.Unix(), minScore)
 	if err != nil {
 		return nil, err

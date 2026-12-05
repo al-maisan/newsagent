@@ -95,15 +95,70 @@ func TestPriority(t *testing.T) {
 	ins(PriorityPing)   // upgraded
 	ins(PriorityDigest) // must not downgrade
 	urg, _ := s.PendingUrgent(ctx, 9, since, 5)
-	if len(urg) != 1 || urg[0].Priority != PriorityPing {
-		t.Fatalf("unscored ping item must be pending: %+v", urg)
-	}
-	if dig, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(dig) != 0 {
-		t.Fatalf("ping item must not be in digest: %+v", dig)
+	if len(urg) != 0 {
+		t.Fatalf("unscored ping item must not be pending: %+v", urg)
 	}
 	s.Insert(ctx, []Item{{Source: "x", ExtID: "2", Title: "d", URL: "https://x/2", Priority: PriorityDigest}}, now)
 	if dig, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(dig) != 1 || dig[0].ExtID != "2" {
 		t.Fatalf("unscored digest item must be in digest: %+v", dig)
+	}
+	un, _ := s.Unscored(ctx, since, 5)
+	var pingID int64
+	for _, it := range un {
+		if it.ExtID == "1" {
+			pingID = it.ID
+		}
+	}
+	if pingID == 0 {
+		t.Fatal("ping item not found")
+	}
+	if err := s.SaveScores(ctx, []int64{pingID}, []Score{{ID: pingID, Score: 9}}); err != nil {
+		t.Fatal(err)
+	}
+	urg, _ = s.PendingUrgent(ctx, 9, since, 5)
+	if len(urg) != 1 || urg[0].Priority != PriorityPing {
+		t.Fatalf("high-scoring ping item must be pending: %+v", urg)
+	}
+}
+
+func TestPendingUrgentNeedsScore(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	items := []Item{
+		{Source: "x", ExtID: "low", Title: "low", URL: "https://x/low", Priority: PriorityPing},
+		{Source: "x", ExtID: "dup", Title: "dup", URL: "https://x/dup", Priority: PriorityPing},
+		{Source: "x", ExtID: "ok", Title: "ok", URL: "https://x/ok", Priority: PriorityPing},
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 10)
+	if len(un) != 3 {
+		t.Fatalf("want 3 unscored items, got %+v", un)
+	}
+	byExt := make(map[string]int64)
+	for _, it := range un {
+		byExt[it.ExtID] = it.ID
+	}
+	if err := s.SaveScores(ctx, []int64{byExt["low"], byExt["dup"], byExt["ok"]}, []Score{
+		{ID: byExt["low"], Score: 8},
+		{ID: byExt["dup"], Score: 10, Duplicate: true},
+		{ID: byExt["ok"], Score: 9},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	urg, err := s.PendingUrgent(ctx, 9, now.Add(-time.Hour), 10)
+	if err != nil || len(urg) != 1 || urg[0].ExtID != "ok" {
+		t.Fatalf("want only the high-scoring non-duplicate mention, got %+v (%v)", urg, err)
+	}
+	titles, err := s.UrgentTitles(ctx, 9, now.Add(-time.Hour))
+	if err != nil || len(titles) != 1 || titles[0] != "ok" {
+		t.Fatalf("want only the high-scoring non-duplicate title, got %q (%v)", titles, err)
 	}
 }
 
