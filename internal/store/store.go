@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS items (
 	score_retries  INTEGER NOT NULL DEFAULT 0,
 	urgent_sent_at INTEGER,
 	urgent_rejected INTEGER NOT NULL DEFAULT 0,
+	ping_checks    INTEGER NOT NULL DEFAULT 0,
 	digest_sent_at INTEGER,
 	hourly_sent_at INTEGER,
 	priority       TEXT    NOT NULL DEFAULT '',
@@ -81,6 +82,10 @@ const MaxScoreAttempts = 3
 // CLI crash) before an item is given up: about 6 hours of 15-minute polls.
 // It keeps one batch that always fails from blocking all newer items.
 const MaxScoreRetries = 24
+
+// MaxPingChecks is how often the check before a ping may fail (other than
+// by the plan's usage limit) before the item is left to the digest.
+const MaxPingChecks = 3
 
 // Store wraps the SQLite database.
 type Store struct{ db *sql.DB }
@@ -123,6 +128,7 @@ func migrate(db *sql.DB) error {
 		{"hourly_sent_at", "INTEGER"},
 		{"score_retries", "INTEGER NOT NULL DEFAULT 0"},
 		{"urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
+		{"ping_checks", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = ?`, c.name).Scan(&n)
@@ -257,7 +263,7 @@ func (s *Store) KeepAccountsInDigest(ctx context.Context, accounts []string) err
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE items SET priority = 'digest'
 		WHERE source = 'x' AND mention = 1 AND priority = '' AND lower(author) IN (`+
-		strings.TrimSuffix(strings.Repeat("?,", len(accounts)), ",")+`)`, args...)
+		placeholders(len(accounts))+`)`, args...)
 	return err
 }
 
@@ -270,16 +276,26 @@ type PingRules struct {
 	// mentions reach the digest at most: anyone can write a mention, so its
 	// score alone must not interrupt the reader.
 	Follows []string
+	// NeverPing are sources (item Source values) whose items reach the
+	// digest but never ping.
+	NeverPing []string
 }
 
 // where returns the SQL condition for items that may ping.
 func (r PingRules) where() (string, []any) {
-	cond := `score >= ? AND duplicate = 0 AND (mention = 0 OR priority = 'digest'
+	cond := `score >= ? AND duplicate = 0 AND ping_checks < ?`
+	args := []any{r.MinScore, MaxPingChecks}
+	if len(r.NeverPing) > 0 {
+		cond += ` AND source NOT IN (` + placeholders(len(r.NeverPing)) + `)`
+		for _, src := range r.NeverPing {
+			args = append(args, src)
+		}
+	}
+	cond += ` AND (mention = 0 OR priority = 'digest'
 		OR (author != '' AND EXISTS (SELECT 1 FROM items f WHERE f.source = 'x' AND f.mention = 0
 			AND f.author != '' AND lower(f.author) = lower(items.author)))`
-	args := []any{r.MinScore}
 	if len(r.Follows) > 0 {
-		cond += ` OR lower(author) IN (` + strings.TrimSuffix(strings.Repeat("?,", len(r.Follows)), ",") + `)`
+		cond += ` OR lower(author) IN (` + placeholders(len(r.Follows)) + `)`
 		for _, f := range r.Follows {
 			args = append(args, strings.ToLower(f))
 		}
@@ -324,11 +340,19 @@ func (s *Store) MarkUrgentSent(ctx context.Context, id int64, now time.Time) err
 	return err
 }
 
-// MarkUrgentRejected records that Telegram refused a ping for good: it is not
-// sent again, and since the reader never saw it, UrgentTitles leaves it out.
+// MarkUrgentRejected records that a ping was refused for good, by Telegram or
+// by the check before pinging: it is not sent again, and since the reader
+// never saw it, UrgentTitles leaves it out. It can still reach the digest.
 func (s *Store) MarkUrgentRejected(ctx context.Context, id int64, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE items SET urgent_sent_at = ?, urgent_rejected = 1 WHERE id = ?`, now.Unix(), id)
 	return err
+}
+
+// CountPingCheck counts a failed check before a ping and returns the new count.
+func (s *Store) CountPingCheck(ctx context.Context, id int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `UPDATE items SET ping_checks = ping_checks + 1 WHERE id = ? RETURNING ping_checks`, id).Scan(&n)
+	return n, err
 }
 
 // DigestKind selects the daily or the hourly digest.
@@ -489,6 +513,9 @@ func (s *Store) query(ctx context.Context, where string, args ...any) ([]Item, e
 	}
 	return out, rows.Err()
 }
+
+// placeholders returns n comma-separated SQL placeholders.
+func placeholders(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
 
 func unix(t time.Time) int64 {
 	if t.IsZero() {

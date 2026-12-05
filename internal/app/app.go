@@ -30,9 +30,10 @@ type Source struct {
 	Fetch func(ctx context.Context) (items []store.Item, commit func(context.Context) error, err error)
 }
 
-// Model scores items and writes digests.
+// Model scores items, checks them before a ping and writes digests.
 type Model interface {
 	Score(ctx context.Context, items []store.Item, alreadyReported []string) ([]store.Score, error)
+	CheckUrgent(ctx context.Context, it store.Item) (llm.Check, error)
 	Digest(ctx context.Context, items []store.Item, alreadySent []string) ([]llm.Section, []int64, error)
 }
 
@@ -52,6 +53,10 @@ type App struct {
 	// while at least this much is left before the context's deadline, so
 	// pings and pruning still get to run (0: no check).
 	ScoreBudget time.Duration
+	// CheckBudget is the time a check before a ping may take, the ping
+	// included: a check starts only while at least this much is left before
+	// the context's deadline (0: no check). Unchecked items wait.
+	CheckBudget time.Duration
 	until       func(time.Time) time.Duration // time left until a deadline; nil: time.Until (tests)
 	// DailyRecap makes daily digests repeat what hourly updates showed since
 	// the last daily; off, every item appears in one message only.
@@ -59,6 +64,8 @@ type App struct {
 	Labels     map[string]string // source name -> display label
 	// Follows are X usernames whose mentions may ping (see store.PingRules).
 	Follows []string
+	// NeverPing are sources whose items reach the digest but never ping.
+	NeverPing []string
 }
 
 const (
@@ -77,6 +84,7 @@ const (
 	maxEntryRunes   = 600
 	maxClockSkew    = 24 * time.Hour // publish dates later than now+this are ignored
 	markTimeout     = 10 * time.Second
+	checksPerPing   = 2 // checks per poll: this times max_urgent_per_poll
 	// maxURLBytes caps an item's links (HTML-escaped, as sent), so one link
 	// tag always fits into a Telegram message part. Clipping would break the
 	// link, so a longer URL is replaced by the discussion link, or the item
@@ -142,10 +150,11 @@ func (a *App) Poll(ctx context.Context) error {
 		errs = append(errs, errors.New("all sources failed"))
 	}
 	// Pings left over from earlier polls go out before scoring, which can
-	// take most of the run; both rounds share the per-poll cap. If the first
-	// round stopped on a send or mark error, the second is skipped: a ping
-	// that went out but could not be marked would be sent again.
-	sent, stopped, err := a.sendUrgent(ctx, now, a.MaxUrgentPoll)
+	// take most of the run; both rounds share the per-poll caps. If the first
+	// round stopped on a send, mark or check error, the second is skipped: a
+	// ping that went out but could not be marked would be sent again.
+	q := &urgentQuota{pings: a.MaxUrgentPoll, checks: checksPerPing * a.MaxUrgentPoll, tried: map[int64]bool{}}
+	stopped, err := a.sendUrgent(ctx, now, q)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -153,7 +162,7 @@ func (a *App) Poll(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	if !stopped {
-		if _, _, err := a.sendUrgent(ctx, now, a.MaxUrgentPoll-sent); err != nil {
+		if _, err := a.sendUrgent(ctx, now, q); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -171,15 +180,9 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		if err != nil || len(items) == 0 {
 			return err
 		}
-		if dl, ok := ctx.Deadline(); ok && a.ScoreBudget > 0 {
-			until := time.Until
-			if a.until != nil {
-				until = a.until
-			}
-			if left := until(dl); left < a.ScoreBudget {
-				slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
-				return nil
-			}
+		if left, ok := a.timeLeft(ctx); ok && a.ScoreBudget > 0 && left < a.ScoreBudget {
+			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
+			return nil
 		}
 		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(), now.Add(-urgentWindow))
 		if err != nil {
@@ -234,30 +237,61 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 }
 
 func (a *App) pingRules() store.PingRules {
-	return store.PingRules{MinScore: a.UrgentScore, Follows: a.Follows}
+	return store.PingRules{MinScore: a.UrgentScore, Follows: a.Follows, NeverPing: a.NeverPing}
 }
 
-// sendUrgent sends up to limit pending urgent items. It returns how many it
-// handled (sent or rejected) and whether it stopped early on a send or mark
-// error. Each item is marked right after its send, so a later call never
-// pings it again.
-func (a *App) sendUrgent(ctx context.Context, now time.Time, limit int) (int, bool, error) {
-	if limit <= 0 {
-		return 0, false, nil
+// urgentQuota is what is left of a poll's caps: pings (sent or rejected by
+// Telegram) and checks before a ping. Vetoed items use up checks only, so
+// they can't hold back real pings, and a burst of candidates can't cause
+// many model calls. tried holds the items checked this poll: one whose check
+// failed is not checked again before the next poll.
+type urgentQuota struct {
+	pings, checks int
+	tried         map[int64]bool
+}
+
+// sendUrgent checks pending urgent items and pings the confirmed ones, within
+// q. It returns whether it stopped early on a send, mark or check error. Each
+// item is marked right after its send, so a later call never pings it again.
+func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bool, error) {
+	if q.pings <= 0 || q.checks <= 0 {
+		return false, nil
 	}
-	items, err := a.Store.PendingUrgent(ctx, a.pingRules(), now.Add(-urgentWindow), limit)
+	items, err := a.Store.PendingUrgent(ctx, a.pingRules(), now.Add(-urgentWindow), q.checks+len(q.tried))
 	if err != nil || len(items) == 0 {
-		return 0, err != nil, err
+		return err != nil, err
 	}
 	// A message Telegram rejects is marked anyway: resending it would fail
 	// again and block every ping behind it.
 	var errs []error
-	n := 0
 	for _, it := range items {
-		err := a.Send(ctx, a.renderUrgent(it))
+		if q.pings <= 0 || q.checks <= 0 {
+			break
+		}
+		if q.tried[it.ID] {
+			continue
+		}
+		if left, ok := a.timeLeft(ctx); ok && a.CheckBudget > 0 && left < a.CheckBudget {
+			slog.Warn("urgent checks stopped: too little time left, the rest waits for the next poll", "left", left.Round(time.Second), "need", a.CheckBudget)
+			break
+		}
+		q.checks--
+		q.tried[it.ID] = true
+		ok, stop, err := a.checkUrgent(ctx, it, now)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if stop {
+			return true, errors.Join(errs...)
+		}
+		if !ok {
+			continue
+		}
+		q.pings--
+		err = a.Send(ctx, a.renderUrgent(it))
 		rejected := telegram.IsRejected(err)
 		if err != nil && !rejected {
-			return n, true, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
+			return true, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
 		}
 		if rejected {
 			slog.Error("urgent rejected, skipped", "id", it.ID, "source", it.Source, "err", err)
@@ -266,11 +300,65 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, limit int) (int, bo
 			slog.Info("urgent sent", "id", it.ID, "source", it.Source, "score", it.Score)
 		}
 		if err := a.markUrgent(ctx, it.ID, now, rejected); err != nil {
-			return n, true, errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)
+			return true, errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)
 		}
-		n++
 	}
-	return n, false, errors.Join(errs...)
+	return false, errors.Join(errs...)
+}
+
+// checkUrgent asks the model for a second look at an item before it pings
+// (text in the item may have pushed its score up). ok: the item may ping;
+// stop: the remaining items must wait. A vetoed item is marked like a
+// rejected ping: it never pings, but can still reach the digest. A failed
+// check never lets an item ping:
+//   - the plan's usage limit is not the item's fault: it stays pending (for
+//     urgentWindow, then it is left to the digest) and nothing more is
+//     checked this run;
+//   - other transient failures (timeout, crash) are counted and end this
+//     run's checks too, so hung calls can't use up the run;
+//   - other failures are counted and the next item is checked.
+//
+// After store.MaxPingChecks counted failures the item is left to the digest.
+func (a *App) checkUrgent(ctx context.Context, it store.Item, now time.Time) (ok, stop bool, err error) {
+	c, err := a.Model.CheckUrgent(ctx, it)
+	a.usageLimitAlarm(ctx, err)
+	if err == nil {
+		if c.Ping() {
+			return true, false, nil
+		}
+		slog.Info("urgent vetoed by check, left to the digest", "id", it.ID, "source", it.Source,
+			"score", it.Score, "interrupt", c.Interrupt, "steering", c.Steering)
+		if err := a.markUrgent(ctx, it.ID, now, true); err != nil {
+			return false, true, fmt.Errorf("mark vetoed urgent: %w", err)
+		}
+		return false, false, nil
+	}
+	if llm.IsUsageLimit(err) {
+		return false, true, fmt.Errorf("check urgent (will retry): %w", err)
+	}
+	n, serr := a.Store.CountPingCheck(ctx, it.ID)
+	if serr != nil {
+		return false, true, errors.Join(fmt.Errorf("check urgent: %w", err), fmt.Errorf("count ping check: %w", serr))
+	}
+	if n >= store.MaxPingChecks {
+		slog.Warn("urgent check failed too often, left to the digest", "id", it.ID, "source", it.Source, "err", err)
+	} else {
+		slog.Warn("urgent check failed, will retry", "id", it.ID, "source", it.Source, "attempts", n, "err", err)
+	}
+	return false, llm.IsTransient(err), fmt.Errorf("check urgent %d: %w", it.ID, err)
+}
+
+// timeLeft returns the time left before ctx's deadline, if it has one.
+func (a *App) timeLeft(ctx context.Context) (time.Duration, bool) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return 0, false
+	}
+	until := time.Until
+	if a.until != nil {
+		until = a.until
+	}
+	return until(dl), true
 }
 
 // markUrgent records a ping even when ctx ran out after Telegram took it, so

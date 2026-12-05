@@ -21,10 +21,22 @@ type fakeModel struct {
 	scoreErr   error
 	sections   []llm.Section
 	scoreCall  int
-	reported   [][]string // alreadyReported per Score call
-	skipped    []int64    // Digest's skipped_ids
-	sentTitles [][]string // alreadySent per Digest call
-	onScore    func()     // called at the start of each Score call
+	reported   [][]string      // alreadyReported per Score call
+	skipped    []int64         // Digest's skipped_ids
+	sentTitles [][]string      // alreadySent per Digest call
+	onScore    func()          // called at the start of each Score call
+	veto       map[string]bool // titles CheckUrgent says must not interrupt
+	steer      map[string]bool // titles CheckUrgent flags as steering
+	checkErr   error
+	checked    []string // titles passed to CheckUrgent
+}
+
+func (f *fakeModel) CheckUrgent(_ context.Context, it store.Item) (llm.Check, error) {
+	f.checked = append(f.checked, it.Title)
+	if f.checkErr != nil {
+		return llm.Check{}, f.checkErr
+	}
+	return llm.Check{Interrupt: !f.veto[it.Title], Steering: f.steer[it.Title]}, nil
 }
 
 func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []string) ([]store.Score, error) {
@@ -1021,5 +1033,221 @@ func TestModelTextURLsNotLinked(t *testing.T) {
 	if !strings.Contains(digest, "<b>evil[.]com</b>") || !strings.Contains(digest, "details at https[:]//evil[.]example") ||
 		strings.Contains(digest, "evil.example") || !strings.Contains(digest, `href="https://e.com/2"`) {
 		t.Fatalf("bad digest %q", digest)
+	}
+}
+
+func TestUrgentVetoedByCheck(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10, "Big": 10, "Ok": 9},
+		veto: map[string]bool{"Big": true}, steer: map[string]bool{"Huge": true}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big"), item("3", "Ok")})
+	for range 2 {
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "Ok") {
+		t.Fatalf("want only the confirmed ping, got %q", *sent)
+	}
+	if strings.Join(m.checked, " ") != "Huge Big Ok" {
+		t.Fatalf("each candidate must be checked once, got %q", m.checked)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 2 || !strings.Contains((*sent)[1], "https://e.com/1") || !strings.Contains((*sent)[1], "https://e.com/2") {
+		t.Fatalf("vetoed items missing from the digest: %q", *sent)
+	}
+}
+
+func TestUrgentCheckUsageLimitWaits(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10, "Big": 10},
+		checkErr: &llm.TransientError{Err: errors.New("limit · resets 5pm"), UsageLimit: true}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big")})
+	for range store.MaxPingChecks + 1 {
+		if err := a.Poll(context.Background()); err == nil {
+			t.Fatal("want error")
+		}
+	}
+	// Only the alarm went out; each poll stopped after the first check.
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "usage limit") || len(m.checked) != store.MaxPingChecks+1 {
+		t.Fatalf("sent=%q checked=%q", *sent, m.checked)
+	}
+	// The limit doesn't count against the items: both ping once it resets.
+	m.checkErr = nil
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 3 {
+		t.Fatalf("pings after the limit reset: %q", *sent)
+	}
+}
+
+func TestUrgentCheckFailureGivesUp(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10, "Big": 10}, checkErr: errors.New("bad output")}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big")})
+	for range store.MaxPingChecks {
+		if err := a.Poll(context.Background()); err == nil {
+			t.Fatal("want error")
+		}
+	}
+	// A permanent failure doesn't stop the next item's check.
+	if len(*sent) != 0 || len(m.checked) != 2*store.MaxPingChecks {
+		t.Fatalf("sent=%q checked=%d", *sent, len(m.checked))
+	}
+	m.checkErr = nil
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 0 || len(m.checked) != 2*store.MaxPingChecks {
+		t.Fatalf("given-up items checked or pinged again: sent=%q checked=%d", *sent, len(m.checked))
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "https://e.com/1") {
+		t.Fatalf("given-up items missing from the digest: %q", *sent)
+	}
+}
+
+func TestUrgentCheckTimeoutStops(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10, "Big": 10}, checkErr: &llm.TransientError{Err: errors.New("no answer")}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big")})
+	if err := a.Poll(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+	if len(*sent) != 0 || len(m.checked) != 1 {
+		t.Fatalf("want one check and no ping: sent=%q checked=%q", *sent, m.checked)
+	}
+}
+
+func TestNeverPing(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge")})
+	a.NeverPing = []string{"feed"}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 0 || len(m.checked) != 0 {
+		t.Fatalf("never_ping source pinged or checked: sent=%q checked=%q", *sent, m.checked)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "https://e.com/1") {
+		t.Fatalf("never_ping item missing from the digest: %q", *sent)
+	}
+}
+
+func TestUrgentVetoesDontUseUpPingCap(t *testing.T) {
+	scores := map[string]int{"Real": 9}
+	veto := map[string]bool{}
+	var items []store.Item
+	for i := range 5 {
+		title := fmt.Sprintf("Injected %d", i)
+		scores[title], veto[title] = 10, true
+		items = append(items, item(fmt.Sprint(i), title))
+	}
+	m := &fakeModel{scores: scores, veto: veto}
+	a, sent := newApp(t, m, append(items, item("real", "Real")))
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "Real") {
+		t.Fatalf("real ping held back by vetoed items: %q", *sent)
+	}
+}
+
+func TestUrgentChecksCappedPerPoll(t *testing.T) {
+	scores := map[string]int{}
+	veto := map[string]bool{}
+	var items []store.Item
+	for i := range 10 {
+		title := fmt.Sprintf("Injected %d", i)
+		scores[title], veto[title] = 10, true
+		items = append(items, item(fmt.Sprint(i), title))
+	}
+	m := &fakeModel{scores: scores, veto: veto}
+	a, sent := newApp(t, m, items)
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 0 || len(m.checked) != checksPerPing*a.MaxUrgentPoll {
+		t.Fatalf("want %d checks, got %d (sent %q)", checksPerPing*a.MaxUrgentPoll, len(m.checked), *sent)
+	}
+}
+
+func TestUrgentCheckNeedsTimeLeft(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge")})
+	a.CheckBudget = time.Minute
+	left := 30 * time.Second
+	a.until = func(time.Time) time.Duration { return left }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 0 || len(m.checked) != 0 {
+		t.Fatalf("check started with too little time left: sent=%q checked=%q", *sent, m.checked)
+	}
+	// Not counted as a failed check: it pings once there is time.
+	for range store.MaxPingChecks {
+		a.Poll(ctx)
+	}
+	left = 2 * time.Minute
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || len(m.checked) != 1 {
+		t.Fatalf("item not pinged later: sent=%q checked=%q", *sent, m.checked)
+	}
+}
+
+func TestUrgentMarkedAfterRunEnds(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge")})
+	ctx, cancel := context.WithCancel(context.Background())
+	send := a.Send
+	// The run ends right after Telegram took the ping.
+	a.Send = func(ctx context.Context, s string) error { err := send(ctx, s); cancel(); return err }
+	a.Poll(ctx)
+	a.Send = send
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("ping not marked after the run ended, sent again: %q", *sent)
+	}
+}
+
+func TestUrgentChecksCappedAcrossRounds(t *testing.T) {
+	scores, veto := map[string]int{}, map[string]bool{}
+	var old, fresh []store.Item
+	for i := range 4 {
+		o, f := fmt.Sprintf("Old %d", i), fmt.Sprintf("New %d", i)
+		scores[o], scores[f], veto[o], veto[f] = 10, 10, true, true
+		old = append(old, item("o"+fmt.Sprint(i), o))
+		fresh = append(fresh, item("n"+fmt.Sprint(i), f))
+	}
+	m := &fakeModel{scores: scores, veto: veto}
+	a, sent := newApp(t, m, old)
+	// Score the old items without checking them: they are pending for the
+	// round before scoring, the new ones for the round after it.
+	a.MaxUrgentPoll = 0
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	a.MaxUrgentPoll = 3
+	a.Sources = []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		return fresh, nil, nil
+	}}}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 0 || len(m.checked) != checksPerPing*3 {
+		t.Fatalf("want %d checks in one poll, got %q (sent %q)", checksPerPing*3, m.checked, *sent)
+	}
+	if !strings.HasPrefix(m.checked[0], "Old") || !strings.HasPrefix(m.checked[len(m.checked)-1], "New") {
+		t.Fatalf("both rounds must check: %q", m.checked)
 	}
 }

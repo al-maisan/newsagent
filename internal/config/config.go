@@ -103,6 +103,9 @@ type Config struct {
 		Urgent        int `json:"urgent"`
 		Digest        int `json:"digest"`
 		MaxUrgentPoll int `json:"max_urgent_per_poll"`
+		// NeverPing are sources ("hn", "x" or a feed name) whose items
+		// reach the digest but never ping.
+		NeverPing []string `json:"never_ping"`
 	} `json:"thresholds"`
 	Telegram struct {
 		ChatID string `json:"chat_id"`
@@ -241,6 +244,12 @@ func (c *Config) validate() error {
 	check(c.Thresholds.Urgent >= 0 && c.Thresholds.Urgent <= 10 && c.Thresholds.Digest >= 0 && c.Thresholds.Digest <= 10,
 		"thresholds must be 0..10")
 	check(c.Thresholds.MaxUrgentPoll >= 0, "thresholds.max_urgent_per_poll must be >= 0")
+	seen := map[string]bool{}
+	for _, src := range c.Thresholds.NeverPing {
+		check(names[src], fmt.Sprintf("thresholds.never_ping: %q is not hn, x or a feed name", src))
+		check(!seen[src], fmt.Sprintf("thresholds.never_ping: %q is listed twice", src))
+		seen[src] = true
+	}
 	check(chatID.MatchString(c.Telegram.ChatID), fmt.Sprintf("telegram.chat_id %q must be a number or @channelname", c.Telegram.ChatID))
 	check(c.Secrets.ClaudeOAuthToken != "", "CLAUDE_CODE_OAUTH_TOKEN is missing (run: claude setup-token)")
 	check(c.Secrets.TelegramToken != "", "TELEGRAM_BOT_TOKEN is missing")

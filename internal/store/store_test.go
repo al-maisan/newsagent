@@ -225,6 +225,57 @@ func TestPingRulesMentions(t *testing.T) {
 	}
 }
 
+func TestPingRulesNeverPingAndChecks(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	items := []Item{
+		{Source: "hn", ExtID: "1", Title: "hn", URL: "https://e/1"},
+		{Source: "lwn", ExtID: "2", Title: "lwn", URL: "https://e/2"},
+		{Source: "ars", ExtID: "3", Title: "ars", URL: "https://e/3"},
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, since, 10)
+	var ids []int64
+	var scores []Score
+	for _, it := range un {
+		ids = append(ids, it.ID)
+		scores = append(scores, Score{ID: it.ID, Score: 10})
+	}
+	if err := s.SaveScores(ctx, ids, scores); err != nil {
+		t.Fatal(err)
+	}
+	r := PingRules{MinScore: 9, NeverPing: []string{"hn", "lwn"}}
+	if urg, err := s.PendingUrgent(ctx, r, since, 10); err != nil || len(urg) != 1 || urg[0].Source != "ars" {
+		t.Fatalf("never_ping sources pending: %+v (%v)", urg, err)
+	}
+	if titles, _ := s.UrgentTitles(ctx, r, since); strings.Join(titles, " ") != "ars" {
+		t.Fatalf("never_ping sources in urgent titles: %q", titles)
+	}
+	// A check that keeps failing leaves the item to the digest.
+	for i := 1; i <= MaxPingChecks; i++ {
+		if n, err := s.CountPingCheck(ctx, ids[2]); err != nil || n != i {
+			t.Fatalf("count ping check: %d %v", n, err)
+		}
+	}
+	if urg, _ := s.PendingUrgent(ctx, r, since, 10); len(urg) != 0 {
+		t.Fatalf("item pending after %d failed checks: %+v", MaxPingChecks, urg)
+	}
+	if titles, _ := s.UrgentTitles(ctx, r, since); len(titles) != 0 {
+		t.Fatalf("given-up item in urgent titles: %q", titles)
+	}
+	if dig, _ := s.PendingDigest(ctx, false, 6, since, 10, 10); len(dig) != 3 {
+		t.Fatalf("items that may not ping must reach the digest: %+v", dig)
+	}
+}
+
 func TestMigrateAddsPriority(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite", path)
@@ -236,7 +287,8 @@ func TestMigrateAddsPriority(t *testing.T) {
 	old = strings.Replace(old, "hourly_sent_at INTEGER,\n", "", 1)
 	old = strings.Replace(old, "score_retries  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	old = strings.Replace(old, "urgent_rejected INTEGER NOT NULL DEFAULT 0,\n", "", 1)
-	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") {
+	old = strings.Replace(old, "ping_checks    INTEGER NOT NULL DEFAULT 0,\n", "", 1)
+	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") || strings.Contains(old, "ping_checks") {
 		t.Fatal("test setup: a migrated column was not found in schema")
 	}
 	if _, err := db.Exec(old); err != nil {
@@ -260,7 +312,7 @@ func TestMigrateAddsPriority(t *testing.T) {
 		t.Fatalf("mention/priority columns after migration: %v %+v", err, un)
 	}
 	if _, err := s.UrgentTitles(context.Background(), PingRules{MinScore: 9}, time.Unix(0, 0)); err != nil {
-		t.Fatalf("urgent_rejected column after migration: %v", err)
+		t.Fatalf("urgent_rejected/ping_checks columns after migration: %v", err)
 	}
 }
 
