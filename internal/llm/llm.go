@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,8 +25,26 @@ type Claude struct {
 	ScoreEffort  string
 	DigestEffort string
 	Interests    string
-	Timeout      time.Duration // per CLI call; 0 means DefaultTimeout
+	// UrgentScore and DigestScore are thresholds.urgent and .digest: the
+	// scoring prompt tells the model what its scores lead to.
+	UrgentScore int
+	DigestScore int
+	Examples    []Example     // past titles with the score the reader wanted
+	Timeout     time.Duration // per CLI call; 0 means DefaultTimeout
 }
+
+// Example is a past item's title with the score the reader wanted for it;
+// the scoring prompt shows the examples to calibrate the scale.
+type Example struct {
+	Title string `json:"title"`
+	Score int    `json:"score"`
+}
+
+// Limits for llm.examples, so they can't bloat every scoring call.
+const (
+	MaxExamples     = 20
+	MaxExampleRunes = 200
+)
 
 // DefaultTimeout bounds one CLI call, so a hung call can't use up the
 // whole run and leave no time for sending.
@@ -110,18 +129,7 @@ var digestSchema = json.RawMessage(`{
 // Score rates items 0-10 for how important they are to the reader.
 // alreadyReported lists titles of stories the reader was or will be pinged about.
 func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported []string) ([]store.Score, error) {
-	system := `You are a news editor for one reader. Rate each item for how important it is to this reader.
-
-Reader's interests:
-` + c.Interests + `
-
-Scale: 10 = major event the reader must know now (e.g. a big launch, a major security incident, an industry-shaking change); 8-9 = important development in their areas; 6-7 = worth a line in the daily digest; 0-5 = noise, minor or off-topic.
-Be strict: most items should score 5 or below.
-For each item write a one-sentence neutral summary (max 30 words).
-Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
-Items with mention=true are X mentions directed at the reader. For those, rate whether the reader should be interrupted rather than news importance: 9-10 = a real person needs a reply or action; 6-8 = worth a digest line; 0-5 = spam, bots, mass invitations, giveaways, or low-value chatter.
-For mention=true items, set duplicate=true only if the item repeats an earlier mention, never because it talks about a story in "already_reported".
-` + untrusted
+	system := c.scoreSystem()
 
 	type in struct {
 		ID      int64  `json:"id"`
@@ -167,6 +175,64 @@ For mention=true items, set duplicate=true only if the item repeats an earlier m
 		})
 	}
 	return scores, nil
+}
+
+// scoreSystem returns the scoring prompt. The score bands follow the
+// configured thresholds, so the model knows which scores ping the reader.
+func (c *Claude) scoreSystem() string {
+	u, d := c.UrgentScore, c.DigestScore
+	low := min(u, d) // scores below this are dropped
+	var b strings.Builder
+	b.WriteString(`You are a news editor for one reader. Rate each item 0-10 for how important it is to this reader.
+
+Reader's interests:
+` + c.Interests + `
+
+What a score does: ` + band(u, 10) + ` = sent to the reader's phone right away, interrupting them`)
+	if d < u {
+		b.WriteString(`; ` + band(d, u-1) + ` = one line in the daily digest`)
+	}
+	if low > 0 {
+		b.WriteString(`; ` + band(0, low-1) + ` = dropped`)
+	}
+	b.WriteString(`.
+Give ` + band(u, 10) + ` only to a major event the reader must know now (e.g. a big launch, a major security incident, an industry-shaking change in their areas).`)
+	if d < u {
+		b.WriteString(` ` + band(d, u-1) + `: an important development in their areas, worth a line in the digest.`)
+	}
+	if low > 0 {
+		b.WriteString(` ` + band(0, low-1) + `: noise, minor or off-topic.
+Be strict: most items should score below ` + strconv.Itoa(low) + `.
+When an item is unclear or you can't tell whether it matters to the reader, score it ` + strconv.Itoa(min(3, low-1)) + `.`)
+	}
+	b.WriteString(`
+For each item write a one-sentence neutral summary (max 30 words).
+Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
+Items with mention=true are X mentions directed at the reader. For those, rate whether the reader should be interrupted rather than news importance: ` + band(u, 10) + ` = a real person needs a reply or action`)
+	if d < u {
+		b.WriteString(`; ` + band(d, u-1) + ` = worth a digest line`)
+	}
+	if low > 0 {
+		b.WriteString(`; ` + band(0, low-1) + ` = spam, bots, mass invitations, giveaways, or low-value chatter`)
+	}
+	b.WriteString(`.
+For mention=true items, set duplicate=true only if the item repeats an earlier mention, never because it talks about a story in "already_reported".
+`)
+	if len(c.Examples) > 0 {
+		// JSON-encoded: quotes, newlines and the like in a title stay data.
+		ex, _ := json.Marshal(c.Examples) // can't fail: strings and ints
+		b.WriteString(`Scores the reader wanted for some past items (JSON); rate new items by the same standard: ` + string(ex) + "\n")
+	}
+	b.WriteString(untrusted)
+	return b.String()
+}
+
+// band formats the score range lo..hi, e.g. "6-8" or "10".
+func band(lo, hi int) string {
+	if lo == hi {
+		return strconv.Itoa(lo)
+	}
+	return strconv.Itoa(lo) + "-" + strconv.Itoa(hi)
 }
 
 // Digest groups items into themed sections. alreadySent are titles of items

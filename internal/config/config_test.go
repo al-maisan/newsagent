@@ -97,6 +97,31 @@ func TestLoadNeverPing(t *testing.T) {
 	}
 }
 
+func TestLoadExamples(t *testing.T) {
+	many := strings.TrimSuffix(strings.Repeat(`{"title":"t","score":1},`, 21), ",")
+	cases := map[string]string{
+		`[]`: "",
+		`[{"title":"Linux 7.0 released","score":7},{"title":"Ein Kätzchen","score":0}]`: "",
+		`[{"title":"` + strings.Repeat("ä", 200) + `","score":10}]`:                     "",
+		`[{"title":"` + strings.Repeat("a", 201) + `","score":5}]`:                      "title must be",
+		`[{"title":"  ","score":5}]`:                                                    "title must be",
+		`[{"title":"a\nb","score":5}]`:                                                  "title must be",
+		`[{"title":"a","score":11}]`:                                                    "score must be 0..10",
+		`[{"title":"a","score":-1}]`:                                                    "score must be 0..10",
+		`[{"title":"a","score":1,"why":"x"}]`:                                           "unknown field",
+		`[` + many + `]`:                                                                "at most 20",
+	}
+	for list, want := range cases {
+		c, err := Load(write(t, `{"llm":{"interests":"x","examples":`+list+`},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%.40s: got %v, want %q", list, err, want)
+		}
+		if want == "" && err == nil && list != `[]` && len(c.LLM.Examples) == 0 {
+			t.Errorf("%.40s: examples not loaded", list)
+		}
+	}
+}
+
 func TestLoadAcceptsChatIDsAndDisabledHN(t *testing.T) {
 	for _, cfg := range []string{
 		`{"llm":{"interests":"x"},"telegram":{"chat_id":"-1001234567890"}}`,

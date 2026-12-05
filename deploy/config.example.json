@@ -60,7 +60,8 @@
     "model": "claude-opus-5-5",
     "score_effort": "low",
     "digest_effort": "medium",
-    "interests": "Software engineer. Cares about: AI and LLMs (models, agents, tooling), Bitcoin protocol and ecosystem, Linux and open source, security incidents and vulnerabilities, Go and Rust, major moves by big tech companies. Not interested in: gaming, entertainment, gadget reviews, celebrity news."
+    "interests": "Software engineer. Cares about: AI and LLMs (models, agents, tooling), Bitcoin protocol and ecosystem, Linux and open source, security incidents and vulnerabilities, Go and Rust, major moves by big tech companies. Not interested in: gaming, entertainment, gadget reviews, celebrity news.",
+    "examples": []
   },
   "digest": {
     "each_item_once": true
