@@ -57,6 +57,8 @@ type App struct {
 	// the last daily; off, every item appears in one message only.
 	DailyRecap bool
 	Labels     map[string]string // source name -> display label
+	// Follows are X usernames whose mentions may ping (see store.PingRules).
+	Follows []string
 }
 
 const (
@@ -179,7 +181,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 				return nil
 			}
 		}
-		reported, err := a.Store.UrgentTitles(ctx, a.UrgentScore, now.Add(-urgentWindow))
+		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(), now.Add(-urgentWindow))
 		if err != nil {
 			return err
 		}
@@ -231,6 +233,10 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+func (a *App) pingRules() store.PingRules {
+	return store.PingRules{MinScore: a.UrgentScore, Follows: a.Follows}
+}
+
 // sendUrgent sends up to limit pending urgent items. It returns how many it
 // handled (sent or rejected) and whether it stopped early on a send or mark
 // error. Each item is marked right after its send, so a later call never
@@ -239,7 +245,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, limit int) (int, bo
 	if limit <= 0 {
 		return 0, false, nil
 	}
-	items, err := a.Store.PendingUrgent(ctx, a.UrgentScore, now.Add(-urgentWindow), limit)
+	items, err := a.Store.PendingUrgent(ctx, a.pingRules(), now.Add(-urgentWindow), limit)
 	if err != nil || len(items) == 0 {
 		return 0, err != nil, err
 	}

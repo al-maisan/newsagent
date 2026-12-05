@@ -90,7 +90,7 @@ Turn it off again with `sudo systemctl disable --now newsagent-hourly.timer`.
 | `x.max_posts_per_poll` | `25` | 5..100, per request |
 | `x.max_posts_per_day` | `200` | hard daily cap (UTC day) on billed reads |
 | `x.min_interval` | `1h` | minimum time between X reads |
-| `x.mentions` | `false` | read mentions of you; scored as direct messages, pinged only when they score at least `thresholds.urgent` and aren't duplicates |
+| `x.mentions` | `false` | read mentions of you; scored as direct messages, pinged only when they score at least `thresholds.urgent`, aren't duplicates and come from someone you follow (an account in `x.accounts` or `xsearch.accounts`, or an author seen in the home timeline or those feeds in the last 30 days); other mentions reach the digest at most |
 | `x.accounts` | `[]` | usernames (without `@`) whose posts always go into the digest |
 | `x.home_timeline` | `true` | read the home timeline |
 | `x.exclude_replies` | `false` | skip replies in the home timeline and the `x.accounts` feeds |
