@@ -19,37 +19,61 @@ curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates" | grep -o '"chat":{"id"
 
 ## 2. Install the Claude Code CLI (on the host)
 
-From Anthropic's signed apt repository (stable channel). No Node.js or npm is needed.
+From Anthropic's signed apt repository (stable channel). No Node.js or npm is needed. Moving a host from the earlier npm install? Do [Moving from npm](#moving-from-npm) instead.
 
-Hosts set up with the earlier npm instructions: remove that copy first. Depending on how Node.js was installed, npm put its `claude` at `/usr/bin/claude` (where the apt package may install too) or at `/usr/local/bin/claude`:
-
-```sh
-sudo npm uninstall -g @anthropic-ai/claude-code && ls -l /usr/bin/claude /usr/local/bin/claude
-```
-
-Both `ls` lines must say "No such file or directory". Then download the signing key and check it:
+Download the signing key to a temporary file and check it:
 
 ```sh
-sudo install -d -m 0755 /etc/apt/keyrings && sudo curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc && gpg --show-keys /etc/apt/keyrings/claude-code.asc
+curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /tmp/claude-code.asc && gpg --show-keys /tmp/claude-code.asc
 ```
 
-The only fingerprint printed must be `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`; if not, stop. Then add the repository and install:
+The only fingerprint printed must be `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`; if not, stop. Then install the key, add the repository and install:
 
 ```sh
-echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" | sudo tee /etc/apt/sources.list.d/claude-code.list && sudo apt update && sudo apt install claude-code
+sudo install -D -m 0644 /tmp/claude-code.asc /etc/apt/keyrings/claude-code.asc && echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" | sudo tee /etc/apt/sources.list.d/claude-code.list && sudo apt update && sudo apt install claude-code
 ```
 
-Check what the services will run. They use a dynamic user with the default `PATH`, so a `claude` in your home directory doesn't count. The last line must name the `claude-code` package:
+Check the binary the services will find. They run as a dynamic user with the default `PATH`, so a `claude` in your home directory doesn't count. The last line must name the `claude-code` package:
 
 ```sh
 p=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c 'command -v claude') && echo "$p" && "$p" --version && dpkg -S "$(readlink -f "$p")"
 ```
 
-It never updates itself; updates come with your normal `apt upgrade`, or by hand:
+Step 5's first run then tests it inside the services' sandbox.
+
+It never updates itself. To update it (and nothing else):
 
 ```sh
-sudo apt update && sudo apt upgrade claude-code
+sudo apt update && sudo apt install --only-upgrade claude-code
 ```
+
+### Moving from npm
+
+newsagent can't score or send digests between removing the npm copy and installing the apt one, so pause it first:
+
+```sh
+sudo systemctl stop newsagent-poll.timer newsagent-digest.timer newsagent-hourly.timer
+```
+
+Remove the npm copy. Depending on how Node.js was installed, npm put its `claude` at `/usr/bin/claude` (where the apt package installs too) or at `/usr/local/bin/claude`. Both `ls` lines must say "No such file or directory", even if `npm` itself failed:
+
+```sh
+sudo npm uninstall -g @anthropic-ai/claude-code; ls -l /usr/bin/claude /usr/local/bin/claude
+```
+
+`llm.claude_path` must be unset, `claude` or `/usr/bin/claude`; an npm-era path would break every run. This prints the line if it is set:
+
+```sh
+grep -n claude_path /etc/newsagent/config.json
+```
+
+Then run the key, install and check commands above. Finally, turn newsagent back on and run one poll inside the services' sandbox:
+
+```sh
+sudo systemctl start newsagent-poll.timer newsagent-digest.timer newsagent-hourly.timer && sudo systemctl start newsagent-poll.service; sudo journalctl -u newsagent-poll -n 50 --no-pager
+```
+
+The log must show no `claude cli` errors (a `scored` line, if there were new items to score). Leave out `newsagent-hourly.timer` from both commands if hourly mode is off.
 
 ## 3. Build and copy
 
