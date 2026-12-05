@@ -19,16 +19,30 @@ curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates" | grep -o '"chat":{"id"
 
 ## 2. Install the Claude Code CLI (on the host)
 
-Needs Node.js 22 or newer:
+From Anthropic's signed apt repository (stable channel). No Node.js or npm is needed. The binary lands in `/usr/bin`, so the services (`DynamicUser`) find it on their default `PATH`.
+
+Download the signing key and check it:
 
 ```sh
-sudo npm install -g @anthropic-ai/claude-code && claude --version
+sudo install -d -m 0755 /etc/apt/keyrings && sudo curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc && gpg --show-keys /etc/apt/keyrings/claude-code.asc
 ```
 
-Auto-update is disabled for newsagent's runs. To update by hand:
+The only fingerprint printed must be `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`; if not, stop. Then add the repository and install:
 
 ```sh
-sudo npm update -g @anthropic-ai/claude-code
+echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" | sudo tee /etc/apt/sources.list.d/claude-code.list && sudo apt update && sudo apt install claude-code && claude --version
+```
+
+It never updates itself; updates come with your normal `apt upgrade`, or by hand:
+
+```sh
+sudo apt update && sudo apt upgrade claude-code
+```
+
+Hosts set up with the earlier npm instructions: remove that copy so only the apt one is on the `PATH` (`which -a claude` must print one line):
+
+```sh
+sudo npm uninstall -g @anthropic-ai/claude-code && which -a claude
 ```
 
 ## 3. Build and copy
