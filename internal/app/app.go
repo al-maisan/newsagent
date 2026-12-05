@@ -585,9 +585,9 @@ var (
 	// hostLike matches dotted names such as evil.com or 1.2.3.4.
 	hostLike = regexp.MustCompile(`[\p{L}\p{M}\p{N}_-]+(?:[` + dots + `][\p{L}\p{M}\p{N}_-]+)+`)
 	dot      = regexp.MustCompile(`[` + dots + `]`)
-	// zwDot matches a dot with the zero-width characters around it, which
-	// could otherwise split a name ("evil\u200b.com").
-	zwDot = regexp.MustCompile(`[\x{200B}-\x{200D}\x{2060}\x{FEFF}]*([` + dots + `])[\x{200B}-\x{200D}\x{2060}\x{FEFF}]*`)
+	// zwDot matches a dot with the invisible characters around it (soft
+	// hyphen, zero-width), which could otherwise split a name ("evil\u200b.com").
+	zwDot = regexp.MustCompile(`[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*([` + dots + `])[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*`)
 )
 
 // defang breaks URLs and names Telegram would link: "://" and the dots of the

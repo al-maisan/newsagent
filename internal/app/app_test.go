@@ -969,6 +969,7 @@ func TestDefang(t *testing.T) {
 		"evil\u200b.\u2060com ev\ufeff\u3002\u200dil.net": "evil[.]com ev[.]il[.]net",
 		"https://evil\u200b.com":                          "https[:]//evil[.]com",
 		"family 👨\u200d👩\u200d👧":                          "family 👨\u200d👩\u200d👧",
+		"evil\u00ad.\u00adcom":                            "evil[.]com",
 		"main.go, file.txt":                               "main.go, file.txt",
 	} {
 		if got := defang(in); got != want {
