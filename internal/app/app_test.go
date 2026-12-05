@@ -70,7 +70,7 @@ func newApp(t *testing.T, m *fakeModel, items []store.Item) (*App, *[]string) {
 	var sent []string
 	return &App{
 		Store:         st,
-		Sources:       []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, error) { return items, nil }}},
+		Sources:       []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) { return items, nil, nil }}},
 		Model:         m,
 		Send:          func(_ context.Context, s string) error { sent = append(sent, s); return nil },
 		Now:           func() time.Time { return now },
@@ -708,5 +708,71 @@ func TestDailyRecapRepeatsHourly(t *testing.T) {
 	a.Digest(context.Background(), store.Daily)
 	if len(*sent) != 2 {
 		t.Fatalf("daily repeated itself: %q", *sent)
+	}
+}
+
+// cursorSource reads posts like the X sources: items after its read position,
+// which only commit moves forward.
+func cursorSource(posts []store.Item, pos *int, commitErr error, before func()) Source {
+	return Source{Name: "x", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		got := posts[*pos:]
+		if before != nil {
+			before()
+		}
+		return got, func(context.Context) error {
+			if commitErr != nil {
+				return commitErr
+			}
+			*pos = len(posts)
+			return nil
+		}, nil
+	}}
+}
+
+func TestPollKeepsReadPositionWhenStoreFails(t *testing.T) {
+	a, _ := newApp(t, &fakeModel{}, nil)
+	posts := []store.Item{item("1", "A"), item("2", "B")}
+	pos := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	// The run time ends after the (billed) read, before the items are stored.
+	a.Sources = []Source{cursorSource(posts, &pos, nil, cancel)}
+	if err := a.Poll(ctx); err == nil || !strings.Contains(err.Error(), "store x") {
+		t.Fatalf("want store error, got %v", err)
+	}
+	if pos != 0 {
+		t.Fatal("read position saved although the items were not stored")
+	}
+	a.Sources = []Source{cursorSource(posts, &pos, nil, nil)}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pos != len(posts) {
+		t.Fatalf("read position not saved after storing: %d", pos)
+	}
+	if n, err := a.Store.Insert(context.Background(), posts, now); err != nil || n != 0 {
+		t.Fatalf("posts lost: %d of %d new on re-insert, err %v", n, len(posts), err)
+	}
+}
+
+func TestPollCommitFailureKeepsItems(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"A": 10}}
+	a, sent := newApp(t, m, nil)
+	posts := []store.Item{item("1", "A")}
+	pos := 0
+	a.Sources = []Source{cursorSource(posts, &pos, errors.New("db busy"), nil), a.Sources[0]}
+	if err := a.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "commit x: db busy") {
+		t.Fatalf("want commit error, got %v", err)
+	}
+	if len(*sent) != 1 || m.scoreCall != 1 {
+		t.Fatalf("poll must go on after a failed commit: sent %d, score calls %d", len(*sent), m.scoreCall)
+	}
+	// The position did not move: the next poll reads the posts again, and
+	// the store ignores them as duplicates (no second ping).
+	a.Sources = []Source{cursorSource(posts, &pos, nil, nil)}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pos != 1 || len(*sent) != 1 {
+		t.Fatalf("re-read not harmless: pos %d, sent %d", pos, len(*sent))
 	}
 }

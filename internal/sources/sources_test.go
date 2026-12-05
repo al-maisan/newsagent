@@ -151,7 +151,7 @@ func TestXFetch(t *testing.T) {
 	kv := memKV{kvXReads + "2020-01-01": "7"} // an old day's counter
 	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 
-	items, err := x.Fetch(context.Background(), kv, now)
+	items, p, err := x.Fetch(context.Background(), kv, now)
 	if _, ok := kv[kvXReads+"2020-01-01"]; ok {
 		t.Error("old read counter not dropped")
 	}
@@ -161,8 +161,15 @@ func TestXFetch(t *testing.T) {
 	if len(items) != 1 || items[0].URL != "https://x.com/bob/status/900" || items[0].Title != "@bob: hello & world" {
 		t.Fatalf("unexpected %+v", items)
 	}
-	if kv[kvXSinceID] != "900" || kv[kvXUserID] != "42" || kv[kvXReads+"2026-11-23"] != "1" {
+	if kv[kvXUserID] != "42" || kv[kvXReads+"2026-11-23"] != "1" {
 		t.Fatalf("state not saved: %v", kv)
+	}
+	// The since id is left to the caller, to save after storing the items.
+	if kv[kvXSinceID] != "" || len(p) != 1 || p[kvXSinceID] != "900" {
+		t.Fatalf("since id: kv %q, progress %v", kv[kvXSinceID], p)
+	}
+	if err := p.Save(context.Background(), kv); err != nil || kv[kvXSinceID] != "900" {
+		t.Fatalf("progress not saved: %v %v", err, kv)
 	}
 	if !strings.Contains(calls[1], "max_results=50") || !strings.Contains(calls[1], "exclude=replies") || strings.Contains(calls[1], "expansions") {
 		t.Fatalf("bad query %q", calls[1])
@@ -173,11 +180,11 @@ func TestXFetch(t *testing.T) {
 	}
 
 	// Too early: no call.
-	if items, _ := x.Fetch(context.Background(), kv, now.Add(10*time.Minute)); items != nil || len(calls) != 3 {
+	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(10*time.Minute)); items != nil || len(calls) != 3 {
 		t.Fatalf("polled before min interval")
 	}
 	// Later: since_id used, budget capped at the daily remainder (60-1).
-	if _, err := x.Fetch(context.Background(), kv, now.Add(31*time.Minute)); err != nil {
+	if _, _, err := x.Fetch(context.Background(), kv, now.Add(31*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(calls[3], "since_id=900") || !strings.Contains(calls[3], "max_results=50") {
@@ -190,7 +197,7 @@ func TestXFetch(t *testing.T) {
 	// Budget used up: no call.
 	kv[kvXReads+"2026-11-23"] = "58"
 	kv[kvXLastPoll] = "0"
-	if items, _ := x.Fetch(context.Background(), kv, now.Add(time.Hour)); items != nil || len(calls) != 4 {
+	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(time.Hour)); items != nil || len(calls) != 4 {
 		t.Fatalf("polled over budget")
 	}
 }
@@ -221,8 +228,11 @@ func TestXFetchMentionsAndAccounts(t *testing.T) {
 		MaxPerPoll: 20, MaxPerDay: 100, MinInterval: time.Hour, Mentions: true, Accounts: []string{"esrtweet", "ghost"}}
 	kv := memKV{}
 	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
-	items, err := x.Fetch(context.Background(), kv, now)
+	items, p, err := x.Fetch(context.Background(), kv, now)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Save(context.Background(), kv); err != nil {
 		t.Fatal(err)
 	}
 	if len(items) != 2 || items[0].Priority != store.PriorityDigest || items[0].Mention ||
@@ -246,7 +256,7 @@ func TestXFetchMentionsAndAccounts(t *testing.T) {
 	}
 	// Next poll: cached id, no lookup; since ids used.
 	calls = nil
-	if _, err := x.Fetch(context.Background(), kv, now.Add(2*time.Hour)); err != nil {
+	if _, _, err := x.Fetch(context.Background(), kv, now.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(calls, "\n")
@@ -265,7 +275,7 @@ func TestXFetchAllFeedsFail(t *testing.T) {
 	}))
 	defer srv.Close()
 	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 20, MaxPerDay: 100, MinInterval: time.Hour, Mentions: true, HomeTimeline: true}
-	if _, err := x.Fetch(context.Background(), memKV{}, time.Now()); err == nil || !strings.Contains(err.Error(), "402") {
+	if _, _, err := x.Fetch(context.Background(), memKV{}, time.Now()); err == nil || !strings.Contains(err.Error(), "402") {
 		t.Fatalf("want 402 error, got %v", err)
 	}
 }
@@ -311,11 +321,11 @@ func TestXFetchBudgetFailsClosed(t *testing.T) {
 	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 10, MaxPerDay: 20, MinInterval: time.Hour, HomeTimeline: true}
 	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 
-	if _, err := x.Fetch(context.Background(), errKV{memKV{}}, now); err == nil || !strings.Contains(err.Error(), "db down") {
+	if _, _, err := x.Fetch(context.Background(), errKV{memKV{}}, now); err == nil || !strings.Contains(err.Error(), "db down") {
 		t.Fatalf("kv error: got %v", err)
 	}
 	bad := memKV{kvXReads + "2026-11-24": "garbage"}
-	if _, err := x.Fetch(context.Background(), bad, now); err == nil || !strings.Contains(err.Error(), "bad value") {
+	if _, _, err := x.Fetch(context.Background(), bad, now); err == nil || !strings.Contains(err.Error(), "bad value") {
 		t.Fatalf("corrupt counter: got %v", err)
 	}
 	if calls != 0 {
@@ -432,12 +442,12 @@ func TestXFetchKeepsItemsWhenLastPollSaveFails(t *testing.T) {
 	defer srv.Close()
 	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 10, MaxPerDay: 100, MinInterval: time.Hour, HomeTimeline: true}
 	kv := lastPollFailKV{memKV{}}
-	items, err := x.Fetch(context.Background(), kv, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
+	items, p, err := x.Fetch(context.Background(), kv, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
 	if err != nil || len(items) != 1 {
 		t.Fatalf("billed posts dropped: items=%v err=%v", items, err)
 	}
-	if kv.memKV[kvXSinceID] != "900" {
-		t.Fatalf("since id not saved: %v", kv.memKV)
+	if p[kvXSinceID] != "900" {
+		t.Fatalf("since id not returned: %v", p)
 	}
 }
 
@@ -491,7 +501,7 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 	}))
 	defer srv.Close()
 	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 10, MaxPerDay: 100, MinInterval: time.Hour, HomeTimeline: true}
-	items, err := x.Fetch(context.Background(), memKV{}, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
+	items, _, err := x.Fetch(context.Background(), memKV{}, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
 	if err != nil || len(items) != 2 {
 		t.Fatal(items, err)
 	}
@@ -507,5 +517,53 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 	// A quote is the quoting account's own post.
 	if items[1].ExtID != "9002" || items[1].Title != "@hdmoore: own post" {
 		t.Fatalf("bad quote %+v", items[1])
+	}
+}
+
+// A failing feed next to a working one: only the working feed's since id is
+// returned, and nothing is saved before the caller stores the items.
+func TestXFetchPartialFailureProgress(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/users/me":
+			fmt.Fprint(w, `{"data":{"id":"42"}}`)
+		case "/users/42/mentions":
+			http.Error(w, `{"title":"busy"}`, 503)
+		default:
+			fmt.Fprint(w, `{"data":[{"id":"900","text":"hi","author_id":"1"}],"meta":{"newest_id":"900"}}`)
+		}
+	}))
+	defer srv.Close()
+	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 10, MaxPerDay: 100, MinInterval: time.Hour, Mentions: true, HomeTimeline: true}
+	kv := memKV{}
+	items, p, err := x.Fetch(context.Background(), kv, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%v err=%v", items, err)
+	}
+	if len(p) != 1 || p[kvXSinceID] != "900" {
+		t.Fatalf("progress %v", p)
+	}
+	if kv[kvXSinceID] != "" || kv[kvXSince+"mentions"] != "" {
+		t.Fatalf("since id saved before the items were stored: %v", kv)
+	}
+	if kv[kvXReads+"2026-11-24"] != "1" {
+		t.Fatalf("billed read not counted: %v", kv)
+	}
+}
+
+type setFailKV struct{ memKV }
+
+func (setFailKV) Set(context.Context, string, string) error { return errors.New("db busy") }
+
+func TestProgressSave(t *testing.T) {
+	kv := memKV{}
+	if err := (Progress{"a": "1", "b": "2"}).Save(context.Background(), kv); err != nil || kv["a"] != "1" || kv["b"] != "2" {
+		t.Fatalf("save: %v %v", err, kv)
+	}
+	if err := (Progress{"a": "1"}).Save(context.Background(), setFailKV{memKV{}}); err == nil || !strings.Contains(err.Error(), "db busy") {
+		t.Fatalf("want error, got %v", err)
+	}
+	if err := Progress(nil).Save(context.Background(), setFailKV{memKV{}}); err != nil {
+		t.Fatalf("nil progress: %v", err)
 	}
 }

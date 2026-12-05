@@ -53,7 +53,7 @@ func TestXSearchFetch(t *testing.T) {
 		ExcludeReplies: true, MinInterval: 15 * time.Minute, MaxPerDay: 100}
 	kv := memKV{}
 	now := time.Date(2026, 11, 24, 11, 0, 0, 0, time.UTC)
-	items, err := x.Fetch(context.Background(), kv, now)
+	items, p, err := x.Fetch(context.Background(), kv, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,19 +67,26 @@ func TestXSearchFetch(t *testing.T) {
 		t.Fatalf("bad first queries %q", *queries)
 	}
 	q := x.queries()[0]
-	if kv[kvXSSince+q.key] != "1009" || kv[kvXSReads+"2026-11-24"] != "3" {
-		t.Fatalf("state not saved: %v", kv)
+	if kv[kvXSReads+"2026-11-24"] != "3" {
+		t.Fatalf("spend not saved: %v", kv)
+	}
+	// The since id is left to the caller, to save after storing the items.
+	if kv[kvXSSince+q.key] != "" || len(p) != 1 || p[kvXSSince+q.key] != "1009" {
+		t.Fatalf("since id: kv %q, progress %v", kv[kvXSSince+q.key], p)
+	}
+	if err := p.Save(context.Background(), kv); err != nil {
+		t.Fatal(err)
 	}
 
 	// Too early: no request.
-	if items, _ := x.Fetch(context.Background(), kv, now.Add(5*time.Minute)); items != nil || len(*queries) != 2 {
+	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(5*time.Minute)); items != nil || len(*queries) != 2 {
 		t.Fatalf("polled before min_interval: %q", *queries)
 	}
 	// Next poll: only posts newer than the newest seen.
 	for k := range pages {
 		delete(pages, k)
 	}
-	if items, err := x.Fetch(context.Background(), kv, now.Add(20*time.Minute)); err != nil || len(items) != 0 {
+	if items, _, err := x.Fetch(context.Background(), kv, now.Add(20*time.Minute)); err != nil || len(items) != 0 {
 		t.Fatalf("second poll: %v %v", items, err)
 	}
 	if got := (*queries)[2]; got != "(from:alice OR from:bob) -filter:replies since_id:1009" {
@@ -127,12 +134,12 @@ func TestXSearchErrorKeepsSinceID(t *testing.T) {
 	defer srv.Close()
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100}
 	kv := memKV{}
-	items, err := x.Fetch(context.Background(), kv, time.Now())
+	items, p, err := x.Fetch(context.Background(), kv, time.Now())
 	if err != nil || len(items) != 1 {
 		t.Fatalf("page 1 must be kept: %v %v", items, err)
 	}
-	if v := kv[kvXSSince+x.queries()[0].key]; v != "" {
-		t.Fatalf("since_id advanced after a failed page: %q", v)
+	if v := kv[kvXSSince+x.queries()[0].key]; v != "" || len(p) != 0 {
+		t.Fatalf("since_id advanced after a failed page: %q %v", v, p)
 	}
 }
 
@@ -141,14 +148,14 @@ func TestXSearchDailyCap(t *testing.T) {
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 50}
 	now := time.Date(2026, 11, 24, 11, 0, 0, 0, time.UTC)
 	kv := memKV{kvXSReads + "2026-11-24": "50", kvXSReads + "2026-11-23": "9"}
-	if items, err := x.Fetch(context.Background(), kv, now); items != nil || err != nil || len(*queries) != 0 {
+	if items, _, err := x.Fetch(context.Background(), kv, now); items != nil || err != nil || len(*queries) != 0 {
 		t.Fatalf("read over the daily cap: %v %v %q", items, err, *queries)
 	}
 	if _, ok := kv[kvXSReads+"2026-11-23"]; ok {
 		t.Error("old counter not dropped")
 	}
 	kv[kvXSReads+"2026-11-24"] = "junk"
-	if _, err := x.Fetch(context.Background(), kv, now); err == nil {
+	if _, _, err := x.Fetch(context.Background(), kv, now); err == nil {
 		t.Fatal("corrupt counter must fail closed")
 	}
 }
@@ -163,7 +170,7 @@ func TestXSearchAlarms(t *testing.T) {
 	poll := func() error {
 		now = now.Add(time.Hour)
 		rec.raised, rec.cleared, rec.repeats = nil, nil, nil
-		_, err := x.Fetch(context.Background(), kv, now)
+		_, _, err := x.Fetch(context.Background(), kv, now)
 		return err
 	}
 	if err := poll(); err == nil || !slices.Contains(rec.raised, AlarmXSearchCredits) || slices.Contains(rec.cleared, AlarmXSearchCredits) {
@@ -198,7 +205,7 @@ func TestXSearchDailyCapReachedDuringPoll(t *testing.T) {
 	rec := &recAlarms{}
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100, Alarms: rec}
 	kv := memKV{kvXSReads + "2026-11-24": "98"}
-	items, err := x.Fetch(context.Background(), kv, time.Date(2026, 11, 24, 23, 50, 0, 0, time.UTC))
+	items, _, err := x.Fetch(context.Background(), kv, time.Date(2026, 11, 24, 23, 50, 0, 0, time.UTC))
 	if err != nil || len(items) != 2 || !slices.Equal(rec.raised, []string{AlarmXSearchDailyCap}) || rec.repeats[0] != 0 {
 		t.Fatalf("err=%v items=%d raised=%v repeats=%v", err, len(items), rec.raised, rec.repeats)
 	}
@@ -209,7 +216,7 @@ func TestXSearchAlwaysDigest(t *testing.T) {
 	srv, _ := xsServer(t, pages, nil)
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"bell", "other"}, AlwaysDigest: []string{"bell"},
 		MinInterval: time.Minute, MaxPerDay: 100}
-	items, err := x.Fetch(context.Background(), memKV{}, time.Now())
+	items, _, err := x.Fetch(context.Background(), memKV{}, time.Now())
 	if err != nil || len(items) != 2 {
 		t.Fatal(items, err)
 	}
@@ -228,7 +235,7 @@ func TestXSearchReposts(t *testing.T) {
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"bell"}, AlwaysDigest: []string{"bell"},
 		IncludeReposts: true, ExcludeReplies: true, MinInterval: time.Minute, MaxPerDay: 100}
 	kv := memKV{}
-	items, err := x.Fetch(context.Background(), kv, time.Now())
+	items, p, err := x.Fetch(context.Background(), kv, time.Now())
 	if err != nil || len(items) != 2 {
 		t.Fatal(items, err)
 	}
@@ -246,7 +253,7 @@ func TestXSearchReposts(t *testing.T) {
 		t.Fatalf("bad fallback %+v", items[1])
 	}
 	// since_id follows the repost ids, not the original's.
-	if kv[kvXSSince+x.queries()[0].key] != "5009" {
-		t.Fatalf("since_id %v", kv)
+	if p[kvXSSince+x.queries()[0].key] != "5009" {
+		t.Fatalf("since_id %v", p)
 	}
 }

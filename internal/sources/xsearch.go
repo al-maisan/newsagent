@@ -81,16 +81,17 @@ type xsQuery struct {
 	text string // "(from:a OR from:b) [-filter:replies]"
 }
 
-// Fetch returns new posts of the configured accounts, or nothing if it is too
-// early or today's cap is used up. A failing query is logged and skipped; an
-// error is returned only if nothing could be read.
-func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, error) {
+// Fetch returns new posts of the configured accounts and the read position
+// to save once they are stored (see Progress), or nothing if it is too early
+// or today's cap is used up. A failing query is logged and skipped; an error
+// is returned only if nothing could be read.
+func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Progress, error) {
 	last, err := kv.Get(ctx, kvXSLastPoll)
 	if err != nil {
-		return nil, fmt.Errorf("xsearch last poll: %w", err)
+		return nil, nil, fmt.Errorf("xsearch last poll: %w", err)
 	}
 	if ts, err := strconv.ParseInt(last, 10, 64); err == nil && now.Sub(time.Unix(ts, 0)) < x.MinInterval {
-		return nil, nil
+		return nil, nil, nil
 	}
 	b := &budget{kv: kv, key: kvXSReads + now.UTC().Format("2006-01-02"), max: x.MaxPerDay}
 	if err := kv.DeleteBefore(ctx, kvXSReads, b.key); err != nil {
@@ -98,30 +99,34 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	}
 	v, err := kv.Get(ctx, b.key)
 	if err != nil {
-		return nil, fmt.Errorf("xsearch read budget: %w", err)
+		return nil, nil, fmt.Errorf("xsearch read budget: %w", err)
 	}
 	if v != "" {
 		if b.used, err = strconv.Atoi(v); err != nil || b.used < 0 {
-			return nil, fmt.Errorf("xsearch read budget: bad value %q in %s", v, b.key)
+			return nil, nil, fmt.Errorf("xsearch read budget: bad value %q in %s", v, b.key)
 		}
 	}
 	if b.left() <= 0 {
 		slog.Info("xsearch daily cap reached", "used", b.used, "max", x.MaxPerDay)
 		x.raiseDailyCap(ctx, b)
-		return nil, nil
+		return nil, nil, nil
 	}
 	x.clear(ctx, AlarmXSearchDailyCap)
 
 	var items []store.Item
 	var errs []error
+	progress := Progress{}
 	var credits, ok bool
 	var authStatus int
 	for i, q := range x.queries() {
 		if i > 0 && !x.pause(ctx) {
 			break
 		}
-		got, err := x.search(ctx, kv, b, q, now)
+		got, newest, err := x.search(ctx, kv, b, q, now)
 		items = append(items, got...)
+		if newest != "" {
+			progress[kvXSSince+q.key] = newest
+		}
 		var he *HTTPError
 		switch {
 		case err == nil:
@@ -157,9 +162,9 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 		slog.Warn("xsearch: saving last poll time failed", "err", err)
 	}
 	if len(items) == 0 && len(errs) > 0 {
-		return nil, errors.Join(errs...)
+		return nil, nil, errors.Join(errs...)
 	}
-	return items, nil
+	return items, progress, nil
 }
 
 // queries packs the accounts into as few searches as fit the API's query
@@ -196,13 +201,14 @@ func (x *XSearch) queries() []xsQuery {
 	return out
 }
 
-// search runs one query, following pages up to xsMaxPages. since_id moves
+// search runs one query, following pages up to xsMaxPages, and returns the
+// posts with the query's new since id ("" if unchanged). The since id moves
 // forward only when every page was read; after an error the next poll asks
 // again (the store dedupes what was already returned).
-func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now time.Time) ([]store.Item, error) {
+func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now time.Time) ([]store.Item, string, error) {
 	since, err := kv.Get(ctx, kvXSSince+q.key)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	query := q.text + " since_time:" + strconv.FormatInt(now.Add(-firstLook).Unix(), 10)
 	if since != "" {
@@ -217,16 +223,16 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 	cursor, more, pages := "", false, 0
 	for ; pages < xsMaxPages && b.left() > 0; pages++ {
 		if pages > 0 && !x.pause(ctx) {
-			return out, ctx.Err()
+			return out, "", ctx.Err()
 		}
 		var p xsPage
 		vals := url.Values{"query": {query}, "queryType": {"Latest"}, "cursor": {cursor}}
 		u := x.BaseURL + "/twitter/tweet/advanced_search?" + vals.Encode()
 		if err := getJSON(ctx, x.Client, u, http.Header{"X-API-Key": {x.Key}}, &p); err != nil {
-			return out, err
+			return out, "", err
 		}
 		if err := b.spend(ctx, len(p.Tweets)); err != nil {
-			return out, err
+			return out, "", err
 		}
 		for _, t := range p.Tweets {
 			if t.ID == "" || t.Author.UserName == "" {
@@ -255,12 +261,10 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 	if more {
 		slog.Warn("xsearch: page or daily cap reached, older new posts skipped", "query", q.key, "pages", pages, "left_today", b.left())
 	}
-	if newest != since {
-		if err := kv.Set(ctx, kvXSSince+q.key, newest); err != nil {
-			return out, err
-		}
+	if newest == since {
+		return out, "", nil
 	}
-	return out, nil
+	return out, newest, nil
 }
 
 // xsItem builds the item for t. For a repost (orig set) the item is the

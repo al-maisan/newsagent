@@ -91,7 +91,7 @@ func run() error {
 	}
 	if cfg.HN.Enabled {
 		hn := &sources.HN{Client: hc, BaseURL: sources.HNBaseURL, TopN: cfg.HN.TopN}
-		a.Sources = append(a.Sources, app.Source{Name: "hn", Fetch: hn.Fetch})
+		a.Sources = append(a.Sources, app.Source{Name: "hn", Fetch: noCommit(hn.Fetch)})
 	}
 	for _, f := range cfg.Feeds {
 		feed := &sources.Feed{Client: hc, Name: f.Name, URL: f.URL}
@@ -99,7 +99,7 @@ func run() error {
 			// Own client: no other feed can redirect to this private host.
 			feed.Client = sources.NewClient(h)
 		}
-		a.Sources = append(a.Sources, app.Source{Name: f.Name, Fetch: feed.Fetch})
+		a.Sources = append(a.Sources, app.Source{Name: f.Name, Fetch: noCommit(feed.Fetch)})
 	}
 	if cfg.X.Enabled {
 		s := cfg.Secrets
@@ -116,9 +116,7 @@ func run() error {
 			Accounts:       cfg.X.Accounts,
 			Alarms:         a,
 		}
-		a.Sources = append(a.Sources, app.Source{Name: "x", Fetch: func(ctx context.Context) ([]store.Item, error) {
-			return x.Fetch(ctx, st, time.Now())
-		}})
+		a.Sources = append(a.Sources, app.Source{Name: "x", Fetch: withProgress(st, x.Fetch)})
 	}
 
 	if cfg.XSearch.Enabled {
@@ -135,9 +133,7 @@ func run() error {
 			Pause:          6 * time.Second, // free tier: 1 request per 5 s
 			Alarms:         a,
 		}
-		a.Sources = append(a.Sources, app.Source{Name: "xsearch", Fetch: func(ctx context.Context) ([]store.Item, error) {
-			return xs.Fetch(ctx, st, time.Now())
-		}})
+		a.Sources = append(a.Sources, app.Source{Name: "xsearch", Fetch: withProgress(st, xs.Fetch)})
 	}
 
 	switch cmd {
@@ -147,4 +143,23 @@ func run() error {
 		return a.Digest(ctx, store.Hourly)
 	}
 	return a.Digest(ctx, store.Daily)
+}
+
+type fetchFunc = func(context.Context) ([]store.Item, func(context.Context) error, error)
+
+// noCommit adapts a source without a read position.
+func noCommit(f func(context.Context) ([]store.Item, error)) fetchFunc {
+	return func(ctx context.Context) ([]store.Item, func(context.Context) error, error) {
+		items, err := f(ctx)
+		return items, nil, err
+	}
+}
+
+// withProgress adapts a source that returns its read position; the app saves
+// it to kv after storing the items.
+func withProgress(kv sources.KV, f func(context.Context, sources.KV, time.Time) ([]store.Item, sources.Progress, error)) fetchFunc {
+	return func(ctx context.Context) ([]store.Item, func(context.Context) error, error) {
+		items, p, err := f(ctx, kv, time.Now())
+		return items, func(ctx context.Context) error { return p.Save(ctx, kv) }, err
+	}
 }

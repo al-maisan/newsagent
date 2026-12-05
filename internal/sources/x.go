@@ -120,22 +120,38 @@ func (b *budget) spend(ctx context.Context, n int) error {
 	return b.kv.Set(ctx, b.key, strconv.Itoa(b.used))
 }
 
-// Fetch returns new posts, or nothing if it is too early or the daily budget
-// is used up. Failing feeds are logged and skipped; an error is returned only
-// if every feed failed.
-func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, error) {
+// Progress is the read position (since ids, by KV key) a Fetch reached. The
+// caller saves it only after storing the items: saved before, a failed store
+// would skip posts that were billed already. Not saved, the next poll reads
+// them again (billed again; the store ignores duplicates).
+type Progress map[string]string
+
+// Save stores the read position.
+func (p Progress) Save(ctx context.Context, kv KV) error {
+	for k, v := range p {
+		if err := kv.Set(ctx, k, v); err != nil {
+			return fmt.Errorf("save %s: %w", k, err)
+		}
+	}
+	return nil
+}
+
+// Fetch returns new posts and the read position to save once they are stored,
+// or nothing if it is too early or the daily budget is used up. Failing feeds
+// are logged and skipped; an error is returned only if every feed failed.
+func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Progress, error) {
 	x.seen = &xSeen{}
 	defer x.settleAlarms(ctx)
 	last, err := kv.Get(ctx, kvXLastPoll)
 	if err != nil {
-		return nil, fmt.Errorf("x last poll: %w", err)
+		return nil, nil, fmt.Errorf("x last poll: %w", err)
 	}
 	if last != "" {
 		// A bad value only costs one early read; the daily budget still holds.
 		if ts, err := strconv.ParseInt(last, 10, 64); err != nil {
 			slog.Warn("x last poll unreadable, ignoring it", "value", last)
 		} else if now.Sub(time.Unix(ts, 0)) < x.MinInterval {
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
 	// The read counter guards paid reads: if it can't be read, read nothing.
@@ -145,35 +161,39 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, erro
 	}
 	v, err := kv.Get(ctx, b.key)
 	if err != nil {
-		return nil, fmt.Errorf("x read budget: %w", err)
+		return nil, nil, fmt.Errorf("x read budget: %w", err)
 	}
 	if v != "" {
 		if b.used, err = strconv.Atoi(v); err != nil || b.used < 0 {
-			return nil, fmt.Errorf("x read budget: bad value %q in %s", v, b.key)
+			return nil, nil, fmt.Errorf("x read budget: bad value %q in %s", v, b.key)
 		}
 	}
 	if b.left() < 5 { // the API's minimum max_results is 5
 		slog.Info("x daily read budget used up", "used", b.used, "max", x.MaxPerDay)
 		x.raiseDailyCap(ctx, b)
-		return nil, nil
+		return nil, nil, nil
 	}
 	x.clear(ctx, AlarmXDailyCap)
 	uid, err := x.userID(ctx, kv)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var items []store.Item
 	var errs []error
+	progress := Progress{}
 	// author: the feed's only author if known (x.accounts), else "".
 	read := func(name, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) {
-		got, err := x.read(ctx, kv, b, now, path, sinceKey, mention, priority, author, excludeReplies)
+		got, newest, err := x.read(ctx, kv, b, now, path, sinceKey, mention, priority, author, excludeReplies)
 		if err != nil {
 			slog.Warn("x read failed", "feed", name, "err", err)
 			errs = append(errs, fmt.Errorf("x %s: %w", name, err))
 			return
 		}
 		items = append(items, got...)
+		if newest != "" {
+			progress[sinceKey] = newest
+		}
 	}
 	if len(x.Accounts) > 0 {
 		ids, err := x.accountIDs(ctx, kv)
@@ -195,26 +215,27 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, erro
 	if b.left() < 5 { // used up by this poll: alarm now, the next poll may be on the next day
 		x.raiseDailyCap(ctx, b)
 	}
-	// Spend and since ids are saved already: dropping the items now would
-	// lose billed posts for good. At worst the next poll comes early.
+	// The spend is saved already. Returning the items despite a failed save
+	// here costs at most an early next poll.
 	if err := kv.Set(ctx, kvXLastPoll, strconv.FormatInt(now.Unix(), 10)); err != nil {
 		slog.Warn("x: saving last poll time failed", "err", err)
 	}
 	if len(items) == 0 && len(errs) > 0 {
-		return nil, errors.Join(errs...)
+		return nil, nil, errors.Join(errs...)
 	}
-	return items, nil
+	return items, progress, nil
 }
 
-// read fetches one feed's posts newer than the stored since id. Spend and
-// progress are saved before returning, so billed posts are never read twice.
+// read fetches one feed's posts newer than the stored since id and returns
+// them with the feed's newest id ("" if none). The spend is saved at once,
+// the since id is left to the caller (see Progress).
 // Authors come from the username cache, not from expansions=author_id: X
 // bills every expanded user ($0.010 per author per UTC day), while a cached
 // name costs one lookup per author every nameMaxAge.
-func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) ([]store.Item, error) {
+func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) ([]store.Item, string, error) {
 	n := min(x.MaxPerPoll, b.left(), 100)
 	if n < 5 {
-		return nil, nil
+		return nil, "", nil
 	}
 	q := url.Values{
 		"max_results": {strconv.Itoa(n)},
@@ -225,7 +246,7 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 	}
 	since, err := kv.Get(ctx, sinceKey)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if since != "" {
 		q.Set("since_id", since)
@@ -234,15 +255,10 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 	}
 	var tl xTimeline
 	if err := x.get(ctx, path, q, &tl); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := b.spend(ctx, len(tl.Data)); err != nil {
-		return nil, err
-	}
-	if tl.Meta.NewestID != "" {
-		if err := kv.Set(ctx, sinceKey, tl.Meta.NewestID); err != nil {
-			return nil, err
-		}
+		return nil, "", err
 	}
 
 	names := map[string]string{}
@@ -299,7 +315,7 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 			Mention:   mention,
 		})
 	}
-	return out, nil
+	return out, tl.Meta.NewestID, nil
 }
 
 // accountIDs maps lower-case usernames to user ids. Ids are cached; new
