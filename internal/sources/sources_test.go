@@ -493,7 +493,7 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 			query = r.URL.RawQuery
 			fmt.Fprint(w, `{"data":[
 				{"id":"9001","text":"RT @BleepinComputer: OpenRouter drops AI providers &amp; more…","author_id":"7","created_at":"2026-11-24T08:00:00Z",
-				 "referenced_tweets":[{"type":"retweeted","id":"8001"}]},
+				 "referenced_tweets":[{"type":"retweeted","id":"1585841080431321088"}]},
 				{"id":"9002","text":"own post","author_id":"7","created_at":"2026-11-24T08:01:00Z",
 				 "referenced_tweets":[{"type":"quoted","id":"8002"}]}],
 				"meta":{"newest_id":"9002"}}`)
@@ -509,14 +509,26 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 		t.Fatalf("bad query %q", query)
 	}
 	rt := items[0]
-	if rt.ExtID != "8001" || rt.URL != "https://x.com/BleepinComputer/status/8001" ||
+	if rt.ExtID != "1585841080431321088" || rt.URL != "https://x.com/BleepinComputer/status/1585841080431321088" ||
 		rt.Title != "@hdmoore reposted @BleepinComputer: OpenRouter drops AI providers & more…" || rt.Author != "hdmoore" ||
-		!rt.Published.Equal(time.Date(2026, 11, 24, 8, 0, 0, 0, time.UTC)) {
+		!rt.Published.Equal(time.Date(2026, 11, 24, 8, 0, 0, 0, time.UTC)) ||
+		!rt.OriginalPublished.Equal(time.Date(2022, 10, 28, 3, 49, 11, 734e6, time.UTC)) {
 		t.Fatalf("bad repost %+v", rt)
 	}
 	// A quote is the quoting account's own post.
-	if items[1].ExtID != "9002" || items[1].Title != "@hdmoore: own post" {
+	if items[1].ExtID != "9002" || items[1].Title != "@hdmoore: own post" || !items[1].OriginalPublished.IsZero() {
 		t.Fatalf("bad quote %+v", items[1])
+	}
+}
+
+func TestSnowflakeTime(t *testing.T) {
+	if got := snowflakeTime("1585841080431321088"); !got.Equal(time.Date(2022, 10, 28, 3, 49, 11, 734e6, time.UTC)) {
+		t.Fatalf("got %v", got)
+	}
+	for _, id := range []string{"", "abc", "-1", "99999999999999999999"} {
+		if got := snowflakeTime(id); !got.IsZero() {
+			t.Errorf("%q: got %v, want zero", id, got)
+		}
 	}
 }
 

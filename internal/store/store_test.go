@@ -289,6 +289,7 @@ func TestPingRulesNotBefore(t *testing.T) {
 		{Source: "a", ExtID: "1", Title: "old", URL: "https://e/1", Published: now.Add(-13 * time.Hour)},
 		{Source: "a", ExtID: "2", Title: "fresh", URL: "https://e/2", Published: now.Add(-11 * time.Hour)},
 		{Source: "a", ExtID: "3", Title: "undated-new", URL: "https://e/3"},
+		{Source: "a", ExtID: "5", Title: "old-reposted", URL: "https://e/5", Published: now.Add(-time.Hour), OriginalPublished: now.Add(-13 * time.Hour)},
 	}
 	if _, err := s.Insert(ctx, items, now); err != nil {
 		t.Fatal(err)
@@ -322,7 +323,7 @@ func TestPingRulesNotBefore(t *testing.T) {
 	if titles, _ := s.UrgentTitles(ctx, r, since); strings.Join(titles, " ") != "fresh undated-new" {
 		t.Fatalf("old news in urgent titles: %q", titles)
 	}
-	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 10); len(urg) != 4 {
+	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 10); len(urg) != 5 {
 		t.Fatalf("zero NotBefore must not limit: %+v", urg)
 	}
 }

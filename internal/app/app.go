@@ -131,6 +131,9 @@ func (a *App) Poll(ctx context.Context) error {
 			if it.Published.After(now.Add(maxClockSkew)) {
 				it.Published = time.Time{}
 			}
+			if it.OriginalPublished.After(now.Add(maxClockSkew)) {
+				it.OriginalPublished = time.Time{}
+			}
 			if it.Published.IsZero() || now.Sub(it.Published) <= a.MaxAge {
 				fresh = append(fresh, it)
 			}

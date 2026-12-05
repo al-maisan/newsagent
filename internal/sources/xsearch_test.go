@@ -245,11 +245,12 @@ func TestXSearchReposts(t *testing.T) {
 	it := items[0]
 	if it.ExtID != "4001" || it.URL != "https://x.com/orig/status/4001" || it.Title != "@Bell reposted @orig: the full original text" ||
 		it.Author != "Bell" || it.Priority != store.PriorityDigest || !strings.Contains(it.Text, "reposts 9, replies 4") ||
-		!it.Published.Equal(time.Date(2026, 11, 24, 6, 21, 32, 0, time.UTC)) {
+		!it.Published.Equal(time.Date(2026, 11, 24, 6, 21, 32, 0, time.UTC)) ||
+		!it.OriginalPublished.Equal(time.Date(2026, 11, 20, 2, 12, 15, 0, time.UTC)) {
 		t.Fatalf("bad repost item %+v", it)
 	}
 	// No original attached: kept as the plain repost.
-	if items[1].ExtID != "5005" || items[1].Title != "@Bell: RT @gone: x" {
+	if items[1].ExtID != "5005" || items[1].Title != "@Bell: RT @gone: x" || !items[1].OriginalPublished.IsZero() {
 		t.Fatalf("bad fallback %+v", items[1])
 	}
 	// since_id follows the repost ids, not the original's.

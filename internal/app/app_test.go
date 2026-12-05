@@ -1186,6 +1186,21 @@ func TestOldNewsNotPinged(t *testing.T) {
 	}
 }
 
+func TestRepostOfOldNewsNotPinged(t *testing.T) {
+	old := item("1", "Old repost")
+	old.OriginalPublished = now.Add(-13 * time.Hour)
+	future := item("2", "Bad original date") // treated as unknown: the repost's date counts
+	future.OriginalPublished = now.Add(30 * 24 * time.Hour)
+	m := &fakeModel{scores: map[string]int{"Old repost": 10, "Bad original date": 10}}
+	a, sent := newApp(t, m, []store.Item{old, future})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(m.checked, ",") != "Bad original date" || len(*sent) != 1 {
+		t.Fatalf("checked=%q sent=%q", m.checked, *sent)
+	}
+}
+
 func TestLateScoredNewsNotPinged(t *testing.T) {
 	undated := item("2", "Undated")
 	undated.Published = time.Time{}
