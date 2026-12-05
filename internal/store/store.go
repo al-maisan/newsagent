@@ -23,10 +23,13 @@ type Item struct {
 	Author     string
 	Text       string // short plain-text context for the model
 	Published  time.Time
-	Score      int
-	Summary    string
-	Priority   string // "", PriorityDigest
-	Mention    bool   // an X mention of the reader; pinged only per PingRules
+	// OriginalPublished is set for reposts: when the reposted post was
+	// published (Published is the repost's time). It only limits pings.
+	OriginalPublished time.Time
+	Score             int
+	Summary           string
+	Priority          string // "", PriorityDigest
+	Mention           bool   // an X mention of the reader; pinged only per PingRules
 }
 
 // Item priorities: digest items always reach the digest.
@@ -54,6 +57,7 @@ CREATE TABLE IF NOT EXISTS items (
 	author         TEXT    NOT NULL DEFAULT '',
 	text           TEXT    NOT NULL DEFAULT '',
 	published_at   INTEGER NOT NULL DEFAULT 0,
+	original_published_at INTEGER NOT NULL DEFAULT 0,
 	fetched_at     INTEGER NOT NULL,
 	score          INTEGER,
 	summary        TEXT    NOT NULL DEFAULT '',
@@ -129,6 +133,7 @@ func migrate(db *sql.DB) error {
 		{"score_retries", "INTEGER NOT NULL DEFAULT 0"},
 		{"urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
 		{"ping_checks", "INTEGER NOT NULL DEFAULT 0"},
+		{"original_published_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = ?`, c.name).Scan(&n)
@@ -163,8 +168,8 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO items
-		(source, ext_id, title, url, discuss_url, author, text, published_at, fetched_at, priority, mention)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(source, ext_id, title, url, discuss_url, author, text, published_at, original_published_at, fetched_at, priority, mention)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, err
 	}
@@ -184,7 +189,7 @@ func (s *Store) Insert(ctx context.Context, items []Item, now time.Time) (int, e
 	n := 0
 	for _, it := range items {
 		res, err := stmt.ExecContext(ctx, it.Source, it.ExtID, it.Title, it.URL, it.DiscussURL,
-			it.Author, it.Text, unix(it.Published), now.Unix(), it.Priority, bit(it.Mention))
+			it.Author, it.Text, unix(it.Published), unix(it.OriginalPublished), now.Unix(), it.Priority, bit(it.Mention))
 		if err != nil {
 			return 0, fmt.Errorf("insert %s/%s: %w", it.Source, it.ExtID, err)
 		}
@@ -279,6 +284,10 @@ type PingRules struct {
 	// NeverPing are sources (item Source values) whose items reach the
 	// digest but never ping.
 	NeverPing []string
+	// NotBefore: items published before it never ping (old news). Reposts
+	// count from when the original was published, undated items from when
+	// they were fetched. Zero: no age limit.
+	NotBefore time.Time
 }
 
 // where returns the SQL condition for items that may ping.
@@ -290,6 +299,10 @@ func (r PingRules) where() (string, []any) {
 		for _, src := range r.NeverPing {
 			args = append(args, src)
 		}
+	}
+	if !r.NotBefore.IsZero() {
+		cond += ` AND COALESCE(NULLIF(original_published_at, 0), NULLIF(published_at, 0), fetched_at) >= ?`
+		args = append(args, r.NotBefore.Unix())
 	}
 	cond += ` AND (mention = 0 OR priority = 'digest'
 		OR (author != '' AND EXISTS (SELECT 1 FROM items f WHERE f.source = 'x' AND f.mention = 0

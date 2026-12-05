@@ -270,22 +270,28 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 // xsItem builds the item for t. For a repost (orig set) the item is the
 // original post: its id (so a story reposted by several accounts is stored
 // once), link and full text, as "@reposter reposted @author: …". Author and
-// date stay the reposter's, so always_digest and max_age apply to the repost.
+// date stay the reposter's, so always_digest and max_age apply to the repost;
+// the original's date only limits pings.
 func xsItem(t xsPost, orig *xsPost) store.Item {
 	pub, _ := time.Parse(time.RubyDate, t.CreatedAt)
 	post, prefix := t, "@"+t.Author.UserName+": "
+	var origPub time.Time
 	if orig != nil {
 		post, prefix = *orig, "@"+t.Author.UserName+" reposted @"+orig.Author.UserName+": "
+		if origPub, _ = time.Parse(time.RubyDate, orig.CreatedAt); origPub.IsZero() {
+			origPub = snowflakeTime(orig.ID)
+		}
 	}
 	text := plain(post.Text)
 	return store.Item{
-		Source:    "x",
-		ExtID:     post.ID,
-		Title:     clip(prefix+text, 300),
-		URL:       "https://x.com/" + url.PathEscape(post.Author.UserName) + "/status/" + url.PathEscape(post.ID),
-		Author:    t.Author.UserName,
-		Text:      fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes), post.LikeCount, post.RetweetCount, post.ReplyCount),
-		Published: pub.UTC(),
+		Source:            "x",
+		ExtID:             post.ID,
+		Title:             clip(prefix+text, 300),
+		URL:               "https://x.com/" + url.PathEscape(post.Author.UserName) + "/status/" + url.PathEscape(post.ID),
+		Author:            t.Author.UserName,
+		Text:              fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes), post.LikeCount, post.RetweetCount, post.ReplyCount),
+		Published:         pub.UTC(),
+		OriginalPublished: origPub.UTC(),
 	}
 }
 

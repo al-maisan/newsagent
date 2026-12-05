@@ -276,6 +276,58 @@ func TestPingRulesNeverPingAndChecks(t *testing.T) {
 	}
 }
 
+func TestPingRulesNotBefore(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	since := now.Add(-24 * time.Hour)
+	items := []Item{
+		{Source: "a", ExtID: "1", Title: "old", URL: "https://e/1", Published: now.Add(-13 * time.Hour)},
+		{Source: "a", ExtID: "2", Title: "fresh", URL: "https://e/2", Published: now.Add(-11 * time.Hour)},
+		{Source: "a", ExtID: "3", Title: "undated-new", URL: "https://e/3"},
+		{Source: "a", ExtID: "5", Title: "old-reposted", URL: "https://e/5", Published: now.Add(-time.Hour), OriginalPublished: now.Add(-13 * time.Hour)},
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	undatedOld := Item{Source: "a", ExtID: "4", Title: "undated-old", URL: "https://e/4"}
+	if _, err := s.Insert(ctx, []Item{undatedOld}, now.Add(-13*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, since, 10)
+	var ids []int64
+	var scores []Score
+	for _, it := range un {
+		ids = append(ids, it.ID)
+		scores = append(scores, Score{ID: it.ID, Score: 10})
+	}
+	if err := s.SaveScores(ctx, ids, scores); err != nil {
+		t.Fatal(err)
+	}
+	r := PingRules{MinScore: 9, NotBefore: now.Add(-12 * time.Hour)}
+	var got []string
+	urg, err := s.PendingUrgent(ctx, r, since, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range urg {
+		got = append(got, it.Title)
+	}
+	if strings.Join(got, " ") != "fresh undated-new" {
+		t.Fatalf("pending: %q", got)
+	}
+	if titles, _ := s.UrgentTitles(ctx, r, since); strings.Join(titles, " ") != "fresh undated-new" {
+		t.Fatalf("old news in urgent titles: %q", titles)
+	}
+	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 10); len(urg) != 5 {
+		t.Fatalf("zero NotBefore must not limit: %+v", urg)
+	}
+}
+
 func TestMigrateAddsPriority(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite", path)

@@ -112,6 +112,7 @@ Turn it off again with `sudo systemctl disable --now newsagent-hourly.timer`.
 | `thresholds.max_urgent_per_poll` | `3` | cap on pings per poll; items vetoed by the check before pinging don't count, but at most twice this many items are checked per poll |
 | `thresholds.never_ping` | `[]` | sources whose items reach the digest but never ping: `hn`, `x` (both X sources) or a feed name |
 | `thresholds.bias` | `{}` | per-source nudge added to Claude's score, e.g. `{"hn": -1, "LWN": 1}`: keys `hn`, `x` (both X sources, not mentions) or a feed name, values -2..2. The result is clamped to 0–10 and counts for both thresholds, so a +1 source pings from Claude's 8 (with `urgent` 9); the check before each ping still applies, and `never_ping` still wins |
+| `thresholds.max_ping_age` | `12h` | items published longer ago never ping (they can still reach the digest); X reposts count from when the original was posted, items without a publish date from when they were fetched; must be > 0. Pings also stop 24 hours after an item was fetched, whatever this is |
 | `telegram.chat_id` | — (required) | chat to send to: a number (negative for groups) or `@channelname` |
 
 The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). The poll timer runs at :07/:22/:37/:52, off the full and half hour, when twitterapi.io searches are most likely to fail.

@@ -289,11 +289,12 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 		// post reposted by several accounts or read by both sources is one
 		// item. Its author and text come from "RT @author: …" (looking them up
 		// would be billed).
+		var orig time.Time
 		for _, r := range p.ReferencedTweets {
 			if r.Type != "retweeted" || r.ID == "" {
 				continue
 			}
-			id, link = r.ID, "https://x.com/i/web/status/"+url.PathEscape(r.ID)
+			id, link, orig = r.ID, "https://x.com/i/web/status/"+url.PathEscape(r.ID), snowflakeTime(r.ID)
 			if m := rtPrefix.FindStringSubmatch(text); m != nil {
 				text = m[2]
 				link = "https://x.com/" + url.PathEscape(m[1]) + "/status/" + url.PathEscape(r.ID)
@@ -311,8 +312,10 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 			Author:    name,
 			Text:      fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes), p.PublicMetrics.Likes, p.PublicMetrics.Reposts, p.PublicMetrics.Replies),
 			Published: parseTime(p.CreatedAt),
-			Priority:  priority,
-			Mention:   mention,
+			// The original's date comes from its id: an expansion would be billed.
+			OriginalPublished: orig,
+			Priority:          priority,
+			Mention:           mention,
 		})
 	}
 	return out, tl.Meta.NewestID, nil
@@ -416,6 +419,17 @@ func (x *X) usernames(ctx context.Context, kv KV, ids []string, now time.Time) m
 		}
 	}
 	return names
+}
+
+// snowflakeTime returns when the X post with this id was created, or zero:
+// post ids are snowflakes holding milliseconds since the X epoch
+// (https://docs.x.com/fundamentals/x-ids).
+func snowflakeTime(id string) time.Time {
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(int64(n>>22) + 1288834974657).UTC()
 }
 
 // rtPrefix splits a repost's text "RT @author: text".

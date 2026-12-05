@@ -71,7 +71,8 @@
     "digest": 6,
     "max_urgent_per_poll": 3,
     "never_ping": [],
-    "bias": {}
+    "bias": {},
+    "max_ping_age": "12h"
   },
   "telegram": {
     "chat_id": "REPLACE_WITH_CHAT_ID"
