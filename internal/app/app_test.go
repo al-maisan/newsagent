@@ -1475,3 +1475,67 @@ func TestPollRescoresRisingItem(t *testing.T) {
 		t.Fatalf("re-scored item not in digest: %q", *sent)
 	}
 }
+
+// sources returns a poll source per name, each fetching its items.
+func sources(byName map[string][]store.Item) []Source {
+	var out []Source
+	for _, name := range []string{"feed", "hn", "x"} {
+		if items, ok := byName[name]; ok {
+			out = append(out, Source{Name: name, Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) { return items, nil, nil }})
+		}
+	}
+	return out
+}
+
+func TestSameStoryPingedAndDigestedOnce(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Big": 10, "Big (HN)": 10}}
+	a, sent := newApp(t, m, nil)
+	hn := store.Item{Source: "hn", ExtID: "1", Title: "Big (HN)", URL: "https://www.e.com/big/?utm_source=hn",
+		DiscussURL: "https://news.ycombinator.com/item?id=1", Published: now.Add(-time.Hour)}
+	a.Sources = sources(map[string][]store.Item{"feed": {item("big", "Big")}, "hn": {hn}})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "Big") || len(m.checked) != 1 {
+		t.Fatalf("want one ping, got %q (checked %v)", *sent, m.checked)
+	}
+	if !strings.Contains((*sent)[0], `href="https://news.ycombinator.com/item?id=1"`) {
+		t.Fatalf("ping should carry the HN discussion: %q", (*sent)[0])
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Hourly); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 2 {
+		t.Fatalf("want one digest, got %q", *sent)
+	}
+	d := (*sent)[1]
+	if strings.Count(d, `href="https://e.com/big"`) != 1 || strings.Contains(d, "www.e.com") {
+		t.Fatalf("story must be in the digest once: %q", d)
+	}
+}
+
+func TestSameStoryAccountPostStillInDigest(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Big": 7, "@acct: big": 2}, sections: []llm.Section{
+		{Heading: "Tech", Entries: []llm.Entry{{Text: "about Big", ItemIDs: []int64{1}}}},
+	}}
+	a, sent := newApp(t, m, nil)
+	post := store.Item{Source: "x", ExtID: "9", Title: "@acct: big", URL: "https://e.com/big", Author: "acct",
+		Priority: store.PriorityDigest, Published: now.Add(-time.Hour)}
+	a.Sources = sources(map[string][]store.Item{"feed": {item("big", "Big")}, "x": {post}})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	d := (*sent)[len(*sent)-1]
+	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@acct: big") || !strings.Contains(d, "about Big") {
+		t.Fatalf("account post must reach the digest: %q", d)
+	}
+}
