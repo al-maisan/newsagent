@@ -63,6 +63,11 @@ const (
 	kvAlarm         = "alarm:"      // + key: when the alarm last went out
 	maxEntryRunes   = 600
 	maxClockSkew    = 24 * time.Hour // publish dates later than now+this are ignored
+	// maxURLBytes caps an item's links (HTML-escaped, as sent), so one link
+	// tag always fits into a Telegram message part. Clipping would break the
+	// link, so items with a longer URL are skipped and longer discussion
+	// links dropped.
+	maxURLBytes = 2048
 )
 
 // Poll fetches all sources, scores new items and sends urgent pings.
@@ -78,7 +83,16 @@ func (a *App) Poll(ctx context.Context) error {
 			continue
 		}
 		fresh := items[:0]
+		longURL, longDiscuss := 0, 0
 		for _, it := range items {
+			if len(esc(it.URL)) > maxURLBytes {
+				longURL++
+				continue
+			}
+			if len(esc(it.DiscussURL)) > maxURLBytes {
+				longDiscuss++
+				it.DiscussURL = ""
+			}
 			// A date far in the future is wrong; treat the item as undated,
 			// so it is kept as long as undated items and not seen as new
 			// again after pruning.
@@ -88,6 +102,10 @@ func (a *App) Poll(ctx context.Context) error {
 			if it.Published.IsZero() || now.Sub(it.Published) <= a.MaxAge {
 				fresh = append(fresh, it)
 			}
+		}
+		if longURL+longDiscuss > 0 {
+			slog.Warn("links too long", "source", src.Name, "max_bytes", maxURLBytes,
+				"items_skipped", longURL, "discussion_links_dropped", longDiscuss)
 		}
 		n, err := a.Store.Insert(ctx, fresh, now)
 		if err != nil {

@@ -776,3 +776,35 @@ func TestPollCommitFailureKeepsItems(t *testing.T) {
 		t.Fatalf("re-read not harmless: pos %d, sent %d", pos, len(*sent))
 	}
 }
+
+func TestPollSkipsLongURLs(t *testing.T) {
+	long := item("long", "Long") // the 5,000-byte href of #75
+	long.URL = "https://e.com/" + strings.Repeat("a", 5000)
+	escaped := item("esc", "Escaped") // under the limit raw, over it escaped
+	escaped.URL = "https://e.com/?" + strings.Repeat("&", 1000)
+	edge := item("edge", "Edge") // exactly the limit escaped
+	edge.URL = "https://e.com/?" + strings.Repeat("&", 406) + strings.Repeat("b", 3)
+	discuss := item("discuss", "Discuss")
+	discuss.DiscussURL = "https://e.com/c/" + strings.Repeat("c", 5000)
+	if n := len(esc(edge.URL)); n != maxURLBytes {
+		t.Fatalf("edge URL is %d bytes escaped", n)
+	}
+	m := &fakeModel{scores: map[string]int{"Long": 6, "Escaped": 6, "Edge": 6, "Discuss": 6}}
+	a, sent := newApp(t, m, []store.Item{long, escaped, edge, discuss})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(*sent, "\n")
+	if strings.Contains(all, "aaaa") || strings.Contains(all, "cccc") || strings.Count(all, "<a ") != 2 ||
+		!strings.Contains(all, `href="`+esc(edge.URL)+`"`) || !strings.Contains(all, `href="https://e.com/discuss"`) {
+		t.Fatalf("want only the edge and discuss links, got %q", all)
+	}
+	for _, p := range *sent {
+		if len(p) > chunkLimit || strings.Count(p, "<a ") != strings.Count(p, "</a>") {
+			t.Fatalf("bad part %q", p)
+		}
+	}
+}
