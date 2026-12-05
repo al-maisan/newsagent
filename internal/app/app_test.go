@@ -889,19 +889,60 @@ func TestPollNoScoringNearDeadline(t *testing.T) {
 }
 
 func TestPollScoringStopsBetweenBatches(t *testing.T) {
-	m := &fakeModel{onScore: func() { time.Sleep(700 * time.Millisecond) }}
+	left := 12 * time.Minute
+	m := &fakeModel{onScore: func() { left -= 10 * time.Minute }}
 	var items []store.Item
 	for i := range scoreBatch + 1 {
 		items = append(items, item(fmt.Sprint(i), fmt.Sprint("minor ", i)))
 	}
 	a, _ := newApp(t, m, items)
-	a.ScoreBudget = time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	a.ScoreBudget = 6 * time.Minute
+	a.until = func(time.Time) time.Duration { return left }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 	if err := a.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if m.scoreCall != 1 {
 		t.Fatalf("want 1 batch before the deadline check stops scoring, got %d", m.scoreCall)
+	}
+}
+
+func TestPollRejectionKeepsSecondRound(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10, "Next": 10}}
+	items := []store.Item{item("1", "Huge")}
+	a, sent := newApp(t, m, nil)
+	a.Sources[0].Fetch = func(context.Context) ([]store.Item, func(context.Context) error, error) { return items, nil, nil }
+	send := a.Send
+	a.Send = func(context.Context, string) error { return errors.New("down") }
+	a.Poll(context.Background())
+	items = append(items, item("2", "Next"))
+	a.Send = func(ctx context.Context, s string) error {
+		if strings.Contains(s, "Huge") {
+			return &telegram.APIError{Code: 400, Description: "Bad Request: message is too long"}
+		}
+		return send(ctx, s)
+	}
+	if err := a.Poll(context.Background()); err == nil {
+		t.Fatal("want error for the rejected ping")
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "Next") {
+		t.Fatalf("new ping held back by a rejection: %q", *sent)
+	}
+}
+
+func TestPollMarksPingAfterContextEnds(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge")})
+	send := a.Send
+	ctx, cancel := context.WithCancel(context.Background())
+	a.Send = func(c context.Context, s string) error { cancel(); return send(c, s) }
+	a.Poll(ctx) // prune fails on the cancelled ctx
+	a.Send = send
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("ping accepted as ctx ended was sent again: %q", *sent)
 	}
 }
