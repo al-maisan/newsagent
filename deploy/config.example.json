@@ -81,6 +81,7 @@
     "rescore_x_likes": 0
   },
   "telegram": {
-    "chat_id": "REPLACE_WITH_CHAT_ID"
+    "chat_id": "REPLACE_WITH_CHAT_ID",
+    "feedback": false
   }
 }

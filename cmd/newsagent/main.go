@@ -117,6 +117,13 @@ func run() error {
 		RescoreX:      cfg.Thresholds.RescoreXLikes,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 	}
+	if cfg.Telegram.Feedback {
+		chat, _ := cfg.FeedbackChatID() // validated in config.Load
+		a.Feedback = &app.Feedback{ChatID: chat, SendID: tg.SendID, Updates: tg.Updates}
+		a.Model.(*llm.Claude).Feedback = func(ctx context.Context) ([]string, []string, error) {
+			return st.Feedback(ctx, llm.MaxFeedbackTitles)
+		}
+	}
 	// Mentions ping only from accounts the reader follows (or reads).
 	if cfg.X.Enabled {
 		a.Follows = append(a.Follows, cfg.X.Accounts...)

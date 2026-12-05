@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -133,9 +134,23 @@ type Config struct {
 	} `json:"thresholds"`
 	Telegram struct {
 		ChatID string `json:"chat_id"`
+		// Feedback reads the reader's 👍/👎 reactions and /good, /bad
+		// replies with getUpdates. Only one program may read a bot's
+		// updates: enable it only for a bot token newsagent uses alone.
+		Feedback bool `json:"feedback"`
 	} `json:"telegram"`
 
 	Secrets Secrets `json:"-"`
+}
+
+// FeedbackChatID returns telegram.chat_id as the id of a private chat,
+// which is the reader's user id and always positive.
+func (c *Config) FeedbackChatID() (int64, error) {
+	id, err := strconv.ParseInt(c.Telegram.ChatID, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("telegram.chat_id %q is not a private chat id", c.Telegram.ChatID)
+	}
+	return id, nil
 }
 
 // Secrets come from the environment only, never from the config file.
@@ -309,6 +324,10 @@ func (c *Config) validate() error {
 		check(b >= -MaxBias && b <= MaxBias, fmt.Sprintf("thresholds.bias: %q must be -%d..%d", src, MaxBias, MaxBias))
 	}
 	check(chatID.MatchString(c.Telegram.ChatID), fmt.Sprintf("telegram.chat_id %q must be a number or @channelname", c.Telegram.ChatID))
+	if c.Telegram.Feedback {
+		_, err := c.FeedbackChatID()
+		check(err == nil, "telegram.feedback needs telegram.chat_id to be your private chat with the bot (a positive number)")
+	}
 	check(c.Secrets.ClaudeOAuthToken != "", "CLAUDE_CODE_OAUTH_TOKEN is missing (run: claude setup-token)")
 	check(c.Secrets.TelegramToken != "", "TELEGRAM_BOT_TOKEN is missing")
 	return errors.Join(errs...)

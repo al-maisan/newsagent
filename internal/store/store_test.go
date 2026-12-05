@@ -1144,3 +1144,99 @@ func TestScoreBatchSkipsDuplicates(t *testing.T) {
 		t.Fatalf("want only the first item, got %+v (%v)", b, err)
 	}
 }
+
+func TestFeedbackVotes(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	items := []Item{{Source: "a", ExtID: "1", Title: "one", URL: "u1"}, {Source: "a", ExtID: "2", Title: "two", URL: "u2"}, {Source: "a", ExtID: "3", Title: "three", URL: "u3"}}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	// Message 10 is a ping of item 1, message 11 a digest part with 2 and 3.
+	if err := s.RecordMessage(ctx, 10, []int64{1}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordMessage(ctx, 11, []int64{2, 3, 3}, now); err != nil {
+		t.Fatal(err)
+	}
+	votes := []Vote{
+		{MessageID: 10, Value: -1, At: now},
+		{MessageID: 10, Value: 1, At: now.Add(time.Minute)}, // later vote wins
+		{MessageID: 11, Value: -1, At: now.Add(2 * time.Minute)},
+		{MessageID: 99, Value: 1, At: now}, // unknown message
+	}
+	for range 2 { // applying the same votes twice changes nothing
+		if n, big, err := s.ApplyVotes(ctx, votes, 3); err != nil || n != 3 || big != 0 {
+			t.Fatalf("apply: n=%d big=%d err=%v", n, big, err)
+		}
+		liked, disliked, err := s.Feedback(ctx, 10)
+		if err != nil || fmt.Sprint(liked) != "[one]" || fmt.Sprint(disliked) != "[three two]" {
+			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
+		}
+	}
+	if _, disliked, _ := s.Feedback(ctx, 1); len(disliked) != 1 {
+		t.Fatalf("limit not applied: %q", disliked)
+	}
+	// A vote on a message with more than maxItems items is ignored.
+	if n, big, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now.Add(time.Hour)}}, 1); err != nil || n != 0 || big != 1 {
+		t.Fatalf("large message: n=%d big=%d err=%v", n, big, err)
+	}
+	if _, disliked, _ := s.Feedback(ctx, 10); fmt.Sprint(disliked) != "[three two]" {
+		t.Fatalf("vote on large message applied: %q", disliked)
+	}
+	// A withdrawn reaction removes the vote.
+	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 0, At: now}}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if liked, disliked, _ := s.Feedback(ctx, 10); len(liked) != 1 || len(disliked) != 0 {
+		t.Fatalf("withdraw: liked=%q disliked=%q", liked, disliked)
+	}
+	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: 2}}, 3); err == nil {
+		t.Fatal("bad vote accepted")
+	}
+	// Message records go after Retention, votes after FeedbackRetention.
+	if _, err := s.Prune(ctx, now.Add(Retention+time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if liked, _, _ := s.Feedback(ctx, 10); fmt.Sprint(liked) != "[one]" {
+		t.Fatalf("vote pruned too early: %q", liked)
+	}
+	if n, _, _ := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: -1, At: now}}, 3); n != 0 {
+		t.Fatal("message record not pruned")
+	}
+	if _, err := s.Prune(ctx, now.Add(FeedbackRetention+time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if liked, _, _ := s.Feedback(ctx, 10); len(liked) != 0 {
+		t.Fatalf("old vote not pruned: %q", liked)
+	}
+}
+
+func TestOpenAddsFeedbackTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := schema[:strings.Index(schema, "CREATE TABLE IF NOT EXISTS sent_messages")]
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.RecordMessage(context.Background(), 1, []int64{1}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Feedback(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+}

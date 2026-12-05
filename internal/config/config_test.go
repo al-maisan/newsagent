@@ -267,3 +267,19 @@ func TestLoadXSearch(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFeedback(t *testing.T) {
+	c, err := Load(write(t, `{"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+	if err != nil || c.Telegram.Feedback {
+		t.Fatalf("feedback must be off by default: %v", err)
+	}
+	c, err = Load(write(t, `{"llm":{"interests":"x"},"telegram":{"chat_id":"123","feedback":true}}`), env(baseEnv))
+	if id, ferr := c.FeedbackChatID(); err != nil || ferr != nil || id != 123 {
+		t.Fatalf("private chat: %v %v %d", err, ferr, id)
+	}
+	for _, chat := range []string{"-1001234567890", "@my_channel", "0"} {
+		if _, err := Load(write(t, `{"llm":{"interests":"x"},"telegram":{"chat_id":"`+chat+`","feedback":true}}`), env(baseEnv)); err == nil {
+			t.Errorf("chat %s: feedback needs a private chat", chat)
+		}
+	}
+}

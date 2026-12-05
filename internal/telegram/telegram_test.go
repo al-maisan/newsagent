@@ -206,3 +206,69 @@ func TestSendRetryAfterStopsOnContext(t *testing.T) {
 		t.Fatalf("err=%v calls=%d", err, calls)
 	}
 }
+
+func TestSendIDReturnsMessageID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"ok":true,"result":{"message_id":42,"chat":{"id":1,"type":"private"}}}`))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "T", ChatID: "1"}
+	if id, err := c.SendID(context.Background(), "hi"); err != nil || id != 42 {
+		t.Fatalf("id=%d err=%v", id, err)
+	}
+}
+
+func TestUpdates(t *testing.T) {
+	var reqs []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/botTOKEN/getUpdates" {
+			http.Error(w, `{"ok":false,"description":"bad path"}`, 404)
+			return
+		}
+		var m map[string]any
+		json.NewDecoder(r.Body).Decode(&m)
+		reqs = append(reqs, m)
+		w.Write([]byte(`{"ok":true,"result":[
+			{"update_id":7,"message":{"message_id":3,"from":{"id":5,"is_bot":false},"chat":{"id":5,"type":"private"},"date":100,"text":"/good","reply_to_message":{"message_id":2,"text":"x"}}},
+			{"update_id":8,"message_reaction":{"chat":{"id":5,"type":"private"},"message_id":2,"user":{"id":5},"date":101,
+				"old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"👍"}]}}]}`))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "TOKEN", ChatID: "5"}
+	ups, err := c.Updates(context.Background(), 0)
+	if err != nil || len(ups) != 2 {
+		t.Fatalf("ups=%+v err=%v", ups, err)
+	}
+	m, r := ups[0].Message, ups[1].MessageReaction
+	if ups[0].UpdateID != 7 || m == nil || m.ReplyTo == nil || m.ReplyTo.MessageID != 2 || m.From.ID != 5 || m.Chat.Type != "private" || m.Text != "/good" {
+		t.Fatalf("bad message %+v", ups[0])
+	}
+	if r == nil || r.MessageID != 2 || r.User.ID != 5 || len(r.NewReaction) != 1 || r.NewReaction[0].Emoji != "👍" {
+		t.Fatalf("bad reaction %+v", ups[1])
+	}
+	if _, err := c.Updates(context.Background(), 9); err != nil {
+		t.Fatal(err)
+	}
+	// offset only when given; reactions must be asked for explicitly.
+	if _, ok := reqs[0]["offset"]; ok || reqs[1]["offset"] != float64(9) || reqs[0]["timeout"] != float64(0) ||
+		reqs[0]["limit"] != float64(UpdatesLimit) || fmt.Sprint(reqs[0]["allowed_updates"]) != "[message message_reaction]" {
+		t.Fatalf("bad requests %v", reqs)
+	}
+}
+
+func TestUpdatesErrorsHideToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(409)
+		w.Write([]byte(`{"ok":false,"description":"Conflict: terminated by other getUpdates request"}`))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "SECRET123", ChatID: "1"}
+	var e *APIError
+	if _, err := c.Updates(context.Background(), 0); !errors.As(err, &e) || e.Code != 409 || strings.Contains(err.Error(), "SECRET123") {
+		t.Fatalf("err %v", err)
+	}
+	c = &Client{HTTP: http.DefaultClient, BaseURL: "http://127.0.0.1:1", Token: "SECRET123", ChatID: "1"}
+	if _, err := c.Updates(context.Background(), 0); err == nil || strings.Contains(err.Error(), "SECRET123") {
+		t.Fatalf("error must not contain token: %v", err)
+	}
+}

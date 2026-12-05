@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -326,5 +327,51 @@ func TestDomainAndAuthorFilter(t *testing.T) {
 	}
 	if got := author(" ev\u202eil\u200b\x07 " + strings.Repeat("é", 60)); got != "evil "+strings.Repeat("é", 45)+"…" {
 		t.Errorf("author not filtered: %q", got)
+	}
+}
+
+func TestScorePassesReaderFeedback(t *testing.T) {
+	c, dir := fakeCLI(t, success(`{"items":[]}`), 0)
+	items := []store.Item{{ID: 1, Title: "x"}}
+	stdin := func() map[string]json.RawMessage {
+		var in map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(read(t, filepath.Join(dir, "stdin"))), &in); err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+	// Feedback off, empty, or failing: no field and no prompt paragraph.
+	for _, fb := range []func(context.Context) ([]string, []string, error){
+		nil,
+		func(context.Context) ([]string, []string, error) { return nil, nil, nil },
+		func(context.Context) ([]string, []string, error) { return []string{"a"}, nil, errors.New("db down") },
+	} {
+		c.Feedback = fb
+		if _, err := c.Score(context.Background(), items, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := stdin()["reader_feedback"]; ok || strings.Contains(read(t, filepath.Join(dir, "args")), "reader_feedback") {
+			t.Fatal("reader_feedback passed without votes")
+		}
+	}
+	var many []string
+	for i := range MaxFeedbackTitles + 5 {
+		many = append(many, fmt.Sprintf("liked %d", i))
+	}
+	c.Feedback = func(context.Context) ([]string, []string, error) {
+		return many, []string{strings.Repeat("é", 500)}, nil
+	}
+	if _, err := c.Score(context.Background(), items, nil); err != nil {
+		t.Fatal(err)
+	}
+	var fb struct{ Liked, Disliked []string }
+	if err := json.Unmarshal(stdin()["reader_feedback"], &fb); err != nil {
+		t.Fatal(err)
+	}
+	if len(fb.Liked) != MaxFeedbackTitles || fb.Liked[0] != "liked 0" || len(fb.Disliked) != 1 || len([]rune(fb.Disliked[0])) != feedbackRunes+1 {
+		t.Fatalf("bad reader_feedback %+v", fb)
+	}
+	if !strings.Contains(read(t, filepath.Join(dir, "args")), `"reader_feedback" lists titles`) {
+		t.Fatal("prompt lacks the reader_feedback paragraph")
 	}
 }
