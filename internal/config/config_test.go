@@ -37,23 +37,29 @@ func TestLoadDefaults(t *testing.T) {
 	if c2, err := Load(write(t, `{"digest":{"each_item_once":false},"llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv)); err != nil || c2.Digest.EachItemOnce {
 		t.Fatalf("each_item_once false: %v %+v", err, c2)
 	}
-	if c.LLM.Model != "claude-opus-5-5" || c.HN.TopN != 30 || time.Duration(c.MaxAge) != 48*time.Hour || c.Thresholds.Urgent != 9 {
+	if c3, err := Load(write(t, `{"thresholds":{"max_ping_age":"6h"},"llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv)); err != nil || time.Duration(c3.Thresholds.MaxPingAge) != 6*time.Hour {
+		t.Fatalf("max_ping_age 6h: %v %+v", err, c3)
+	}
+	if c.LLM.Model != "claude-opus-5-5" || c.HN.TopN != 30 || time.Duration(c.MaxAge) != 48*time.Hour || c.Thresholds.Urgent != 9 ||
+		time.Duration(c.Thresholds.MaxPingAge) != 12*time.Hour {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
 }
 
 func TestLoadErrors(t *testing.T) {
 	cases := map[string]string{
-		"unknown field":  `{"bogus":1,"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"x secrets":      `{"x":{"enabled":true},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"feed scheme":    `{"feeds":[{"name":"a","url":"file:///etc/passwd"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"duplicate feed": `{"feeds":[{"name":"hn","url":"https://a"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"bad effort":     `{"llm":{"interests":"x","score_effort":"huge"},"telegram":{"chat_id":"1"}}`,
-		"no chat":        `{"llm":{"interests":"x"}}`,
-		"chat template":  `{"llm":{"interests":"x"},"telegram":{"chat_id":"REPLACE_WITH_CHAT_ID"}}`,
-		"bad duration":   `{"max_age":"soon","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"max_age long":   `{"max_age":"720h","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"bad timezone":   `{"timezone":"Mars/Base","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"unknown field":   `{"bogus":1,"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"x secrets":       `{"x":{"enabled":true},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"feed scheme":     `{"feeds":[{"name":"a","url":"file:///etc/passwd"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"duplicate feed":  `{"feeds":[{"name":"hn","url":"https://a"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"bad effort":      `{"llm":{"interests":"x","score_effort":"huge"},"telegram":{"chat_id":"1"}}`,
+		"no chat":         `{"llm":{"interests":"x"}}`,
+		"chat template":   `{"llm":{"interests":"x"},"telegram":{"chat_id":"REPLACE_WITH_CHAT_ID"}}`,
+		"bad duration":    `{"max_age":"soon","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"max_age long":    `{"max_age":"720h","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"bad timezone":    `{"timezone":"Mars/Base","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"max_ping_age 0":  `{"thresholds":{"max_ping_age":"0s"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"max_ping_age <0": `{"thresholds":{"max_ping_age":"-1h"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 	}
 	for name, cfg := range cases {
 		if _, err := Load(write(t, cfg), env(baseEnv)); err == nil {

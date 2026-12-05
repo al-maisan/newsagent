@@ -69,6 +69,9 @@ type App struct {
 	// Bias is added to the model's score of a source's items (not
 	// mentions) before it is stored, clamped to 0..10.
 	Bias map[string]int
+	// MaxPingAge: items published (undated: fetched) longer ago never ping;
+	// they can still reach the digest (0: no limit).
+	MaxPingAge time.Duration
 }
 
 const (
@@ -187,7 +190,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
 			return nil
 		}
-		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(), now.Add(-urgentWindow))
+		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(now), now.Add(-urgentWindow))
 		if err != nil {
 			return err
 		}
@@ -259,8 +262,12 @@ func (a *App) applyBias(items []store.Item, scores []store.Score) {
 	}
 }
 
-func (a *App) pingRules() store.PingRules {
-	return store.PingRules{MinScore: a.UrgentScore, Follows: a.Follows, NeverPing: a.NeverPing}
+func (a *App) pingRules(now time.Time) store.PingRules {
+	r := store.PingRules{MinScore: a.UrgentScore, Follows: a.Follows, NeverPing: a.NeverPing}
+	if a.MaxPingAge > 0 {
+		r.NotBefore = now.Add(-a.MaxPingAge)
+	}
+	return r
 }
 
 // urgentQuota is what is left of a poll's caps: pings (sent or rejected by
@@ -280,7 +287,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 	if q.pings <= 0 || q.checks <= 0 {
 		return false, nil
 	}
-	items, err := a.Store.PendingUrgent(ctx, a.pingRules(), now.Add(-urgentWindow), q.checks+len(q.tried))
+	items, err := a.Store.PendingUrgent(ctx, a.pingRules(now), now.Add(-urgentWindow), q.checks+len(q.tried))
 	if err != nil || len(items) == 0 {
 		return err != nil, err
 	}
@@ -335,7 +342,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 // rejected ping: it never pings, but can still reach the digest. A failed
 // check never lets an item ping:
 //   - the plan's usage limit is not the item's fault: it stays pending (for
-//     urgentWindow, then it is left to the digest) and nothing more is
+//     urgentWindow and MaxPingAge, then it is left to the digest) and nothing more is
 //     checked this run;
 //   - other transient failures (timeout, crash) are counted and end this
 //     run's checks too, so hung calls can't use up the run;

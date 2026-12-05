@@ -95,6 +95,7 @@ func newApp(t *testing.T, m *fakeModel, items []store.Item) (*App, *[]string) {
 		UrgentScore:   9,
 		DigestScore:   6,
 		MaxUrgentPoll: 3,
+		MaxPingAge:    12 * time.Hour,
 		Labels:        map[string]string{},
 	}, &sent
 }
@@ -1161,6 +1162,48 @@ func TestBias(t *testing.T) {
 	d := (*sent)[3]
 	if !strings.Contains(d, "https://e.com/2") || !strings.Contains(d, "https://e.com/6") || strings.Contains(d, "https://e.com/4") {
 		t.Fatalf("bad digest: %q", d)
+	}
+}
+
+func TestOldNewsNotPinged(t *testing.T) {
+	old := item("1", "Old")
+	old.Published = now.Add(-13 * time.Hour)
+	undated := item("2", "Undated") // counts from when it was fetched: now
+	undated.Published = time.Time{}
+	m := &fakeModel{scores: map[string]int{"Old": 10, "Undated": 10, "Fresh": 9}}
+	a, sent := newApp(t, m, []store.Item{old, undated, item("3", "Fresh")})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(m.checked, ",") != "Undated,Fresh" || len(*sent) != 2 {
+		t.Fatalf("old item checked or pinged: checked=%q sent=%q", m.checked, *sent)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 3 || !strings.Contains((*sent)[2], "https://e.com/1") {
+		t.Fatalf("old item missing from the digest: %q", *sent)
+	}
+}
+
+func TestLateScoredNewsNotPinged(t *testing.T) {
+	undated := item("2", "Undated")
+	undated.Published = time.Time{}
+	limit := &llm.TransientError{Err: errors.New("claude cli: You've hit your weekly limit"), UsageLimit: true}
+	m := &fakeModel{scoreErr: limit, scores: map[string]int{"Undated": 10, "Fresh": 10}}
+	a, sent := newApp(t, m, []store.Item{undated, item("3", "Fresh")})
+	a.Poll(context.Background())
+	// The limit resets 13 hours later: both items are scored, but are old news by now.
+	m.scoreErr = nil
+	a.Now = func() time.Time { return now.Add(13 * time.Hour) }
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.checked) != 0 || strings.Contains(strings.Join(*sent, ""), "e.com") {
+		t.Fatalf("late-scored items checked or pinged: checked=%q sent=%q", m.checked, *sent)
+	}
+	if r := m.reported[len(m.reported)-1]; len(r) != 0 {
+		t.Fatalf("items that won't ping reported as pending pings: %q", r)
 	}
 }
 

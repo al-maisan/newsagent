@@ -106,6 +106,7 @@ func run() error {
 		DailyRecap:    !cfg.Digest.EachItemOnce,
 		NeverPing:     cfg.Thresholds.NeverPing,
 		Bias:          cfg.Thresholds.Bias,
+		MaxPingAge:    time.Duration(cfg.Thresholds.MaxPingAge),
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 	}
 	// Mentions ping only from accounts the reader follows (or reads).

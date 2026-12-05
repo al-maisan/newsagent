@@ -279,6 +279,9 @@ type PingRules struct {
 	// NeverPing are sources (item Source values) whose items reach the
 	// digest but never ping.
 	NeverPing []string
+	// NotBefore: items published before it never ping (old news); undated
+	// items count from when they were fetched. Zero: no age limit.
+	NotBefore time.Time
 }
 
 // where returns the SQL condition for items that may ping.
@@ -290,6 +293,10 @@ func (r PingRules) where() (string, []any) {
 		for _, src := range r.NeverPing {
 			args = append(args, src)
 		}
+	}
+	if !r.NotBefore.IsZero() {
+		cond += ` AND (CASE WHEN published_at > 0 THEN published_at ELSE fetched_at END) >= ?`
+		args = append(args, r.NotBefore.Unix())
 	}
 	cond += ` AND (mention = 0 OR priority = 'digest'
 		OR (author != '' AND EXISTS (SELECT 1 FROM items f WHERE f.source = 'x' AND f.mention = 0

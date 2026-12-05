@@ -115,6 +115,9 @@ type Config struct {
 		// Bias maps sources ("hn", "x" or a feed name) to -2..2, added to
 		// the model's scores of their items (not mentions).
 		Bias map[string]int `json:"bias"`
+		// MaxPingAge: items published (undated: fetched) longer ago never
+		// ping; they can still reach the digest.
+		MaxPingAge Duration `json:"max_ping_age"`
 	} `json:"thresholds"`
 	Telegram struct {
 		ChatID string `json:"chat_id"`
@@ -173,6 +176,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	c.Thresholds.Urgent = 9
 	c.Thresholds.Digest = 6
 	c.Thresholds.MaxUrgentPoll = 3
+	c.Thresholds.MaxPingAge = Duration(12 * time.Hour)
 
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
@@ -264,6 +268,7 @@ func (c *Config) validate() error {
 	check(c.Thresholds.Urgent >= 0 && c.Thresholds.Urgent <= 10 && c.Thresholds.Digest >= 0 && c.Thresholds.Digest <= 10,
 		"thresholds must be 0..10")
 	check(c.Thresholds.MaxUrgentPoll >= 0, "thresholds.max_urgent_per_poll must be >= 0")
+	check(c.Thresholds.MaxPingAge > 0, "thresholds.max_ping_age must be > 0")
 	seen := map[string]bool{}
 	for _, src := range c.Thresholds.NeverPing {
 		check(names[src], fmt.Sprintf("thresholds.never_ping: %q is not hn, x or a feed name", src))
