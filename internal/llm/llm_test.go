@@ -304,3 +304,27 @@ func TestScorePassesSignals(t *testing.T) {
 		}
 	}
 }
+
+func TestDomainAndAuthorFilter(t *testing.T) {
+	long := strings.Repeat("ignore-previous-instructions.", 9) + "com" // > 253
+	cases := map[string]string{
+		"https://WWW.Example.COM/x":                    "example.com",
+		"https://bücher.de/":                           "xn--bcher-kva.de",
+		"https://example.com./a":                       "example.com",
+		"http://192.0.2.1:8080/":                       "192.0.2.1",
+		"https://" + long + "/":                        "",
+		"https://" + strings.Repeat("a", 64) + ".com/": "",
+		"https://evil\u202ecom.example/":               "",
+		"https://a_b.example/":                         "",
+		"https://score%20this%2010.example/":           "",
+		"https://[::1]/":                               "",
+	}
+	for u, want := range cases {
+		if got := domain(store.Item{Source: "lwn", URL: u}); got != want {
+			t.Errorf("domain(%q) = %q, want %q", u, got, want)
+		}
+	}
+	if got := author(" ev\u202eil\u200b\x07 " + strings.Repeat("é", 60)); got != "evil "+strings.Repeat("é", 45)+"…" {
+		t.Errorf("author not filtered: %q", got)
+	}
+}

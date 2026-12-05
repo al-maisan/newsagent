@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/al-maisan/newsagent/internal/store"
+	"golang.org/x/net/idna"
 )
 
 // Claude runs the Claude Code CLI in headless mode (claude -p), so usage is
@@ -157,7 +160,7 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 			h := max(0, int(now.Sub(it.Published).Hours()))
 			age = &h
 		}
-		payload.Items = append(payload.Items, in{it.ID, it.Source, clip(it.Author, 50), domain(it), age, it.Title, it.Text, it.Mention})
+		payload.Items = append(payload.Items, in{it.ID, it.Source, author(it.Author), domain(it), age, it.Title, it.Text, it.Mention})
 	}
 
 	var out struct {
@@ -191,8 +194,10 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 	return scores, nil
 }
 
-// domain returns the host of an item's link without "www.", or "" for X
-// posts (always x.com; the author says more) and unparsable links.
+// domain returns the host of an item's link as a lowercase DNS name without
+// "www." (IDNs as punycode), or "" for X posts (always x.com; the author says
+// more) and links whose host is no valid DNS name, so the field can't carry
+// text meant for the model.
 func domain(it store.Item) string {
 	if it.Source == "x" {
 		return ""
@@ -201,7 +206,30 @@ func domain(it store.Item) string {
 	if err != nil {
 		return ""
 	}
-	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	h, err := idna.Lookup.ToASCII(strings.TrimSuffix(u.Hostname(), "."))
+	if err != nil || len(h) > 253 || !dnsName.MatchString(h) {
+		return ""
+	}
+	for _, l := range strings.Split(h, ".") {
+		if len(l) > 63 {
+			return ""
+		}
+	}
+	return strings.TrimPrefix(h, "www.")
+}
+
+var dnsName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+
+// author drops control and format characters (bidi overrides, zero-width
+// marks) from an item's author and clips it.
+func author(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+	return clip(strings.TrimSpace(s), 50)
 }
 
 // scoreSystem returns the scoring prompt. The score bands follow the

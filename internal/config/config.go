@@ -96,7 +96,8 @@ type Config struct {
 		ScoreEffort  string `json:"score_effort"`
 		DigestEffort string `json:"digest_effort"`
 		Interests    string `json:"interests"`
-		// Examples calibrate scoring: past titles with the score wanted.
+		// Examples calibrate scoring: past titles with the score wanted,
+		// on the model's scale (before thresholds.bias).
 		Examples []llm.Example `json:"examples"`
 	} `json:"llm"`
 	Digest struct {
