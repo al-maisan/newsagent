@@ -19,9 +19,15 @@ curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates" | grep -o '"chat":{"id"
 
 ## 2. Install the Claude Code CLI (on the host)
 
-From Anthropic's signed apt repository (stable channel). No Node.js or npm is needed. The binary lands in `/usr/bin`, so the services (`DynamicUser`) find it on their default `PATH`.
+From Anthropic's signed apt repository (stable channel). No Node.js or npm is needed.
 
-Download the signing key and check it:
+Hosts set up with the earlier npm instructions: remove that copy first. Depending on how Node.js was installed, npm put its `claude` at `/usr/bin/claude` (where the apt package may install too) or at `/usr/local/bin/claude`:
+
+```sh
+sudo npm uninstall -g @anthropic-ai/claude-code && ls -l /usr/bin/claude /usr/local/bin/claude
+```
+
+Both `ls` lines must say "No such file or directory". Then download the signing key and check it:
 
 ```sh
 sudo install -d -m 0755 /etc/apt/keyrings && sudo curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc && gpg --show-keys /etc/apt/keyrings/claude-code.asc
@@ -30,19 +36,19 @@ sudo install -d -m 0755 /etc/apt/keyrings && sudo curl -fsSL https://downloads.c
 The only fingerprint printed must be `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`; if not, stop. Then add the repository and install:
 
 ```sh
-echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" | sudo tee /etc/apt/sources.list.d/claude-code.list && sudo apt update && sudo apt install claude-code && claude --version
+echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" | sudo tee /etc/apt/sources.list.d/claude-code.list && sudo apt update && sudo apt install claude-code
+```
+
+Check what the services will run. They use a dynamic user with the default `PATH`, so a `claude` in your home directory doesn't count. The last line must name the `claude-code` package:
+
+```sh
+p=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c 'command -v claude') && echo "$p" && "$p" --version && dpkg -S "$(readlink -f "$p")"
 ```
 
 It never updates itself; updates come with your normal `apt upgrade`, or by hand:
 
 ```sh
 sudo apt update && sudo apt upgrade claude-code
-```
-
-Hosts set up with the earlier npm instructions: remove that copy so only the apt one is on the `PATH` (`which -a claude` must print one line):
-
-```sh
-sudo npm uninstall -g @anthropic-ai/claude-code && which -a claude
 ```
 
 ## 3. Build and copy
