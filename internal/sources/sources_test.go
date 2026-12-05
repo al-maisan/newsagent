@@ -323,10 +323,14 @@ func TestXFetchBudgetFailsClosed(t *testing.T) {
 	}
 }
 
-type recAlarms struct{ raised, cleared []string }
+type recAlarms struct {
+	raised, cleared []string
+	repeats         []time.Duration // parallel to raised
+}
 
-func (r *recAlarms) Raise(_ context.Context, key, _, _ string, _ time.Duration) {
+func (r *recAlarms) Raise(_ context.Context, key, _, _ string, repeat time.Duration) {
 	r.raised = append(r.raised, key)
+	r.repeats = append(r.repeats, repeat)
 }
 func (r *recAlarms) Clear(_ context.Context, key string) { r.cleared = append(r.cleared, key) }
 

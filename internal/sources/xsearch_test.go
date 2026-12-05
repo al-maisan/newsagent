@@ -162,7 +162,7 @@ func TestXSearchAlarms(t *testing.T) {
 	now := time.Date(2026, 11, 24, 11, 0, 0, 0, time.UTC)
 	poll := func() error {
 		now = now.Add(time.Hour)
-		rec.raised, rec.cleared = nil, nil
+		rec.raised, rec.cleared, rec.repeats = nil, nil, nil
 		_, err := x.Fetch(context.Background(), kv, now)
 		return err
 	}
@@ -176,6 +176,17 @@ func TestXSearchAlarms(t *testing.T) {
 	status = 0
 	if err := poll(); err != nil || !slices.Contains(rec.cleared, AlarmXSearchCredits) || !slices.Contains(rec.cleared, AlarmXSearchAuth) {
 		t.Fatalf("success must clear both: err=%v cleared=%v", err, rec.cleared)
+	}
+	kv[kvXSReads+now.Add(time.Hour).Format("2006-01-02")] = "100"
+	for range 2 { // raised on every capped poll; Alarms sends it once (repeat 0)
+		if err := poll(); err != nil || !slices.Equal(rec.raised, []string{AlarmXSearchDailyCap}) ||
+			rec.repeats[0] != 0 || slices.Contains(rec.cleared, AlarmXSearchDailyCap) {
+			t.Fatalf("used-up cap: err=%v raised=%v repeats=%v cleared=%v", err, rec.raised, rec.repeats, rec.cleared)
+		}
+	}
+	now = now.Add(24 * time.Hour) // next UTC day
+	if err := poll(); err != nil || !slices.Contains(rec.cleared, AlarmXSearchDailyCap) || len(rec.raised) != 0 {
+		t.Fatalf("new day must clear the cap alarm: err=%v raised=%v cleared=%v", err, rec.raised, rec.cleared)
 	}
 }
 
