@@ -949,16 +949,23 @@ func TestPollMarksPingAfterContextEnds(t *testing.T) {
 
 func TestDefang(t *testing.T) {
 	for in, want := range map[string]string{
-		"see https://evil.example/x?a=1 now": "see https[:]//evil[.]example/x?a=1 now",
-		"go to www.evil.com.":                "go to www[.]evil[.]com.",
-		"t.co/abc and claude.ai":             "t[.]co/abc and claude[.]ai",
-		"mail bob@evil.io":                   "mail bob@evil[.]io",
-		"at 10.0.0.1:8080":                   "at 10[.]0[.]0[.]1:8080",
-		"пример.рф":                          "пример[.]рф",
-		"tg://resolve?domain=x":              "tg[:]//resolve?domain=x",
-		"http://intranet.corp/a.b":           "http[:]//intranet[.]corp/a.b",
-		"Node.js, e.g. v1.2.3, U.S. news":    "Node.js, e.g. v1.2.3, U.S. news",
-		"main.go, file.txt":                  "main.go, file.txt",
+		"see https://evil.example/x?a=1 now":        "see https[:]//evil[.]example/x?a=1 now",
+		"go to www.evil.com.":                       "go to www[.]evil[.]com.",
+		"t.co/abc and claude.ai":                    "t[.]co/abc and claude[.]ai",
+		"mail bob@evil.io":                          "mail bob@evil[.]io",
+		"at 10.0.0.1:8080":                          "at 10[.]0[.]0[.]1:8080",
+		"пример.рф":                                 "пример[.]рф",
+		"tg://resolve?domain=x":                     "tg[:]//resolve?domain=x",
+		"http://intranet.corp/a.b":                  "http[:]//intranet[.]corp/a.b",
+		"Node.js, e.g. v1.2.3, U.S. news":           "Node.js, e.g. v1.2.3, U.S. news",
+		"cafe\u0301.com":                            "caf\u00e9[.]com",
+		"example.भारत":                              "example[.]भारत",
+		"evil\u3002com evil\uff0ecom evil\uff61com": "evil[.]com evil[.]com evil[.]com",
+		"https://evil\u3002zz/a":                    "https[:]//evil[.]zz/a",
+		"evil.xn--p1ai evil.XN--ZZZZ":               "evil[.]xn--p1ai evil[.]XN--ZZZZ",
+		"evil.ｃｏｍ":                                  "evil[.]ｃｏｍ",
+		"これは本。それは":                                  "これは本。それは",
+		"main.go, file.txt":                         "main.go, file.txt",
 	} {
 		if got := defang(in); got != want {
 			t.Errorf("defang(%q) = %q, want %q", in, got, want)

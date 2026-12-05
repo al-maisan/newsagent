@@ -19,6 +19,7 @@ import (
 	"github.com/al-maisan/newsagent/internal/telegram"
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Source is one named item fetcher. Fetch may also return a commit func that
@@ -575,39 +576,47 @@ func esc(s string) string { return html.EscapeString(s) }
 // entries) and defangs URLs in it, so Telegram doesn't turn them into links.
 func plain(s string) string { return esc(defang(s)) }
 
+// dots are the full stops Telegram may treat as dots in names.
+const dots = `.\x{3002}\x{FF0E}\x{FF61}`
+
 var (
 	// schemeHost matches "://" and the host after it.
 	schemeHost = regexp.MustCompile(`://[^\s/?#]*`)
 	// hostLike matches dotted names such as evil.com or 1.2.3.4.
-	hostLike = regexp.MustCompile(`[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+`)
+	hostLike = regexp.MustCompile(`[\p{L}\p{M}\p{N}_-]+(?:[` + dots + `][\p{L}\p{M}\p{N}_-]+)+`)
+	dot      = regexp.MustCompile(`[` + dots + `]`)
 )
 
 // defang breaks URLs and names Telegram would link: "://" and the dots of the
 // host after it always ("https://x.example" -> "https[:]//x[.]example"), other
 // dotted names if linkable. "Node.js", "e.g." or "v1.2" stay as they are.
 func defang(s string) string {
-	s = schemeHost.ReplaceAllStringFunc(s, func(h string) string {
-		return "[:]//" + strings.ReplaceAll(h[3:], ".", "[.]")
+	s = schemeHost.ReplaceAllStringFunc(norm.NFC.String(s), func(h string) string {
+		return "[:]//" + dot.ReplaceAllString(h[3:], "[.]")
 	})
 	return hostLike.ReplaceAllStringFunc(s, func(h string) string {
 		if !linkable(h) {
 			return h
 		}
-		return strings.ReplaceAll(h, ".", "[.]")
+		return dot.ReplaceAllString(h, "[.]")
 	})
 }
 
-// linkable reports whether h is an IPv4 address or ends in an ICANN
-// top-level domain. Names that fail IDNA conversion count as linkable.
+// linkable reports whether h is an IPv4 address or may end in an ICANN
+// top-level domain. When unsure (punycode, failed IDNA mapping) it says yes.
 func linkable(h string) bool {
 	if a, err := netip.ParseAddr(h); err == nil && a.Is4() {
 		return true
 	}
-	tld := strings.ToLower(h[strings.LastIndexByte(h, '.')+1:])
-	if len([]rune(tld)) < 2 || strings.ContainsFunc(tld, func(r rune) bool { return !unicode.IsLetter(r) }) {
+	parts := dot.Split(h, -1)
+	tld := strings.ToLower(parts[len(parts)-1])
+	if strings.HasPrefix(tld, "xn--") {
+		return true
+	}
+	if len([]rune(tld)) < 2 || strings.ContainsFunc(tld, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsMark(r) }) {
 		return false
 	}
-	ascii, err := idna.ToASCII(tld)
+	ascii, err := idna.Lookup.ToASCII(tld)
 	if err != nil {
 		return true
 	}
