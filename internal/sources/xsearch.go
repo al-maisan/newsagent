@@ -107,8 +107,7 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	}
 	if b.left() <= 0 {
 		slog.Info("xsearch daily cap reached", "used", b.used, "max", x.MaxPerDay)
-		x.raise(ctx, AlarmXSearchDailyCap, "twitterapi.io daily read cap reached",
-			fmt.Sprintf("newsagent has read %d of its %d posts for today (UTC day, xsearch.max_posts_per_day). twitterapi.io reads resume after 00:00 UTC.", b.used, x.MaxPerDay), 0)
+		x.raiseDailyCap(ctx, b)
 		return nil, nil
 	}
 	x.clear(ctx, AlarmXSearchDailyCap)
@@ -136,6 +135,9 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 			slog.Warn("xsearch query failed", "query", i, "err", err)
 			errs = append(errs, err)
 		}
+	}
+	if b.left() <= 0 { // used up by this poll: alarm now, the next poll may be on the next day
+		x.raiseDailyCap(ctx, b)
 	}
 	// Decided once per poll, so one failing query next to working ones
 	// can't raise and clear the same alarm on every poll.
@@ -305,6 +307,13 @@ func (x *XSearch) pause(ctx context.Context) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// raiseDailyCap alarms once per UTC day (repeat 0); Fetch clears it once the
+// new day's budget is there.
+func (x *XSearch) raiseDailyCap(ctx context.Context, b *budget) {
+	x.raise(ctx, AlarmXSearchDailyCap, "twitterapi.io daily read cap reached",
+		fmt.Sprintf("newsagent has read %d of its %d posts for today (UTC day, xsearch.max_posts_per_day). twitterapi.io reads resume after 00:00 UTC.", b.used, b.max), 0)
 }
 
 func (x *XSearch) raise(ctx context.Context, key, title, detail string, repeat time.Duration) {
