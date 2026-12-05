@@ -154,8 +154,7 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, erro
 	}
 	if b.left() < 5 { // the API's minimum max_results is 5
 		slog.Info("x daily read budget used up", "used", b.used, "max", x.MaxPerDay)
-		x.raise(ctx, AlarmXDailyCap, "X daily read cap reached",
-			fmt.Sprintf("newsagent has read %d of its %d posts for today (UTC day). X reads resume after 00:00 UTC.", b.used, x.MaxPerDay), 0)
+		x.raiseDailyCap(ctx, b)
 		return nil, nil
 	}
 	x.clear(ctx, AlarmXDailyCap)
@@ -192,6 +191,9 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, erro
 	}
 	if x.HomeTimeline {
 		read("home", "/users/"+uid+"/timelines/reverse_chronological", kvXSinceID, false, "", "", x.ExcludeReplies)
+	}
+	if b.left() < 5 { // used up by this poll: alarm now, the next poll may be on the next day
+		x.raiseDailyCap(ctx, b)
 	}
 	// Spend and since ids are saved already: dropping the items now would
 	// lose billed posts for good. At worst the next poll comes early.
@@ -464,6 +466,13 @@ func (x *X) settleAlarms(ctx context.Context) {
 	} else if s.ok {
 		x.clear(ctx, AlarmXAuth)
 	}
+}
+
+// raiseDailyCap alarms once per UTC day (repeat 0); Fetch clears it once the
+// new day's budget is there.
+func (x *X) raiseDailyCap(ctx context.Context, b *budget) {
+	x.raise(ctx, AlarmXDailyCap, "X daily read cap reached",
+		fmt.Sprintf("newsagent has read %d of its %d posts for today (UTC day). X reads resume after 00:00 UTC.", b.used, b.max), 0)
 }
 
 func (x *X) raise(ctx context.Context, key, title, detail string, repeat time.Duration) {

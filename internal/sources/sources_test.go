@@ -323,15 +323,20 @@ func TestXFetchBudgetFailsClosed(t *testing.T) {
 	}
 }
 
-type recAlarms struct{ raised, cleared []string }
+type recAlarms struct {
+	raised, cleared []string
+	repeats         []time.Duration // parallel to raised
+}
 
-func (r *recAlarms) Raise(_ context.Context, key, _, _ string, _ time.Duration) {
+func (r *recAlarms) Raise(_ context.Context, key, _, _ string, repeat time.Duration) {
 	r.raised = append(r.raised, key)
+	r.repeats = append(r.repeats, repeat)
 }
 func (r *recAlarms) Clear(_ context.Context, key string) { r.cleared = append(r.cleared, key) }
 
 func TestXAlarms(t *testing.T) {
 	status := map[string]int{}
+	posts := `{"data":[]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s := status[r.URL.Path]; s != 0 {
 			http.Error(w, `{"title":"x"}`, s)
@@ -343,7 +348,7 @@ func TestXAlarms(t *testing.T) {
 		case "/users/by":
 			fmt.Fprint(w, `{"data":[{"id":"7","username":"prot"}]}`)
 		default:
-			fmt.Fprint(w, `{"data":[]}`)
+			fmt.Fprint(w, posts)
 		}
 	}))
 	defer srv.Close()
@@ -354,7 +359,7 @@ func TestXAlarms(t *testing.T) {
 	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 	poll := func() {
 		now = now.Add(2 * time.Hour)
-		rec.raised, rec.cleared = nil, nil
+		rec.raised, rec.cleared, rec.repeats = nil, nil, nil
 		x.Fetch(context.Background(), kv, now)
 	}
 	has := func(list []string, k string) bool { return slices.Contains(list, k) }
@@ -394,6 +399,14 @@ func TestXAlarms(t *testing.T) {
 	poll()
 	if !has(rec.cleared, AlarmXDailyCap) {
 		t.Fatalf("new day must clear the daily cap alarm: %v", rec.cleared)
+	}
+	// This poll's reads use up the budget: alarm now, not on the next poll
+	// (which may already be on the next UTC day).
+	kv[kvXReads+now.Add(2*time.Hour).UTC().Format("2006-01-02")] = "95"
+	posts = `{"data":[{"id":"9100","text":"t","author_id":"7","created_at":"2026-11-25T13:00:00Z"}],"meta":{"newest_id":"9100"}}`
+	poll()
+	if !has(rec.raised, AlarmXDailyCap) || rec.repeats[slices.Index(rec.raised, AlarmXDailyCap)] != 0 {
+		t.Fatalf("budget used up during the poll must raise the cap alarm once a day: %v %v", rec.raised, rec.repeats)
 	}
 }
 
