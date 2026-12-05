@@ -16,10 +16,12 @@ import (
 	"github.com/al-maisan/newsagent/internal/telegram"
 )
 
-// Source is one named item fetcher.
+// Source is one named item fetcher. Fetch may also return a commit func that
+// saves the source's read position; it is called only after the items are
+// stored, so a failed store can't skip items (X bills every post read).
 type Source struct {
 	Name  string
-	Fetch func(ctx context.Context) ([]store.Item, error)
+	Fetch func(ctx context.Context) (items []store.Item, commit func(context.Context) error, err error)
 }
 
 // Model scores items and writes digests.
@@ -69,7 +71,7 @@ func (a *App) Poll(ctx context.Context) error {
 	var errs []error
 	failed := 0
 	for _, src := range a.Sources {
-		items, err := src.Fetch(ctx)
+		items, commit, err := src.Fetch(ctx)
 		if err != nil {
 			failed++
 			slog.Warn("fetch failed", "source", src.Name, "err", err)
@@ -92,6 +94,13 @@ func (a *App) Poll(ctx context.Context) error {
 			return fmt.Errorf("store %s: %w", src.Name, err)
 		}
 		slog.Info("fetched", "source", src.Name, "items", len(items), "new", n)
+		if commit != nil {
+			// The items are stored: at worst the next poll reads them again.
+			if err := commit(ctx); err != nil {
+				slog.Warn("saving read position failed", "source", src.Name, "err", err)
+				errs = append(errs, fmt.Errorf("commit %s: %w", src.Name, err))
+			}
+		}
 	}
 	if failed > 0 && failed == len(a.Sources) {
 		errs = append(errs, errors.New("all sources failed"))
