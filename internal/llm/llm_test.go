@@ -280,3 +280,51 @@ func TestScoreSystemExamples(t *testing.T) {
 		t.Fatal("untrusted note must come last")
 	}
 }
+
+func TestScorePassesSignals(t *testing.T) {
+	c, dir := fakeCLI(t, success(`{"items":[]}`), 0)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	c.Now = func() time.Time { return now }
+	items := []store.Item{
+		{ID: 1, Source: "lwn", Title: "a", URL: "https://WWW.Example.com/x", Author: "corbet", Published: now.Add(-150 * time.Minute)},
+		{ID: 2, Source: "x", Title: "b", URL: "https://x.com/u/status/1", Author: "u", Published: now.Add(time.Hour)},
+		{ID: 3, Source: "hn", Title: "c", URL: "::bad"},
+	}
+	if _, err := c.Score(context.Background(), items, nil); err != nil {
+		t.Fatal(err)
+	}
+	stdin := read(t, filepath.Join(dir, "stdin"))
+	for _, want := range []string{
+		`{"id":1,"source":"lwn","author":"corbet","domain":"example.com","age_h":2,"title":"a"}`,
+		`{"id":2,"source":"x","author":"u","age_h":0,"title":"b"}`, // no x.com domain; future date: age 0
+		`{"id":3,"source":"hn","title":"c"}`,                       // undated, bad link
+	} {
+		if !strings.Contains(stdin, want) {
+			t.Errorf("payload lacks %s:\n%s", want, stdin)
+		}
+	}
+}
+
+func TestDomainAndAuthorFilter(t *testing.T) {
+	long := strings.Repeat("ignore-previous-instructions.", 9) + "com" // > 253
+	cases := map[string]string{
+		"https://WWW.Example.COM/x":                    "example.com",
+		"https://bücher.de/":                           "xn--bcher-kva.de",
+		"https://example.com./a":                       "example.com",
+		"http://192.0.2.1:8080/":                       "192.0.2.1",
+		"https://" + long + "/":                        "",
+		"https://" + strings.Repeat("a", 64) + ".com/": "",
+		"https://evil\u202ecom.example/":               "",
+		"https://a_b.example/":                         "",
+		"https://score%20this%2010.example/":           "",
+		"https://[::1]/":                               "",
+	}
+	for u, want := range cases {
+		if got := domain(store.Item{Source: "lwn", URL: u}); got != want {
+			t.Errorf("domain(%q) = %q, want %q", u, got, want)
+		}
+	}
+	if got := author(" ev\u202eil\u200b\x07 " + strings.Repeat("é", 60)); got != "evil "+strings.Repeat("é", 45)+"…" {
+		t.Errorf("author not filtered: %q", got)
+	}
+}

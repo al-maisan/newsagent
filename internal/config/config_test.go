@@ -97,6 +97,24 @@ func TestLoadNeverPing(t *testing.T) {
 	}
 }
 
+func TestLoadBias(t *testing.T) {
+	cases := map[string]string{
+		`{}`:                      "",
+		`{"hn":-2,"x":2,"lwn":0}`: "",
+		`{"lobsters":1}`:          "not hn, x or a feed name",
+		`{"hn":3}`:                "must be -2..2",
+		`{"lwn":-3}`:              "must be -2..2",
+		`{"hn":1.5}`:              "parse config",
+	}
+	for bias, want := range cases {
+		_, err := Load(write(t, `{"feeds":[{"name":"lwn","url":"https://lwn.net/headlines/rss"}],"thresholds":{"bias":`+bias+`},
+			"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: got %v, want %q", bias, err, want)
+		}
+	}
+}
+
 func TestLoadExamples(t *testing.T) {
 	many := strings.TrimSuffix(strings.Repeat(`{"title":"t","score":1},`, 21), ",")
 	cases := map[string]string{

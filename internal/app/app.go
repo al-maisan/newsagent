@@ -66,6 +66,9 @@ type App struct {
 	Follows []string
 	// NeverPing are sources whose items reach the digest but never ping.
 	NeverPing []string
+	// Bias is added to the model's score of a source's items (not
+	// mentions) before it is stored, clamped to 0..10.
+	Bias map[string]int
 }
 
 const (
@@ -216,6 +219,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			}
 			return fmt.Errorf("score: %w", err)
 		}
+		a.applyBias(items, scores)
 		if err := a.Store.SaveScores(ctx, ids, scores); err != nil {
 			return fmt.Errorf("save scores: %w", err)
 		}
@@ -234,6 +238,25 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+// applyBias adds each source's bias to the model's scores. The biased score
+// counts for both thresholds; a ping still needs the check before it.
+// Mentions are rated on their own scale (should the reader reply?), so
+// they keep the model's score.
+func (a *App) applyBias(items []store.Item, scores []store.Score) {
+	if len(a.Bias) == 0 {
+		return
+	}
+	byID := make(map[int64]store.Item, len(items))
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	for i := range scores {
+		if it := byID[scores[i].ID]; !it.Mention {
+			scores[i].Score = max(0, min(10, scores[i].Score+a.Bias[it.Source]))
+		}
+	}
 }
 
 func (a *App) pingRules() store.PingRules {

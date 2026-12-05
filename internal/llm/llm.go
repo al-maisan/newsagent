@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/al-maisan/newsagent/internal/store"
+	"golang.org/x/net/idna"
 )
 
 // Claude runs the Claude Code CLI in headless mode (claude -p), so usage is
@@ -29,8 +33,9 @@ type Claude struct {
 	// scoring prompt tells the model what its scores lead to.
 	UrgentScore int
 	DigestScore int
-	Examples    []Example     // past titles with the score the reader wanted
-	Timeout     time.Duration // per CLI call; 0 means DefaultTimeout
+	Examples    []Example        // past titles with the score the reader wanted
+	Timeout     time.Duration    // per CLI call; 0 means DefaultTimeout
+	Now         func() time.Time // for item ages; nil means time.Now
 }
 
 // Example is a past item's title with the score the reader wanted for it;
@@ -134,6 +139,9 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 	type in struct {
 		ID      int64  `json:"id"`
 		Source  string `json:"source"`
+		Author  string `json:"author,omitempty"`
+		Domain  string `json:"domain,omitempty"`
+		AgeH    *int   `json:"age_h,omitempty"`
 		Title   string `json:"title"`
 		Text    string `json:"text,omitempty"`
 		Mention bool   `json:"mention,omitempty"`
@@ -142,8 +150,17 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 		AlreadyReported []string `json:"already_reported"`
 		Items           []in     `json:"items"`
 	}{AlreadyReported: alreadyReported}
+	now := time.Now()
+	if c.Now != nil {
+		now = c.Now()
+	}
 	for _, it := range items {
-		payload.Items = append(payload.Items, in{it.ID, it.Source, it.Title, it.Text, it.Mention})
+		var age *int
+		if !it.Published.IsZero() {
+			h := max(0, int(now.Sub(it.Published).Hours()))
+			age = &h
+		}
+		payload.Items = append(payload.Items, in{it.ID, it.Source, author(it.Author), domain(it), age, it.Title, it.Text, it.Mention})
 	}
 
 	var out struct {
@@ -177,6 +194,44 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 	return scores, nil
 }
 
+// domain returns the host of an item's link as a lowercase DNS name without
+// "www." (IDNs as punycode), or "" for X posts (always x.com; the author says
+// more) and links whose host is no valid DNS name, so the field can't carry
+// text meant for the model.
+func domain(it store.Item) string {
+	if it.Source == "x" {
+		return ""
+	}
+	u, err := url.Parse(it.URL)
+	if err != nil {
+		return ""
+	}
+	h, err := idna.Lookup.ToASCII(strings.TrimSuffix(u.Hostname(), "."))
+	if err != nil || len(h) > 253 || !dnsName.MatchString(h) {
+		return ""
+	}
+	for _, l := range strings.Split(h, ".") {
+		if len(l) > 63 {
+			return ""
+		}
+	}
+	return strings.TrimPrefix(h, "www.")
+}
+
+var dnsName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+
+// author drops control and format characters (bidi overrides, zero-width
+// marks) from an item's author and clips it.
+func author(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+	return clip(strings.TrimSpace(s), 50)
+}
+
 // scoreSystem returns the scoring prompt. The score bands follow the
 // configured thresholds, so the model knows which scores ping the reader.
 func (c *Claude) scoreSystem() string {
@@ -206,6 +261,7 @@ Be strict: most items should score below ` + strconv.Itoa(low) + `.
 When an item is unclear or you can't tell whether it matters to the reader, score it ` + strconv.Itoa(min(3, low-1)) + `.`)
 	}
 	b.WriteString(`
+Item fields besides title and text: author, domain (of the item's link) and age_h (hours since it was published), each left out when unknown.
 For each item write a one-sentence neutral summary (max 30 words).
 Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
 Items with mention=true are X mentions directed at the reader. For those, rate whether the reader should be interrupted rather than news importance: ` + band(u, 10) + ` = a real person needs a reply or action`)

@@ -106,11 +106,12 @@ Turn it off again with `sudo systemctl disable --now newsagent-hourly.timer`.
 | `llm.model` | `claude-opus-5-5` | Claude model for scoring and digests |
 | `llm.score_effort` / `llm.digest_effort` | `low` / `medium` | Claude effort levels; the check before each ping uses `score_effort` |
 | `llm.interests` | — (required) | what you care about; Claude scores every item against it |
-| `llm.examples` | `[]` | up to 20 past items with the score you wanted, e.g. `[{"title": "Linux 7.0 released", "score": 7}]`; shown to Claude in every scoring call to calibrate the scale. Titles: 1–200 characters, no control characters; scores 0–10 |
+| `llm.examples` | `[]` | up to 20 past items with the score you wanted, e.g. `[{"title": "Linux 7.0 released", "score": 7}]`; shown to Claude in every scoring call to calibrate the scale. Scores are on Claude's own scale, before `thresholds.bias`: don't copy stored scores of a biased source, or the bias counts twice. Titles: 1–200 characters, no control characters; scores 0–10 |
 | `digest.each_item_once` | `true` | every item appears in one message only; `false`: the 08:00/18:00 digests also repeat what hourly updates showed since the previous daily |
 | `thresholds.urgent` / `thresholds.digest` | `9` / `6` | minimum score for a ping / a digest line |
 | `thresholds.max_urgent_per_poll` | `3` | cap on pings per poll; items vetoed by the check before pinging don't count, but at most twice this many items are checked per poll |
 | `thresholds.never_ping` | `[]` | sources whose items reach the digest but never ping: `hn`, `x` (both X sources) or a feed name |
+| `thresholds.bias` | `{}` | per-source nudge added to Claude's score, e.g. `{"hn": -1, "LWN": 1}`: keys `hn`, `x` (both X sources, not mentions) or a feed name, values -2..2. The result is clamped to 0–10 and counts for both thresholds, so a +1 source pings from Claude's 8 (with `urgent` 9); the check before each ping still applies, and `never_ping` still wins |
 | `telegram.chat_id` | — (required) | chat to send to: a number (negative for groups) or `@channelname` |
 
 The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). The poll timer runs at :07/:22/:37/:52, off the full and half hour, when twitterapi.io searches are most likely to fail.
