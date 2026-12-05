@@ -7,13 +7,19 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/al-maisan/newsagent/internal/llm"
 	"github.com/al-maisan/newsagent/internal/store"
 	"github.com/al-maisan/newsagent/internal/telegram"
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Source is one named item fetcher. Fetch may also return a commit func that
@@ -475,9 +481,9 @@ func (a *App) renderUrgent(it store.Item) string {
 	if it.Mention {
 		icon = "💬"
 	}
-	b.WriteString(icon + " <b>" + esc(it.Title) + "</b>\n")
+	b.WriteString(icon + " <b>" + plain(it.Title) + "</b>\n")
 	if it.Summary != "" {
-		b.WriteString(esc(it.Summary) + "\n")
+		b.WriteString(plain(it.Summary) + "\n")
 	}
 	b.WriteString(a.links(it))
 	return b.String()
@@ -504,7 +510,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 		if len(lines) == 0 {
 			return
 		}
-		b.WriteString("\n<b>" + esc(clip(strings.TrimSpace(heading), 60)) + "</b>\n")
+		b.WriteString("\n<b>" + plain(clip(strings.TrimSpace(heading), 60)) + "</b>\n")
 		for _, l := range lines {
 			start := b.Len()
 			b.WriteString(l.text)
@@ -535,7 +541,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 					ids = append(ids, id)
 				}
 			}
-			lines = append(lines, line{"• " + esc(clip(text, maxEntryRunes)) + " " + strings.Join(refs, " "), shown})
+			lines = append(lines, line{"• " + plain(clip(text, maxEntryRunes)) + " " + strings.Join(refs, " "), shown})
 		}
 		block(s.Heading, lines)
 	}
@@ -543,7 +549,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 	var missed []line
 	for _, it := range items {
 		if it.Priority == store.PriorityDigest && !used[it.ID] {
-			missed = append(missed, line{"• " + esc(clip(it.Title, 200)) + " " + a.links(it), []int64{it.ID}})
+			missed = append(missed, line{"• " + plain(clip(it.Title, 200)) + " " + a.links(it), []int64{it.ID}})
 			ids = append(ids, it.ID)
 		}
 	}
@@ -565,6 +571,62 @@ func (a *App) links(it store.Item) string {
 }
 
 func esc(s string) string { return html.EscapeString(s) }
+
+// plain escapes fetched or model-written text (titles, summaries, digest
+// entries) and defangs URLs in it, so Telegram doesn't turn them into links.
+func plain(s string) string { return esc(defang(s)) }
+
+// dots are the full stops Telegram may treat as dots in names.
+const dots = `.\x{3002}\x{FF0E}\x{FF61}`
+
+var (
+	// schemeHost matches "://" and the host after it.
+	schemeHost = regexp.MustCompile(`://[^\s/?#]*`)
+	// hostLike matches dotted names such as evil.com or 1.2.3.4.
+	hostLike = regexp.MustCompile(`[\p{L}\p{M}\p{N}_-]+(?:[` + dots + `][\p{L}\p{M}\p{N}_-]+)+`)
+	dot      = regexp.MustCompile(`[` + dots + `]`)
+	// zwDot matches a dot with the invisible characters around it (soft
+	// hyphen, zero-width), which could otherwise split a name ("evil\u200b.com").
+	zwDot = regexp.MustCompile(`[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*([` + dots + `])[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*`)
+)
+
+// defang breaks URLs and names Telegram would link: "://" and the dots of the
+// host after it always ("https://x.example" -> "https[:]//x[.]example"), other
+// dotted names if linkable. "Node.js", "e.g." or "v1.2" stay as they are.
+func defang(s string) string {
+	s = zwDot.ReplaceAllString(norm.NFC.String(s), "$1")
+	s = schemeHost.ReplaceAllStringFunc(s, func(h string) string {
+		return "[:]//" + dot.ReplaceAllString(h[3:], "[.]")
+	})
+	return hostLike.ReplaceAllStringFunc(s, func(h string) string {
+		if !linkable(h) {
+			return h
+		}
+		return dot.ReplaceAllString(h, "[.]")
+	})
+}
+
+// linkable reports whether h is an IPv4 address or may end in an ICANN
+// top-level domain. When unsure (punycode, failed IDNA mapping) it says yes.
+func linkable(h string) bool {
+	if a, err := netip.ParseAddr(dot.ReplaceAllString(h, ".")); err == nil && a.Is4() {
+		return true
+	}
+	parts := dot.Split(h, -1)
+	tld := strings.ToLower(parts[len(parts)-1])
+	if strings.HasPrefix(tld, "xn--") {
+		return true
+	}
+	if len([]rune(tld)) < 2 || strings.ContainsFunc(tld, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsMark(r) }) {
+		return false
+	}
+	ascii, err := idna.Lookup.ToASCII(tld)
+	if err != nil {
+		return true
+	}
+	_, icann := publicsuffix.PublicSuffix(ascii)
+	return icann
+}
 
 func clip(s string, n int) string {
 	r := []rune(s)

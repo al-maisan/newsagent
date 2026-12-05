@@ -946,3 +946,59 @@ func TestPollMarksPingAfterContextEnds(t *testing.T) {
 		t.Fatalf("ping accepted as ctx ended was sent again: %q", *sent)
 	}
 }
+
+func TestDefang(t *testing.T) {
+	for in, want := range map[string]string{
+		"see https://evil.example/x?a=1 now":              "see https[:]//evil[.]example/x?a=1 now",
+		"go to www.evil.com.":                             "go to www[.]evil[.]com.",
+		"t.co/abc and claude.ai":                          "t[.]co/abc and claude[.]ai",
+		"mail bob@evil.io":                                "mail bob@evil[.]io",
+		"at 10.0.0.1:8080":                                "at 10[.]0[.]0[.]1:8080",
+		"пример.рф":                                       "пример[.]рф",
+		"tg://resolve?domain=x":                           "tg[:]//resolve?domain=x",
+		"http://intranet.corp/a.b":                        "http[:]//intranet[.]corp/a.b",
+		"Node.js, e.g. v1.2.3, U.S. news":                 "Node.js, e.g. v1.2.3, U.S. news",
+		"cafe\u0301.com":                                  "caf\u00e9[.]com",
+		"example.भारत":                                    "example[.]भारत",
+		"evil\u3002com evil\uff0ecom evil\uff61com":       "evil[.]com evil[.]com evil[.]com",
+		"https://evil\u3002zz/a":                          "https[:]//evil[.]zz/a",
+		"evil.xn--p1ai evil.XN--ZZZZ":                     "evil[.]xn--p1ai evil[.]XN--ZZZZ",
+		"evil.ｃｏｍ":                                        "evil[.]ｃｏｍ",
+		"これは本。それは":                                        "これは本。それは",
+		"1\u30022\uff0e3\uff614":                          "1[.]2[.]3[.]4",
+		"evil\u200b.\u2060com ev\ufeff\u3002\u200dil.net": "evil[.]com ev[.]il[.]net",
+		"https://evil\u200b.com":                          "https[:]//evil[.]com",
+		"family 👨\u200d👩\u200d👧":                          "family 👨\u200d👩\u200d👧",
+		"evil\u00ad.\u00adcom":                            "evil[.]com",
+		"main.go, file.txt":                               "main.go, file.txt",
+	} {
+		if got := defang(in); got != want {
+			t.Errorf("defang(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestModelTextURLsNotLinked(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge https://t.co/x": 10, "A": 7}, sections: []llm.Section{
+		{Heading: "evil.com", Entries: []llm.Entry{{Text: "details at https://evil.example", ItemIDs: []int64{2}}}},
+	}}
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge https://t.co/x"), item("2", "A")})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 2 {
+		t.Fatalf("want ping + digest, got %q", *sent)
+	}
+	ping, digest := (*sent)[0], (*sent)[1]
+	if !strings.Contains(ping, "Huge https[:]//t[.]co/x") || strings.Contains(ping, "t.co") ||
+		!strings.Contains(ping, `href="https://e.com/1"`) {
+		t.Fatalf("bad ping %q", ping)
+	}
+	if !strings.Contains(digest, "<b>evil[.]com</b>") || !strings.Contains(digest, "details at https[:]//evil[.]example") ||
+		strings.Contains(digest, "evil.example") || !strings.Contains(digest, `href="https://e.com/2"`) {
+		t.Fatalf("bad digest %q", digest)
+	}
+}
