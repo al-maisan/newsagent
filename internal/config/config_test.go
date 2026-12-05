@@ -81,6 +81,22 @@ func TestLoadX(t *testing.T) {
 	}
 }
 
+func TestLoadNeverPing(t *testing.T) {
+	cases := map[string]string{
+		`["hn","x","lwn"]`: "",
+		`["lobsters"]`:     "not hn, x or a feed name",
+		`["LWN"]`:          "not hn, x or a feed name",
+		`["hn","hn"]`:      "listed twice",
+	}
+	for list, want := range cases {
+		_, err := Load(write(t, `{"feeds":[{"name":"lwn","url":"https://lwn.net/headlines/rss"}],"thresholds":{"never_ping":`+list+`},
+			"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: got %v, want %q", list, err, want)
+		}
+	}
+}
+
 func TestLoadAcceptsChatIDsAndDisabledHN(t *testing.T) {
 	for _, cfg := range []string{
 		`{"llm":{"interests":"x"},"telegram":{"chat_id":"-1001234567890"}}`,

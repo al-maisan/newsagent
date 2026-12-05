@@ -24,10 +24,15 @@ import (
 )
 
 // runTimeout bounds one run. A scoring batch starts only while a full CLI
-// call plus scoreMargin (pings, pruning) still fits.
+// call, scoreMargin and checkBudget (pings, pruning) still fit. A check
+// before a ping starts only while checkBudget is left: the check, then
+// checkMargin for the ping itself (30s HTTP timeout, plus up to 60s on a
+// 429) and pruning.
 const (
 	runTimeout  = 14 * time.Minute
 	scoreMargin = time.Minute
+	checkMargin = 90 * time.Second
+	checkBudget = llm.CheckTimeout + checkMargin
 )
 
 func main() {
@@ -93,8 +98,10 @@ func run() error {
 		UrgentScore:   cfg.Thresholds.Urgent,
 		DigestScore:   cfg.Thresholds.Digest,
 		MaxUrgentPoll: cfg.Thresholds.MaxUrgentPoll,
-		ScoreBudget:   llm.DefaultTimeout + scoreMargin,
+		ScoreBudget:   llm.DefaultTimeout + scoreMargin + checkBudget,
+		CheckBudget:   checkBudget,
 		DailyRecap:    !cfg.Digest.EachItemOnce,
+		NeverPing:     cfg.Thresholds.NeverPing,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 	}
 	// Mentions ping only from accounts the reader follows (or reads).

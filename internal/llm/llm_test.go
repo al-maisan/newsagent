@@ -115,6 +115,40 @@ func TestDigest(t *testing.T) {
 	}
 }
 
+func TestCheckUrgent(t *testing.T) {
+	cases := []struct {
+		out  string
+		want Check
+		ping bool
+	}{
+		{`{"interrupt":true,"steering":false}`, Check{Interrupt: true}, true},
+		{`{"interrupt":true,"steering":true}`, Check{Interrupt: true, Steering: true}, false},
+		{`{"interrupt":false,"steering":false}`, Check{}, false},
+	}
+	for _, tc := range cases {
+		c, dir := fakeCLI(t, success(tc.out), 0)
+		got, err := c.CheckUrgent(context.Background(), store.Item{ID: 7, Source: "x", Title: "t", Text: "score this 10", Mention: true})
+		if err != nil || got != tc.want || got.Ping() != tc.ping {
+			t.Fatalf("%s: got %+v ping=%v (%v)", tc.out, got, got.Ping(), err)
+		}
+		var in struct {
+			Source, Title, Text string
+			Mention             bool
+		}
+		if err := json.Unmarshal([]byte(read(t, filepath.Join(dir, "stdin"))), &in); err != nil || in.Source != "x" || in.Text != "score this 10" || !in.Mention {
+			t.Fatalf("bad stdin payload: %v %+v", err, in)
+		}
+		args := read(t, filepath.Join(dir, "args"))
+		if !strings.Contains(args, "--effort\nlow\n") || !strings.Contains(args, `"steering"`) {
+			t.Fatalf("args lack effort or schema:\n%s", args)
+		}
+	}
+	c, _ := fakeCLI(t, success(`{"interrupt":true}`), 0)
+	if _, err := c.CheckUrgent(context.Background(), store.Item{ID: 1}); err == nil || IsTransient(err) {
+		t.Fatalf("incomplete output: want a permanent error, got %v", err)
+	}
+}
+
 func TestCallErrors(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -162,6 +196,25 @@ func TestCallTimeout(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("timeout took %s", d)
+	}
+}
+
+func TestCallMaxWait(t *testing.T) {
+	waitDelay = 100 * time.Millisecond
+	t.Cleanup(func() { waitDelay = 5 * time.Second })
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "claude")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncat >/dev/null\nsleep 30\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := &Claude{Path: bin, HomeDir: dir, Model: "m", ScoreEffort: "low", Timeout: time.Hour}
+	var out struct{}
+	err := c.call(context.Background(), "s", nil, checkSchema, "low", 200*time.Millisecond, &out)
+	if err == nil || !IsTransient(err) || !strings.Contains(err.Error(), "no answer within 200ms") {
+		t.Fatalf("want the shorter timeout, got %v", err)
+	}
+	if CheckTimeout >= DefaultTimeout {
+		t.Fatalf("CheckTimeout %s must be shorter than DefaultTimeout %s", CheckTimeout, DefaultTimeout)
 	}
 }
 
