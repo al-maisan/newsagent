@@ -86,24 +86,71 @@ func TestPriority(t *testing.T) {
 	defer s.Close()
 	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 	since := now.Add(-time.Hour)
-	ins := func(prio string) {
-		if _, err := s.Insert(ctx, []Item{{Source: "x", ExtID: "1", Title: "p", URL: "https://x/1", Priority: prio}}, now); err != nil {
+	ins := func(prio string, mention bool) {
+		if _, err := s.Insert(ctx, []Item{{Source: "x", ExtID: "1", Title: "p", URL: "https://x/1", Priority: prio, Mention: mention}}, now); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ins("")
-	ins(PriorityPing)   // upgraded
-	ins(PriorityDigest) // must not downgrade
+	ins("", false)
+	ins(PriorityDigest, false) // account post
+	ins("", true)              // same post as a mention; digest must survive
+	un, err := s.Unscored(ctx, since, 5)
+	if err != nil || len(un) != 1 || un[0].Priority != PriorityDigest || !un[0].Mention {
+		t.Fatalf("want digest item with mention flag, got %+v (%v)", un, err)
+	}
+	if urg, _ := s.PendingUrgent(ctx, 9, since, 5); len(urg) != 0 {
+		t.Fatalf("unscored mention must not be pending: %+v", urg)
+	}
+	if dig, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(dig) != 1 || dig[0].ExtID != "1" {
+		t.Fatalf("digest item must stay in the digest: %+v", dig)
+	}
+	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 9}}); err != nil {
+		t.Fatal(err)
+	}
 	urg, _ := s.PendingUrgent(ctx, 9, since, 5)
-	if len(urg) != 1 || urg[0].Priority != PriorityPing {
-		t.Fatalf("unscored ping item must be pending: %+v", urg)
+	if len(urg) != 1 || !urg[0].Mention {
+		t.Fatalf("high-scoring mention must be pending: %+v", urg)
 	}
-	if dig, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(dig) != 0 {
-		t.Fatalf("ping item must not be in digest: %+v", dig)
+}
+
+func TestPendingUrgentNeedsScore(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	s.Insert(ctx, []Item{{Source: "x", ExtID: "2", Title: "d", URL: "https://x/2", Priority: PriorityDigest}}, now)
-	if dig, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(dig) != 1 || dig[0].ExtID != "2" {
-		t.Fatalf("unscored digest item must be in digest: %+v", dig)
+	defer s.Close()
+	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	items := []Item{
+		{Source: "x", ExtID: "low", Title: "low", URL: "https://x/low", Mention: true},
+		{Source: "x", ExtID: "dup", Title: "dup", URL: "https://x/dup", Mention: true},
+		{Source: "x", ExtID: "ok", Title: "ok", URL: "https://x/ok", Mention: true},
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 10)
+	if len(un) != 3 {
+		t.Fatalf("want 3 unscored items, got %+v", un)
+	}
+	byExt := make(map[string]int64)
+	for _, it := range un {
+		byExt[it.ExtID] = it.ID
+	}
+	if err := s.SaveScores(ctx, []int64{byExt["low"], byExt["dup"], byExt["ok"]}, []Score{
+		{ID: byExt["low"], Score: 8},
+		{ID: byExt["dup"], Score: 10, Duplicate: true},
+		{ID: byExt["ok"], Score: 9},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	urg, err := s.PendingUrgent(ctx, 9, now.Add(-time.Hour), 10)
+	if err != nil || len(urg) != 1 || urg[0].ExtID != "ok" {
+		t.Fatalf("want only the high-scoring non-duplicate mention, got %+v (%v)", urg, err)
+	}
+	titles, err := s.UrgentTitles(ctx, 9, now.Add(-time.Hour))
+	if err != nil || len(titles) != 1 || titles[0] != "ok" {
+		t.Fatalf("want only the high-scoring non-duplicate title, got %q (%v)", titles, err)
 	}
 }
 
@@ -114,11 +161,12 @@ func TestMigrateAddsPriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := strings.Replace(schema, "priority       TEXT    NOT NULL DEFAULT '',\n", "", 1)
+	old = strings.Replace(old, "mention        INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	old = strings.Replace(old, "hourly_sent_at INTEGER,\n", "", 1)
 	old = strings.Replace(old, "score_retries  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	old = strings.Replace(old, "urgent_rejected INTEGER NOT NULL DEFAULT 0,\n", "", 1)
-	if strings.Contains(old, "priority ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") {
-		t.Fatal("test setup: priority column not found in schema")
+	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") {
+		t.Fatal("test setup: a migrated column was not found in schema")
 	}
 	if _, err := db.Exec(old); err != nil {
 		t.Fatal(err)
@@ -130,17 +178,43 @@ func TestMigrateAddsPriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if _, err := s.Insert(context.Background(), []Item{{Source: "a", ExtID: "1", Title: "t", URL: "https://e", Priority: PriorityPing}}, time.Now()); err != nil {
+	if _, err := s.Insert(context.Background(), []Item{{Source: "a", ExtID: "1", Title: "t", URL: "https://e", Priority: PriorityDigest, Mention: true}}, time.Now()); err != nil {
 		t.Fatalf("insert after migration: %v", err)
 	}
 	if err := s.MarkDigestSent(context.Background(), Hourly, []int64{1}, time.Now()); err != nil {
 		t.Fatalf("hourly column after migration: %v", err)
 	}
-	if un, err := s.Unscored(context.Background(), time.Unix(0, 0), 10); err != nil || len(un) != 1 {
-		t.Fatalf("score_retries column after migration: %v %v", un, err)
+	un, err := s.Unscored(context.Background(), time.Unix(0, 0), 10)
+	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != PriorityDigest {
+		t.Fatalf("mention/priority columns after migration: %v %+v", err, un)
 	}
 	if _, err := s.UrgentTitles(context.Background(), 9, time.Unix(0, 0)); err != nil {
 		t.Fatalf("urgent_rejected column after migration: %v", err)
+	}
+}
+
+func TestMigratePingToMention(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(schema, "mention        INTEGER NOT NULL DEFAULT 0,\n", "", 1)
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (source, ext_id, title, url, fetched_at, priority) VALUES ('x', '1', 't', 'https://e', 1, 'ping')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	un, err := s.Unscored(context.Background(), time.Unix(0, 0), 10)
+	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != "" {
+		t.Fatalf("old ping row not migrated: %v %+v", err, un)
 	}
 }
 
@@ -396,5 +470,36 @@ func TestDailyRecapMode(t *testing.T) {
 	// Recap compares only with earlier dailies.
 	if got, _ := s.RecentDigestTitles(ctx, true, now.Add(-24*time.Hour), 10); len(got) != 1 || got[0] != "daily" {
 		t.Fatalf("recap titles: %q", got)
+	}
+}
+
+func TestKeepAccountsInDigest(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Insert(ctx, []Item{
+		{Source: "x", ExtID: "1", Title: "a", URL: "https://x/1", Author: "ESR", Mention: true},
+		{Source: "x", ExtID: "2", Title: "b", URL: "https://x/2", Author: "fan", Mention: true},
+		{Source: "x", ExtID: "3", Title: "c", URL: "https://x/3", Author: "esr"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.KeepAccountsInDigest(ctx, []string{"Esr"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.KeepAccountsInDigest(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 5)
+	got := map[string]string{}
+	for _, it := range un {
+		got[it.ExtID] = it.Priority
+	}
+	if got["1"] != PriorityDigest || got["2"] != "" || got["3"] != "" {
+		t.Fatalf("only the followed account's mention gets digest priority: %v", got)
 	}
 }

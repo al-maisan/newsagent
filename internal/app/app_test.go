@@ -16,6 +16,7 @@ import (
 
 type fakeModel struct {
 	scores     map[string]int  // title -> score
+	duplicates map[string]bool // titles Score marks as duplicates
 	skip       map[string]bool // titles Score leaves out
 	scoreErr   error
 	sections   []llm.Section
@@ -34,7 +35,12 @@ func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []stri
 	var out []store.Score
 	for _, it := range items {
 		if !f.skip[it.Title] {
-			out = append(out, store.Score{ID: it.ID, Score: f.scores[it.Title], Summary: "sum " + it.Title})
+			out = append(out, store.Score{
+				ID:        it.ID,
+				Score:     f.scores[it.Title],
+				Summary:   "sum " + it.Title,
+				Duplicate: f.duplicates[it.Title],
+			})
 		}
 	}
 	return out, nil
@@ -198,16 +204,90 @@ func TestDigestKeepsLeftOutItems(t *testing.T) {
 	}
 }
 
-func TestMentionAlwaysPinged(t *testing.T) {
-	m := &fakeModel{scores: map[string]int{"@fan: hi": 1}}
+func TestMentionNeedsScore(t *testing.T) {
+	cases := []struct {
+		name  string
+		score int
+		dup   bool
+		want  bool
+	}{
+		{name: "low score", score: 1, want: false},
+		{name: "high score", score: 9, want: true},
+		{name: "duplicate", score: 10, dup: true, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const title = "@fan: hi"
+			m := &fakeModel{
+				scores:     map[string]int{title: tc.score},
+				duplicates: map[string]bool{title: tc.dup},
+			}
+			it := item("1", title)
+			it.Mention = true
+			a, sent := newApp(t, m, []store.Item{it})
+			if err := a.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.want {
+				if len(*sent) != 0 {
+					t.Fatalf("mention pinged: %q", *sent)
+				}
+				return
+			}
+			if len(*sent) != 1 || !strings.HasPrefix((*sent)[0], "💬") {
+				t.Fatalf("mention not pinged: %q", *sent)
+			}
+		})
+	}
+}
+
+func TestMentionAtDigestScore(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"@fan: hi": 7}}
 	it := item("1", "@fan: hi")
-	it.Priority = store.PriorityPing
+	it.Mention = true
 	a, sent := newApp(t, m, []store.Item{it})
 	if err := a.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(*sent) != 1 || !strings.HasPrefix((*sent)[0], "💬") {
-		t.Fatalf("mention not pinged: %q", *sent)
+	if len(*sent) != 0 {
+		t.Fatalf("mention pinged at digest score: %q", *sent)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], `href="https://e.com/1"`) {
+		t.Fatalf("mention missing from digest: %q", *sent)
+	}
+}
+
+func TestMentionSkipNotPinged(t *testing.T) {
+	m := &fakeModel{skip: map[string]bool{"@fan: hi": true}}
+	it := item("1", "@fan: hi")
+	it.Mention = true
+	a, sent := newApp(t, m, []store.Item{it})
+	for range store.MaxScoreAttempts + 1 {
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("skipped mention pinged: %q", *sent)
+	}
+	if m.scoreCall != store.MaxScoreAttempts {
+		t.Fatalf("want %d scoring attempts, got %d", store.MaxScoreAttempts, m.scoreCall)
+	}
+}
+
+func TestMentionScoreErrorNotPinged(t *testing.T) {
+	m := &fakeModel{scoreErr: errors.New("bad request")}
+	it := item("1", "@fan: hi")
+	it.Mention = true
+	a, sent := newApp(t, m, []store.Item{it})
+	if err := a.Poll(context.Background()); err == nil {
+		t.Fatal("want scoring error")
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("unscored mention pinged: %q", *sent)
 	}
 }
 

@@ -78,6 +78,21 @@ func TestScoreValidates(t *testing.T) {
 	}
 }
 
+func TestScorePassesMention(t *testing.T) {
+	c, dir := fakeCLI(t, success(`{"items":[]}`), 0)
+	if _, err := c.Score(context.Background(), []store.Item{{ID: 1, Title: "x", Mention: true}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var in struct {
+		Items []struct {
+			Mention bool `json:"mention"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(dir, "stdin"))), &in); err != nil || len(in.Items) != 1 || !in.Items[0].Mention {
+		t.Fatalf("mention flag not passed: %v %+v", err, in)
+	}
+}
+
 func TestDigest(t *testing.T) {
 	c, dir := fakeCLI(t, success(`{"sections":[{"heading":"AI","entries":[{"text":"t","item_ids":[1]}]}],"skipped_ids":[2]}`), 0)
 	s, skipped, err := c.Digest(context.Background(), []store.Item{{ID: 1}, {ID: 2}}, []string{"old story"})

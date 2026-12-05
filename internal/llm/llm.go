@@ -115,20 +115,23 @@ Scale: 10 = major event the reader must know now (e.g. a big launch, a major sec
 Be strict: most items should score 5 or below.
 For each item write a one-sentence neutral summary (max 30 words).
 Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
+Items with mention=true are X mentions directed at the reader. For those, rate whether the reader should be interrupted rather than news importance: 9-10 = a real person needs a reply or action; 6-8 = worth a digest line; 0-5 = spam, bots, mass invitations, giveaways, or low-value chatter.
+For mention=true items, set duplicate=true only if the item repeats an earlier mention, never because it talks about a story in "already_reported".
 ` + untrusted
 
 	type in struct {
-		ID     int64  `json:"id"`
-		Source string `json:"source"`
-		Title  string `json:"title"`
-		Text   string `json:"text,omitempty"`
+		ID      int64  `json:"id"`
+		Source  string `json:"source"`
+		Title   string `json:"title"`
+		Text    string `json:"text,omitempty"`
+		Mention bool   `json:"mention,omitempty"`
 	}
 	payload := struct {
 		AlreadyReported []string `json:"already_reported"`
 		Items           []in     `json:"items"`
 	}{AlreadyReported: alreadyReported}
 	for _, it := range items {
-		payload.Items = append(payload.Items, in{it.ID, it.Source, it.Title, it.Text})
+		payload.Items = append(payload.Items, in{it.ID, it.Source, it.Title, it.Text, it.Mention})
 	}
 
 	var out struct {
