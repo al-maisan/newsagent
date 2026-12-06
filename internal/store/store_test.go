@@ -1171,8 +1171,8 @@ func TestFeedbackVotes(t *testing.T) {
 		{MessageID: 99, Value: 1, At: now}, // unknown message
 	}
 	for range 2 { // applying the same votes twice changes nothing
-		if n, big, err := s.ApplyVotes(ctx, votes, 3); err != nil || n != 3 || big != 0 {
-			t.Fatalf("apply: n=%d big=%d err=%v", n, big, err)
+		if res, err := s.ApplyVotes(ctx, votes, 3); err != nil || fmt.Sprint(res) != fmt.Sprint([]VoteResult{VoteApplied, VoteApplied, VoteApplied, VoteUnknown}) {
+			t.Fatalf("apply: res=%v err=%v", res, err)
 		}
 		liked, disliked, err := s.Feedback(ctx, 10)
 		if err != nil || fmt.Sprint(liked) != "[one]" || fmt.Sprint(disliked) != "[three two]" {
@@ -1183,20 +1183,20 @@ func TestFeedbackVotes(t *testing.T) {
 		t.Fatalf("limit not applied: %q", disliked)
 	}
 	// A vote on a message with more than maxItems items is ignored.
-	if n, big, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now.Add(time.Hour)}}, 1); err != nil || n != 0 || big != 1 {
-		t.Fatalf("large message: n=%d big=%d err=%v", n, big, err)
+	if res, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now.Add(time.Hour)}}, 1); err != nil || len(res) != 1 || res[0] != VoteTooMany {
+		t.Fatalf("large message: res=%v err=%v", res, err)
 	}
 	if _, disliked, _ := s.Feedback(ctx, 10); fmt.Sprint(disliked) != "[three two]" {
 		t.Fatalf("vote on large message applied: %q", disliked)
 	}
 	// A withdrawn reaction removes the vote.
-	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 0, At: now}}, 3); err != nil {
+	if _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 0, At: now}}, 3); err != nil {
 		t.Fatal(err)
 	}
 	if liked, disliked, _ := s.Feedback(ctx, 10); len(liked) != 1 || len(disliked) != 0 {
 		t.Fatalf("withdraw: liked=%q disliked=%q", liked, disliked)
 	}
-	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: 2}}, 3); err == nil {
+	if _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: 2}}, 3); err == nil {
 		t.Fatal("bad vote accepted")
 	}
 	// Message records go after Retention, votes after FeedbackRetention.
@@ -1206,7 +1206,7 @@ func TestFeedbackVotes(t *testing.T) {
 	if liked, _, _ := s.Feedback(ctx, 10); fmt.Sprint(liked) != "[one]" {
 		t.Fatalf("vote pruned too early: %q", liked)
 	}
-	if n, _, _ := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: -1, At: now}}, 3); n != 0 {
+	if res, _ := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: -1, At: now}}, 3); len(res) != 1 || res[0] != VoteUnknown {
 		t.Fatal("message record not pruned")
 	}
 	if _, err := s.Prune(ctx, now.Add(FeedbackRetention+time.Hour)); err != nil {

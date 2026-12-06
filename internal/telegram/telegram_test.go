@@ -29,7 +29,7 @@ func TestSend(t *testing.T) {
 	if err := c.Send(context.Background(), "<b>hi</b>"); err != nil {
 		t.Fatal(err)
 	}
-	if got["chat_id"] != "123" || got["parse_mode"] != "HTML" || got["text"] != "<b>hi</b>" {
+	if got["chat_id"] != "123" || got["parse_mode"] != "HTML" || got["text"] != "<b>hi</b>" || got["reply_markup"] != nil {
 		t.Fatalf("bad request %v", got)
 	}
 }
@@ -213,7 +213,7 @@ func TestSendIDReturnsMessageID(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "T", ChatID: "1"}
-	if id, err := c.SendID(context.Background(), "hi"); err != nil || id != 42 {
+	if id, err := c.SendID(context.Background(), "hi", nil); err != nil || id != 42 {
 		t.Fatalf("id=%d err=%v", id, err)
 	}
 }
@@ -231,12 +231,15 @@ func TestUpdates(t *testing.T) {
 		w.Write([]byte(`{"ok":true,"result":[
 			{"update_id":7,"message":{"message_id":3,"from":{"id":5,"is_bot":false},"chat":{"id":5,"type":"private"},"date":100,"text":"/good","reply_to_message":{"message_id":2,"text":"x"}}},
 			{"update_id":8,"message_reaction":{"chat":{"id":5,"type":"private"},"message_id":2,"user":{"id":5},"date":101,
-				"old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"👍"}]}}]}`))
+				"old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"👍"}]}},
+			{"update_id":9,"callback_query":{"id":"q1","from":{"id":5,"is_bot":false},"chat_instance":"ci",
+				"message":{"message_id":2,"from":{"id":99,"is_bot":true},"chat":{"id":5,"type":"private"},"date":100,"text":"x",
+					"reply_markup":{"inline_keyboard":[[{"text":"👍","callback_data":"v:+1"}]]}},"data":"v:+1"}}]}`))
 	}))
 	defer srv.Close()
 	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "TOKEN", ChatID: "5"}
 	ups, err := c.Updates(context.Background(), 0)
-	if err != nil || len(ups) != 2 {
+	if err != nil || len(ups) != 3 {
 		t.Fatalf("ups=%+v err=%v", ups, err)
 	}
 	m, r := ups[0].Message, ups[1].MessageReaction
@@ -246,12 +249,17 @@ func TestUpdates(t *testing.T) {
 	if r == nil || r.MessageID != 2 || r.User.ID != 5 || len(r.NewReaction) != 1 || r.NewReaction[0].Emoji != "👍" {
 		t.Fatalf("bad reaction %+v", ups[1])
 	}
+	if q := ups[2].CallbackQuery; q == nil || q.ID != "q1" || q.From.ID != 5 || q.Message == nil || q.Message.MessageID != 2 ||
+		q.Message.Chat.ID != 5 || q.Data != "v:+1" {
+		t.Fatalf("bad callback query %+v", ups[2])
+	}
 	if _, err := c.Updates(context.Background(), 9); err != nil {
 		t.Fatal(err)
 	}
-	// offset only when given; reactions must be asked for explicitly.
+	// offset only when given; reactions must be asked for explicitly, and
+	// allowed_updates replaces the previous list, so it names all three.
 	if _, ok := reqs[0]["offset"]; ok || reqs[1]["offset"] != float64(9) || reqs[0]["timeout"] != float64(0) ||
-		reqs[0]["limit"] != float64(UpdatesLimit) || fmt.Sprint(reqs[0]["allowed_updates"]) != "[message message_reaction]" {
+		reqs[0]["limit"] != float64(UpdatesLimit) || fmt.Sprint(reqs[0]["allowed_updates"]) != "[message message_reaction callback_query]" {
 		t.Fatalf("bad requests %v", reqs)
 	}
 }
@@ -270,5 +278,83 @@ func TestUpdatesErrorsHideToken(t *testing.T) {
 	c = &Client{HTTP: http.DefaultClient, BaseURL: "http://127.0.0.1:1", Token: "SECRET123", ChatID: "1"}
 	if _, err := c.Updates(context.Background(), 0); err == nil || strings.Contains(err.Error(), "SECRET123") {
 		t.Fatalf("error must not contain token: %v", err)
+	}
+}
+
+func TestSendKeyboardAlsoOnPlainText(t *testing.T) {
+	var reqs []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		json.NewDecoder(r.Body).Decode(&m)
+		reqs = append(reqs, m)
+		if m["parse_mode"] == "HTML" {
+			w.WriteHeader(400)
+			w.Write([]byte(`{"ok":false,"description":"Bad Request: can't parse entities"}`))
+			return
+		}
+		w.Write([]byte(`{"ok":true,"result":{"message_id":7}}`))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "T", ChatID: "1"}
+	kb := &InlineKeyboard{Rows: [][]Button{{{Text: "👍", Data: "v:+1"}, {Text: "👎", Data: "v:-1"}}}}
+	if id, err := c.SendID(context.Background(), "<b>x", kb); err != nil || id != 7 {
+		t.Fatalf("id=%d err=%v", id, err)
+	}
+	want := `map[inline_keyboard:[[map[callback_data:v:+1 text:👍] map[callback_data:v:-1 text:👎]]]]`
+	if len(reqs) != 2 || fmt.Sprint(reqs[0]["reply_markup"]) != want || fmt.Sprint(reqs[1]["reply_markup"]) != want {
+		t.Fatalf("bad requests %v", reqs)
+	}
+}
+
+func TestAnswerCallbackAndEditKeyboard(t *testing.T) {
+	var reqs []string
+	desc := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		json.NewDecoder(r.Body).Decode(&m)
+		reqs = append(reqs, r.URL.Path+" "+fmt.Sprint(m))
+		if desc != "" {
+			w.WriteHeader(400)
+			fmt.Fprintf(w, `{"ok":false,"description":%q}`, desc)
+			return
+		}
+		w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "SECRET123", ChatID: "5"}
+	ctx := context.Background()
+	kb := &InlineKeyboard{Rows: [][]Button{{{Text: "👍 ✓", Data: "v:+1"}}}}
+	if err := c.AnswerCallback(ctx, "q1", "Saved 👍"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EditKeyboard(ctx, 42, kb); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"/botSECRET123/answerCallbackQuery map[callback_query_id:q1 text:Saved 👍]",
+		"/botSECRET123/editMessageReplyMarkup map[chat_id:5 message_id:42 reply_markup:map[inline_keyboard:[[map[callback_data:v:+1 text:👍 ✓]]]]]",
+	}
+	if strings.Join(reqs, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("requests\n%s", strings.Join(reqs, "\n"))
+	}
+	// The same keyboard again is not an error; a late answer is recognized.
+	desc = "Bad Request: message is not modified: specified new message content and reply markup are exactly the same"
+	if err := c.EditKeyboard(ctx, 42, kb); err != nil {
+		t.Fatal(err)
+	}
+	desc = "Bad Request: query is too old and response timeout expired or query ID is invalid"
+	err := c.AnswerCallback(ctx, "q1", "")
+	if !IsQueryTooOld(err) || IsQueryTooOld(errors.New(desc)) || strings.Contains(err.Error(), "SECRET123") {
+		t.Fatalf("err %v", err)
+	}
+	desc = "Bad Request: message to edit not found"
+	if err := c.EditKeyboard(ctx, 42, kb); err == nil || IsQueryTooOld(err) || strings.Contains(err.Error(), "SECRET123") {
+		t.Fatalf("err %v", err)
+	}
+	c = &Client{HTTP: http.DefaultClient, BaseURL: "http://127.0.0.1:1", Token: "SECRET123", ChatID: "5"}
+	for _, err := range []error{c.AnswerCallback(ctx, "q", ""), c.EditKeyboard(ctx, 1, kb)} {
+		if err == nil || strings.Contains(err.Error(), "SECRET123") {
+			t.Fatalf("error must not contain token: %v", err)
+		}
 	}
 }

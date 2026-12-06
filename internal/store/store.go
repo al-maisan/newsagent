@@ -761,35 +761,49 @@ type Vote struct {
 	At        time.Time
 }
 
+// VoteResult is what ApplyVotes did with a vote.
+type VoteResult int
+
+const (
+	// VoteUnknown: the message is not recorded, the vote was ignored.
+	VoteUnknown VoteResult = iota
+	// VoteApplied: the vote was stored.
+	VoteApplied
+	// VoteTooMany: the message shows too many items, the vote was ignored.
+	VoteTooMany
+)
+
 // ApplyVotes applies votes in order to the items of their messages, in one
 // transaction: a later vote on an item replaces an earlier one. Applying the
 // same votes again gives the same result. Votes on messages that are not
 // recorded (alarms, other programs' messages, pruned) are ignored, and so
 // are votes on messages showing more than maxItems items: such a vote is
-// likely about the whole digest, not each item in it. It returns how many
-// votes were applied and how many were ignored for showing too many items.
-func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) (applied, tooMany int, err error) {
+// likely about the whole digest, not each item in it. It returns what it
+// did with each vote, in the order of votes; results only hold once the
+// transaction committed, i.e. if err is nil.
+func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]VoteResult, error) {
 	if len(votes) == 0 {
-		return 0, 0, nil
+		return nil, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
-	for _, v := range votes {
+	res := make([]VoteResult, len(votes))
+	for i, v := range votes {
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_messages WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
-			return 0, 0, err
+			return nil, err
 		}
 		if n == 0 {
 			continue
 		}
 		if n > maxItems {
-			tooMany++
+			res[i] = VoteTooMany
 			continue
 		}
-		applied++
+		res[i] = VoteApplied
 		switch v.Value {
 		case 1, -1:
 			_, err = tx.ExecContext(ctx, `INSERT INTO feedback (item_id, title, vote, voted_at)
@@ -803,10 +817,13 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) (app
 			err = fmt.Errorf("apply votes: bad vote %d", v.Value)
 		}
 		if err != nil {
-			return 0, 0, err
+			return nil, err
 		}
 	}
-	return applied, tooMany, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // Feedback returns the titles of the items the reader liked and disliked,
