@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/al-maisan/newsagent/internal/llm"
 	"github.com/al-maisan/newsagent/internal/store"
 	"github.com/al-maisan/newsagent/internal/telegram"
 )
@@ -393,5 +394,200 @@ func TestFeedbackSlowTelegramSkipsAnswers(t *testing.T) {
 	}
 	if fmt.Sprint(b.offsets) != "[0 0 3]" || len(b.answers) != 1 || len(b.edits) != 0 {
 		t.Fatalf("offsets %v answers %q edits %q", b.offsets, b.answers, b.edits)
+	}
+}
+
+// numberedApp returns an app with feedback on whose digest has 4 lines in
+// one message: A and B (one story), C, D, E.
+func numberedApp(t *testing.T) (*App, *fakeBot) {
+	t.Helper()
+	m := &fakeModel{scores: map[string]int{"A": 7, "B": 7, "C": 7, "D": 7, "E": 7}, sections: []llm.Section{{Heading: "H", Entries: []llm.Entry{
+		{Text: "ab", ItemIDs: []int64{1, 2}}, {Text: "c", ItemIDs: []int64{3}}, {Text: "d", ItemIDs: []int64{4}}, {Text: "e", ItemIDs: []int64{5}}}}}}
+	a, _ := newApp(t, m, []store.Item{item("1", "A"), item("2", "B"), item("3", "C"), item("4", "D"), item("5", "E")})
+	b := withFeedback(a)
+	ctx := context.Background()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.sent) != 1 || b.kbs[101] != nil {
+		t.Fatalf("want one digest message without buttons, got %v", b.sent)
+	}
+	return a, b
+}
+
+func TestDigestLinesNumberedOnlyWithFeedback(t *testing.T) {
+	_, b := numberedApp(t)
+	got := b.sent[101]
+	for i, l := range []string{"\n1. ab ", "\n2. c ", "\n3. d ", "\n4. e "} {
+		if !strings.Contains(got, l) {
+			t.Fatalf("line %d not numbered: %q", i+1, got)
+		}
+	}
+	if strings.Contains(got, bullet) {
+		t.Fatalf("bullet left: %q", got)
+	}
+	m := &fakeModel{scores: map[string]int{"A": 7}}
+	a, sent := newApp(t, m, []store.Item{item("1", "A")})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "\n"+bullet+"Things") || strings.Contains((*sent)[0], "1. ") {
+		t.Fatalf("feedback off: %q", *sent)
+	}
+}
+
+func TestFeedbackNumberedReplies(t *testing.T) {
+	a, b := numberedApp(t)
+	ctx := context.Background()
+	var reacted []string
+	a.Feedback.React = func(_ context.Context, mid int64, emoji string) error {
+		reacted = append(reacted, fmt.Sprintf("%d %s", mid, emoji))
+		return nil
+	}
+	group := reply(8, 101, reader, "/good 2")
+	group.Message.Chat = telegram.Chat{ID: -7, Type: "group"}
+	bot := reply(9, 101, reader, "/good 2")
+	bot.Message.From.IsBot = true
+	var many []string
+	for i := 1; i <= maxVoteLines+1; i++ {
+		many = append(many, fmt.Sprint(i))
+	}
+	b.pages[0] = []telegram.Update{
+		reply(1, 101, reader, "/good 1 3"),              // A, B (one line) and D
+		reply(2, 101, reader, "/bad@newsbot 3 03 3 99"), // D only: repeats, 99 out of range
+		reply(3, 101, reader, "/good 2,4"),              // not whole numbers
+		reply(4, 101, reader, "/good 2 and 4"),          // a word among numbers
+		reply(5, 101, reader, "/good -2"),               // not a whole number
+		reply(6, 101, reader, "/good 0 5"),              // no such lines
+		reply(7, 101, 6, "/good 2"),                     // someone else
+		group, bot,
+		reply(10, 101, reader, "/good "+strings.Join(many, " ")), // too many
+		reply(11, 101, reader, "/good"),                          // bare: 5 items, not counted
+		reply(12, 0, reader, "/good 2"),                          // not a reply
+		reply(13, 777, reader, "/good 2"),                        // unknown message
+		reply(14, 101, reader, "/bad 99999999999999999999999"),   // out of range
+	}
+	for range 2 { // Telegram sends the same page again: same result
+		if err := a.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		liked, disliked, err := a.Store.Feedback(ctx, 20)
+		if err != nil || fmt.Sprint(liked) != "[B A]" || fmt.Sprint(disliked) != "[D]" {
+			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
+		}
+	}
+	// Only the counted numbered replies are confirmed.
+	if fmt.Sprint(reacted) != "[1001 👌 1002 👌 1001 👌 1002 👌]" {
+		t.Fatalf("reactions %q", reacted)
+	}
+	// A later vote replaces an earlier one; a failed confirmation neither
+	// fails the poll nor loses the vote.
+	a.Feedback.React = func(context.Context, int64, string) error { return errors.New("telegram: http 502: Bad Gateway") }
+	b.pages[0] = []telegram.Update{reply(20, 101, reader, "/good 3")}
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[D B A]" || len(disliked) != 0 {
+		t.Fatalf("liked=%q disliked=%q", liked, disliked)
+	}
+}
+
+func TestCommand(t *testing.T) {
+	for _, c := range []struct {
+		text  string
+		val   int
+		lines string
+		bad   bool
+	}{
+		{"/good", 1, "[]", false},
+		{" /BAD@newsbot please", -1, "[]", false},
+		{"/good 3 7", 1, "[3 7]", false},
+		{"/bad@newsbot  5\n5 05", -1, "[5]", false},
+		{"/good 1.5", 0, "[]", true},
+		{"/good ３", 0, "[]", true}, // only ASCII digits
+		{"/good 3 #7", 0, "[]", true},
+		{"/good3", 0, "[]", false},
+		{"hello 3", 0, "[]", false},
+		{"/good 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 20 1", 1, "[1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20]", false},
+		{"/good 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21", 0, "[]", true},
+	} {
+		val, lines, err := command(c.text)
+		if val != c.val || fmt.Sprint(lines) != c.lines || (err != nil) != c.bad {
+			t.Errorf("%q: val=%d lines=%v err=%v", c.text, val, lines, err)
+		}
+	}
+}
+
+// Lines are numbered per message part; a vote picks lines of the part it
+// replies to, and a rejected part's items stay pending.
+func TestDigestNumberedParts(t *testing.T) {
+	var entries []llm.Entry
+	var items []store.Item
+	scores := map[string]int{}
+	for i := 1; i <= 8; i++ {
+		title := fmt.Sprint("T", i)
+		scores[title] = 7
+		items = append(items, item(fmt.Sprint(i), title))
+		entries = append(entries, llm.Entry{Text: fmt.Sprint("E", i, " ", strings.Repeat("x", 590)), ItemIDs: []int64{int64(i)}})
+	}
+	m := &fakeModel{scores: scores, sections: []llm.Section{{Heading: "Long", Entries: entries}}}
+	a, _ := newApp(t, m, items)
+	b := withFeedback(a)
+	ctx := context.Background()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sendID := a.Feedback.SendID
+	a.Feedback.SendID = func(ctx context.Context, s string, kb *telegram.InlineKeyboard) (int64, error) {
+		if strings.Contains(s, "E1 ") {
+			return 0, &telegram.APIError{Code: 400, Description: "Bad Request: message is too long"}
+		}
+		return sendID(ctx, s, kb)
+	}
+	if err := a.Digest(ctx, store.Daily); err == nil || len(b.sent) != 1 {
+		t.Fatalf("want one part rejected and one sent, err=%v sent=%v", err, b.sent)
+	}
+	p := b.sent[101]
+	if !strings.HasPrefix(p, "1. E") || strings.Contains(p, bullet) || len(p) > chunkLimit {
+		t.Fatalf("bad second part %q", p)
+	}
+	first, _, _ := strings.Cut(p[3:], " ")
+	b.pages[0] = []telegram.Update{reply(1, 101, reader, "/good 1")}
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if liked, _, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[T"+first[1:]+"]" {
+		t.Fatalf("line 1 of part 2 (%s): liked %q", first, liked)
+	}
+	pending, err := a.Store.PendingDigest(ctx, false, a.DigestScore, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
+	if err != nil || len(pending) == 0 || pending[0].Title != "T1" {
+		t.Fatalf("rejected part's items not pending: %v err=%v", pending, err)
+	}
+}
+
+func TestNumberLines(t *testing.T) {
+	// Line 1 is cut over parts 1 and 2; line 2 is in part 2. Part 2 starts
+	// inside line 1: only line 2 is numbered there.
+	msg := "T\n• aaaa bbbb\n• cc"
+	spans := []span{{2, 15, []int64{1, 2}}, {16, 22, []int64{3}}}
+	for _, c := range []struct {
+		p     telegram.Part
+		text  string
+		lines string
+	}{
+		{telegram.Part{Text: msg[:10], Start: 0, End: 10}, "T\n1. aaaa", "[[1 2]]"},
+		{telegram.Part{Text: msg[11:], Start: 11, End: len(msg)}, "bbbb\n1. cc", "[[3]]"},
+		{telegram.Part{Text: msg, Start: 0, End: len(msg)}, "T\n1. aaaa bbbb\n2. cc", "[[1 2] [3]]"},
+	} {
+		text, lines := numberLines(c.p, spans)
+		if text != c.text || fmt.Sprint(lines) != c.lines {
+			t.Errorf("part %d-%d: %q %v", c.p.Start, c.p.End, text, lines)
+		}
 	}
 }

@@ -1160,10 +1160,10 @@ func TestFeedbackVotes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Message 10 is a ping of item 1, message 11 a digest part with 2 and 3.
-	if err := s.RecordMessage(ctx, 10, []int64{1}, now); err != nil {
+	if err := s.RecordMessage(ctx, 10, []int64{1}, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordMessage(ctx, 11, []int64{2, 3, 3}, now); err != nil {
+	if err := s.RecordMessage(ctx, 11, []int64{2, 3, 3}, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	votes := []Vote{
@@ -1173,7 +1173,7 @@ func TestFeedbackVotes(t *testing.T) {
 		{MessageID: 99, Value: 1, At: now}, // unknown message
 	}
 	for range 2 { // applying the same votes twice changes nothing
-		if res, err := s.ApplyVotes(ctx, votes, 3); err != nil || fmt.Sprint(res) != fmt.Sprint([]VoteResult{VoteApplied, VoteApplied, VoteApplied, VoteUnknown}) {
+		if res, _, err := s.ApplyVotes(ctx, votes, 3); err != nil || fmt.Sprint(res) != fmt.Sprint([]VoteResult{VoteApplied, VoteApplied, VoteApplied, VoteUnknown}) {
 			t.Fatalf("apply: res=%v err=%v", res, err)
 		}
 		liked, disliked, err := s.Feedback(ctx, 10)
@@ -1185,20 +1185,20 @@ func TestFeedbackVotes(t *testing.T) {
 		t.Fatalf("limit not applied: %q", disliked)
 	}
 	// A vote on a message with more than maxItems items is ignored.
-	if res, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now.Add(time.Hour)}}, 1); err != nil || len(res) != 1 || res[0] != VoteTooMany {
+	if res, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now.Add(time.Hour)}}, 1); err != nil || len(res) != 1 || res[0] != VoteTooMany {
 		t.Fatalf("large message: res=%v err=%v", res, err)
 	}
 	if _, disliked, _ := s.Feedback(ctx, 10); fmt.Sprint(disliked) != "[three two]" {
 		t.Fatalf("vote on large message applied: %q", disliked)
 	}
 	// A withdrawn reaction removes the vote.
-	if _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 0, At: now}}, 3); err != nil {
+	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 0, At: now}}, 3); err != nil {
 		t.Fatal(err)
 	}
 	if liked, disliked, _ := s.Feedback(ctx, 10); len(liked) != 1 || len(disliked) != 0 {
 		t.Fatalf("withdraw: liked=%q disliked=%q", liked, disliked)
 	}
-	if _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: 2}}, 3); err == nil {
+	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: 2}}, 3); err == nil {
 		t.Fatal("bad vote accepted")
 	}
 	// Message records go after Retention, votes after FeedbackRetention.
@@ -1208,7 +1208,7 @@ func TestFeedbackVotes(t *testing.T) {
 	if liked, _, _ := s.Feedback(ctx, 10); fmt.Sprint(liked) != "[one]" {
 		t.Fatalf("vote pruned too early: %q", liked)
 	}
-	if res, _ := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: -1, At: now}}, 3); len(res) != 1 || res[0] != VoteUnknown {
+	if res, _, _ := s.ApplyVotes(ctx, []Vote{{MessageID: 10, Value: -1, At: now}}, 3); len(res) != 1 || res[0] != VoteUnknown {
 		t.Fatal("message record not pruned")
 	}
 	if _, err := s.Prune(ctx, now.Add(FeedbackRetention+time.Hour)); err != nil {
@@ -1219,26 +1219,84 @@ func TestFeedbackVotes(t *testing.T) {
 	}
 }
 
-func TestOpenAddsFeedbackTables(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := schema[:strings.Index(schema, "CREATE TABLE IF NOT EXISTS sent_messages")]
-	if _, err := db.Exec(old); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-	s, err := Open(path)
+func TestFeedbackLineVotes(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err := s.RecordMessage(context.Background(), 1, []int64{1}, time.Now()); err != nil {
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	var items []Item
+	for _, t := range []string{"one", "two", "three", "four", "five"} {
+		items = append(items, Item{Source: "a", ExtID: t, Title: t, URL: "u/" + t})
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Feedback(context.Background(), 1); err != nil {
+	// Message 20: line 1 shows items 1 and 2 (one story), line 2 item 3,
+	// line 3 item 4; message 21 is a ping without lines.
+	if err := s.RecordMessage(ctx, 20, []int64{1, 2, 3, 4}, [][]int64{{1, 2}, {3}, {4}}, now); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.RecordMessage(ctx, 21, []int64{5}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	votes := []Vote{
+		{MessageID: 20, Value: 1, At: now, Lines: []int{1, 3, 9}},             // 9: out of range
+		{MessageID: 20, Value: -1, At: now.Add(time.Minute), Lines: []int{3}}, // later vote wins
+		{MessageID: 20, Value: 1, At: now, Lines: []int{0, 4}},                // no such lines
+		{MessageID: 21, Value: 1, At: now, Lines: []int{1}},                   // the ping has no lines
+		{MessageID: 99, Value: 1, At: now, Lines: []int{1}},                   // unknown message
+	}
+	want := fmt.Sprint([]VoteResult{VoteApplied, VoteApplied, VoteNoLine, VoteNoLine, VoteUnknown})
+	for range 2 { // applying the same votes twice changes nothing
+		// maxItems 1 only limits votes on whole messages.
+		res, ignored, err := s.ApplyVotes(ctx, votes, 1)
+		if err != nil || fmt.Sprint(res) != want || ignored != 4 {
+			t.Fatalf("apply: res=%v ignored=%d err=%v", res, ignored, err)
+		}
+		liked, disliked, err := s.Feedback(ctx, 10)
+		if err != nil || fmt.Sprint(liked) != "[two one]" || fmt.Sprint(disliked) != "[four]" {
+			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
+		}
+	}
+	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 20, Value: 0, Lines: []int{1}}}, 3); err == nil {
+		t.Fatal("withdrawn line vote accepted")
+	}
+	// Lines are pruned with their messages.
+	if _, err := s.Prune(ctx, now.Add(Retention+time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sent_lines`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("sent_lines left: %d err=%v", n, err)
+	}
+}
+
+func TestOpenAddsFeedbackTables(t *testing.T) {
+	// Databases from before #82 (no feedback tables) and before #107 (no
+	// sent_lines) get the missing tables.
+	for _, upTo := range []string{"CREATE TABLE IF NOT EXISTS sent_messages", "CREATE TABLE IF NOT EXISTS sent_lines"} {
+		path := filepath.Join(t.TempDir(), "old.db")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(schema[:strings.Index(schema, upTo)]); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordMessage(context.Background(), 1, []int64{1}, [][]int64{{1}}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Feedback(context.Background(), 1); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
 	}
 }

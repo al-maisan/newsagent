@@ -181,6 +181,15 @@ func (c *Client) EditKeyboard(ctx context.Context, messageID int64, kb *InlineKe
 	return err
 }
 
+// React sets the bot's reaction on a message in the chat to emoji, which
+// must be one of the Bot API's ReactionTypeEmoji emoji; it replaces the
+// bot's earlier reaction there.
+func (c *Client) React(ctx context.Context, messageID int64, emoji string) error {
+	_, err := c.call(ctx, "setMessageReaction", map[string]any{"chat_id": c.ChatID, "message_id": messageID,
+		"reaction": []Reaction{{Type: "emoji", Emoji: emoji}}}, 1<<16)
+	return err
+}
+
 // IsQueryTooOld reports whether Telegram refused to answer a callback query
 // because its time to answer is over.
 func IsQueryTooOld(err error) bool {
