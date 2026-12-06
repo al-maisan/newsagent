@@ -206,11 +206,21 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 	if err := c.call(ctx, system, payload, scoreSchema, c.ScoreEffort, 0, &out); err != nil {
 		return nil, err
 	}
-	dup := newDupCheck(items, alreadyReported)
 	valid := make(map[int64]bool, len(items))
 	for _, it := range items {
 		valid[it.ID] = true
 	}
+	// Items flagged as steering are no duplicate anchors: a hostile item
+	// could copy a trending title and ask for the real story to be marked
+	// as its duplicate. Only an id's first entry counts, as below.
+	steering := map[int64]bool{}
+	seen := map[int64]bool{}
+	for _, s := range out.Items {
+		if valid[s.ID] && !seen[s.ID] {
+			seen[s.ID], steering[s.ID] = true, s.Steering
+		}
+	}
+	dup := newDupCheck(items, alreadyReported, steering)
 	var scores []store.Score
 	var ignored []int64
 	for _, s := range out.Items {
@@ -246,17 +256,19 @@ const (
 // dupCheck backs the model's duplicate flags with a title comparison. One
 // item's text could tell the model to mark the others as duplicates, which
 // stops their pings for good; a flag counts only if the item's title is
-// similar to an earlier item of the batch or (not for mentions) to a title
-// in already_reported. Real repeats with quite different titles may ping
-// again; the check before each ping and max_urgent_per_poll bound that.
+// similar to an earlier item of the batch not flagged as steering or (not
+// for mentions) to a title in already_reported. Real repeats with quite
+// different titles may ping again; the check before each ping and
+// max_urgent_per_poll bound that.
 type dupCheck struct {
 	items    []store.Item
+	steering map[int64]bool    // ids flagged as steering: never an anchor
 	words    []map[string]bool // title words of items, same order
 	reported []map[string]bool // title words of already_reported
 }
 
-func newDupCheck(items []store.Item, reported []string) *dupCheck {
-	d := &dupCheck{items: items}
+func newDupCheck(items []store.Item, reported []string, steering map[int64]bool) *dupCheck {
+	d := &dupCheck{items: items, steering: steering}
 	for _, it := range items {
 		d.words = append(d.words, titleWords(it.Title))
 	}
@@ -274,7 +286,7 @@ func (d *dupCheck) plausible(id int64) bool {
 			continue
 		}
 		for j := range i {
-			if (!it.Mention || d.items[j].Mention) && similar(d.words[i], d.words[j]) {
+			if !d.steering[d.items[j].ID] && (!it.Mention || d.items[j].Mention) && similar(d.words[i], d.words[j]) {
 				return true
 			}
 		}
