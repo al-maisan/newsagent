@@ -64,6 +64,15 @@ const (
 	feedbackTimeout  = time.Minute
 )
 
+// clickTimeout caps each answer to a button click and each button edit.
+// They are cosmetic (the votes are stored by then), so they stop once less
+// than clickTimeout+clickReserve of the feedback time is left: the reserve
+// is for reading, and so confirming, the next page of updates.
+const (
+	clickTimeout = 5 * time.Second
+	clickReserve = 15 * time.Second
+)
+
 // maxVoteItems is the most items a message may show for a vote on it to
 // count. A vote on a long digest part is likely about the digest as a
 // whole; counted for each item, one digest's titles (often anyone's X
@@ -117,12 +126,12 @@ func (a *App) readFeedback(ctx context.Context) error {
 		for _, r := range res {
 			counts[r]++
 		}
-		f.answerClicks(ctx, page, votes, res, &clicks)
+		a.answerClicks(ctx, page, votes, res, &clicks)
 	}
 	if counts[store.VoteApplied]+counts[store.VoteTooMany]+counts[store.VoteUnknown]+clicks.n > 0 {
 		slog.Info("feedback read", "votes", counts[store.VoteApplied], "votes_on_large_digest_parts", counts[store.VoteTooMany],
 			"votes_on_unknown_messages", counts[store.VoteUnknown], "max_items", maxVoteItems,
-			"button_clicks", clicks.n, "clicks_answered_too_late", clicks.late)
+			"button_clicks", clicks.n, "clicks_answered_too_late", clicks.late, "click_calls_skipped", clicks.skipped)
 	}
 	return nil
 }
@@ -134,16 +143,28 @@ type click struct {
 	vote    int
 }
 
-// clickStats counts button clicks, and those whose answer came after
-// Telegram's time to answer.
-type clickStats struct{ n, late int }
+// clickStats counts button clicks, those whose answer came after Telegram's
+// time to answer, and the answers and button edits skipped for lack of time.
+type clickStats struct{ n, late, skipped int }
 
 // answerClicks answers each click of a page whose votes are stored (res),
 // telling whether its vote counted, and marks the chosen button on each
-// message with a counted click (the last one counts). Failures are only
-// logged: the votes are stored, and a click Telegram sends again is applied
-// again with the same result.
-func (f *Feedback) answerClicks(ctx context.Context, page []click, votes []store.Vote, res []store.VoteResult, st *clickStats) {
+// message with a counted click (the last one counts). Failures and skipped
+// calls are only logged: the votes are stored, and a click Telegram sends
+// again is applied again with the same result.
+func (a *App) answerClicks(ctx context.Context, page []click, votes []store.Vote, res []store.VoteResult, st *clickStats) {
+	f := a.Feedback
+	// call runs fn with its own timeout, or skips it (nil error) if too
+	// little time is left.
+	call := func(fn func(context.Context) error) error {
+		if left, ok := a.timeLeft(ctx); ok && left < clickTimeout+clickReserve {
+			st.skipped++
+			return nil
+		}
+		cctx, cancel := context.WithTimeout(ctx, clickTimeout)
+		defer cancel()
+		return fn(cctx)
+	}
 	chosen := map[int64]int{} // message id -> vote of its last counted click
 	var msgs []int64
 	for _, c := range page {
@@ -157,7 +178,7 @@ func (f *Feedback) answerClicks(ctx context.Context, page []click, votes []store
 			}
 			chosen[v.MessageID] = v.Value
 		}
-		switch err := f.Answer(ctx, c.queryID, text); {
+		switch err := call(func(ctx context.Context) error { return f.Answer(ctx, c.queryID, text) }); {
 		case telegram.IsQueryTooOld(err):
 			st.late++
 		case err != nil:
@@ -165,7 +186,7 @@ func (f *Feedback) answerClicks(ctx context.Context, page []click, votes []store
 		}
 	}
 	for _, mid := range msgs {
-		if err := f.EditKeyboard(ctx, mid, voteKeyboard(chosen[mid])); err != nil {
+		if err := call(func(ctx context.Context) error { return f.EditKeyboard(ctx, mid, voteKeyboard(chosen[mid])) }); err != nil {
 			slog.Warn("feedback: mark chosen button", "message_id", mid, "err", err)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/al-maisan/newsagent/internal/store"
 	"github.com/al-maisan/newsagent/internal/telegram"
@@ -350,5 +351,47 @@ func TestFeedbackClicksUnansweredOnStoreFailure(t *testing.T) {
 	// Not stored: not answered or marked, and the click comes back.
 	if len(b.answers)+len(b.edits) != 0 || fmt.Sprint(b.offsets) != "[0]" {
 		t.Fatalf("answers %q edits %q offsets %v", b.answers, b.edits, b.offsets)
+	}
+}
+
+func TestFeedbackSlowTelegramSkipsAnswers(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10}}
+	a, _ := newApp(t, m, []store.Item{item("1", "Huge")})
+	b := withFeedback(a)
+	ctx := context.Background()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Telegram hangs on answers and edits; each hang uses up clickTimeout of
+	// the feedback time, which starts with room for one call only.
+	left := clickTimeout + clickReserve + clickTimeout - time.Second
+	a.until = func(time.Time) time.Duration { return left }
+	hang := func(ctx context.Context) error {
+		start := time.Now()
+		<-ctx.Done()
+		if d := time.Since(start); d > clickTimeout+time.Second {
+			t.Errorf("call hung for %v", d)
+		}
+		left -= clickTimeout
+		return ctx.Err()
+	}
+	f := a.Feedback
+	answer, edit := f.Answer, f.EditKeyboard
+	f.Answer = func(ctx context.Context, id, text string) error { answer(ctx, id, text); return hang(ctx) }
+	f.EditKeyboard = func(ctx context.Context, mid int64, kb *telegram.InlineKeyboard) error {
+		edit(ctx, mid, kb)
+		return hang(ctx)
+	}
+	b.pages[0] = []telegram.Update{press(1, 101, reader, dataDislike), press(2, 101, reader, dataLike)}
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The votes are stored and the page confirmed; one answer was tried, the
+	// other answer and the edit were skipped.
+	if liked, _, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[Huge]" {
+		t.Fatalf("liked=%q", liked)
+	}
+	if fmt.Sprint(b.offsets) != "[0 0 3]" || len(b.answers) != 1 || len(b.edits) != 0 {
+		t.Fatalf("offsets %v answers %q edits %q", b.offsets, b.answers, b.edits)
 	}
 }
