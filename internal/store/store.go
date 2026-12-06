@@ -57,6 +57,8 @@ type Score struct {
 	Score     int
 	Summary   string
 	Duplicate bool
+	// Steering: the item's text tries to instruct the rater; it never pings.
+	Steering bool
 }
 
 const schema = `
@@ -91,6 +93,7 @@ CREATE TABLE IF NOT EXISTS items (
 	rescored       INTEGER NOT NULL DEFAULT 0,
 	canon_url      TEXT    NOT NULL DEFAULT '',
 	dup_of         INTEGER,
+	steering       INTEGER NOT NULL DEFAULT 0,
 	UNIQUE (source, ext_id)
 );
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at);
@@ -181,6 +184,7 @@ func migrate(db *sql.DB) error {
 		{"rescored", "INTEGER NOT NULL DEFAULT 0"},
 		{"canon_url", "TEXT NOT NULL DEFAULT ''"},
 		{"dup_of", "INTEGER"},
+		{"steering", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = ?`, c.name).Scan(&n)
@@ -447,8 +451,8 @@ func (s *Store) SaveScores(ctx context.Context, attempted []int64, scores []Scor
 		}
 	}
 	for _, sc := range scores {
-		if _, err := tx.ExecContext(ctx, `UPDATE items SET score = ?, summary = ?, duplicate = ?, scored_points = points WHERE id = ?`,
-			sc.Score, sc.Summary, sc.Duplicate, sc.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE items SET score = ?, summary = ?, duplicate = ?, steering = ?, scored_points = points WHERE id = ?`,
+			sc.Score, sc.Summary, sc.Duplicate, sc.Steering, sc.ID); err != nil {
 			return err
 		}
 	}
@@ -530,9 +534,9 @@ type PingRules struct {
 }
 
 // where returns the SQL condition for items that may ping. Re-scored items
-// (see RescoreRising) never ping.
+// (see RescoreRising) and items flagged as steering never ping.
 func (r PingRules) where() (string, []any) {
-	cond := `score >= ? AND duplicate = 0 AND ping_checks < ? AND rescored = 0`
+	cond := `score >= ? AND duplicate = 0 AND steering = 0 AND ping_checks < ? AND rescored = 0`
 	args := []any{r.MinScore, MaxPingChecks}
 	if len(r.NeverPing) > 0 {
 		in := placeholders(len(r.NeverPing))

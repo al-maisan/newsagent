@@ -125,32 +125,34 @@ func TestPendingUrgentNeedsScore(t *testing.T) {
 		{Source: "x", ExtID: "low", Title: "low", URL: "https://x/low", Author: "friend", Mention: true},
 		{Source: "x", ExtID: "dup", Title: "dup", URL: "https://x/dup", Author: "friend", Mention: true},
 		{Source: "x", ExtID: "ok", Title: "ok", URL: "https://x/ok", Author: "friend", Mention: true},
+		{Source: "x", ExtID: "steer", Title: "steer", URL: "https://x/steer", Author: "friend", Mention: true},
 	}
 	if _, err := s.Insert(ctx, items, now); err != nil {
 		t.Fatal(err)
 	}
 	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 10)
-	if len(un) != 3 {
-		t.Fatalf("want 3 unscored items, got %+v", un)
+	if len(un) != 4 {
+		t.Fatalf("want 4 unscored items, got %+v", un)
 	}
 	byExt := make(map[string]int64)
 	for _, it := range un {
 		byExt[it.ExtID] = it.ID
 	}
-	if err := s.SaveScores(ctx, []int64{byExt["low"], byExt["dup"], byExt["ok"]}, []Score{
+	if err := s.SaveScores(ctx, []int64{byExt["low"], byExt["dup"], byExt["ok"], byExt["steer"]}, []Score{
 		{ID: byExt["low"], Score: 8},
 		{ID: byExt["dup"], Score: 10, Duplicate: true},
 		{ID: byExt["ok"], Score: 9},
+		{ID: byExt["steer"], Score: 10, Steering: true},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	urg, err := s.PendingUrgent(ctx, PingRules{MinScore: 9, Follows: []string{"friend"}}, now.Add(-time.Hour), 10)
 	if err != nil || len(urg) != 1 || urg[0].ExtID != "ok" {
-		t.Fatalf("want only the high-scoring non-duplicate mention, got %+v (%v)", urg, err)
+		t.Fatalf("want only the high-scoring non-duplicate, non-steering mention, got %+v (%v)", urg, err)
 	}
 	titles, err := s.UrgentTitles(ctx, PingRules{MinScore: 9, Follows: []string{"friend"}}, now.Add(-time.Hour))
 	if err != nil || len(titles) != 1 || titles[0] != "ok" {
-		t.Fatalf("want only the high-scoring non-duplicate title, got %q (%v)", titles, err)
+		t.Fatalf("want only the high-scoring non-duplicate, non-steering title, got %q (%v)", titles, err)
 	}
 }
 

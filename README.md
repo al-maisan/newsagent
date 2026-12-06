@@ -50,6 +50,7 @@ All the details (scoring, pings, digests, X, feedback, safety, reliability, cost
 
 - Links in messages always come from the fetched data, never from model output. URLs inside titles and summaries are defanged, so only the source link is clickable.
 - Feed text is untrusted: it can't make an item ping on its own (second check, mention rules, `thresholds.never_ping`).
+- An item whose text tries to steer the rating never pings, and the rest of its batch is scored again without it. Claude's duplicate flag counts only for similar titles.
 - newsagent never connects to private or internal addresses, except feeds you mark `"private": true` or give by IP address.
 - The Claude CLI runs with every tool disabled and a clean environment.
 
