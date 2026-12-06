@@ -38,17 +38,19 @@ type Client struct {
 // rejection only if the plain text was rejected too; any other failure of
 // the retry is returned as is, so the caller retries later.
 func (c *Client) Send(ctx context.Context, html string) error {
-	_, err := c.SendID(ctx, html)
+	_, err := c.SendID(ctx, html, nil)
 	return err
 }
 
 // SendID is Send that also returns the id of the message Telegram created.
-func (c *Client) SendID(ctx context.Context, html string) (int64, error) {
-	id, err := c.send(ctx, html, "HTML")
+// A non-nil kb is attached to the message, also when it is resent as plain
+// text.
+func (c *Client) SendID(ctx context.Context, html string, kb *InlineKeyboard) (int64, error) {
+	id, err := c.send(ctx, html, "HTML", kb)
 	if !IsRejected(err) {
 		return id, err
 	}
-	id, perr := c.send(ctx, PlainText(html), "")
+	id, perr := c.send(ctx, PlainText(html), "", kb)
 	if perr != nil {
 		if IsRejected(perr) {
 			return 0, err
@@ -65,8 +67,8 @@ const maxRetryAfter = 60 * time.Second
 
 // send posts once and, if Telegram rate-limits it (429 with retry_after),
 // waits as asked and posts once more.
-func (c *Client) send(ctx context.Context, text, parseMode string) (int64, error) {
-	id, err := c.post(ctx, text, parseMode)
+func (c *Client) send(ctx context.Context, text, parseMode string, kb *InlineKeyboard) (int64, error) {
+	id, err := c.post(ctx, text, parseMode, kb)
 	var e *APIError
 	if !errors.As(err, &e) || e.Code != http.StatusTooManyRequests || e.RetryAfter <= 0 {
 		return id, err
@@ -82,10 +84,10 @@ func (c *Client) send(ctx context.Context, text, parseMode string) (int64, error
 		return 0, err
 	case <-t.C:
 	}
-	return c.post(ctx, text, parseMode)
+	return c.post(ctx, text, parseMode, kb)
 }
 
-func (c *Client) post(ctx context.Context, text, parseMode string) (int64, error) {
+func (c *Client) post(ctx context.Context, text, parseMode string, kb *InlineKeyboard) (int64, error) {
 	msg := map[string]any{
 		"chat_id":              c.ChatID,
 		"text":                 text,
@@ -93,6 +95,9 @@ func (c *Client) post(ctx context.Context, text, parseMode string) (int64, error
 	}
 	if parseMode != "" {
 		msg["parse_mode"] = parseMode
+	}
+	if kb != nil {
+		msg["reply_markup"] = kb
 	}
 	res, err := c.call(ctx, "sendMessage", msg, 1<<20)
 	if err != nil {
@@ -146,12 +151,68 @@ func (c *Client) call(ctx context.Context, method string, body any, maxBytes int
 	return r.Result, nil
 }
 
-// Update is the part of a Bot API update newsagent reads: a message, or a
-// change of the reactions a user set on a message.
+// InlineKeyboard is a reply_markup of buttons under a message (Bot API
+// InlineKeyboardMarkup). A click on a button sends its Data back as a
+// callback query.
+type InlineKeyboard struct {
+	Rows [][]Button `json:"inline_keyboard"`
+}
+
+// Button is an inline keyboard button; Data must be 1-64 bytes.
+type Button struct {
+	Text string `json:"text"`
+	Data string `json:"callback_data"`
+}
+
+// AnswerCallback answers a callback query, which ends the progress shown on
+// the clicked button; text, if set, is shown to the user (0-200 characters).
+func (c *Client) AnswerCallback(ctx context.Context, queryID, text string) error {
+	_, err := c.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": queryID, "text": text}, 1<<16)
+	return err
+}
+
+// EditKeyboard replaces the inline keyboard of a message in the chat. Setting
+// the keyboard the message already has is not an error.
+func (c *Client) EditKeyboard(ctx context.Context, messageID int64, kb *InlineKeyboard) error {
+	_, err := c.call(ctx, "editMessageReplyMarkup", map[string]any{"chat_id": c.ChatID, "message_id": messageID, "reply_markup": kb}, 1<<20)
+	if isAPIError(err, http.StatusBadRequest, "message is not modified") {
+		return nil
+	}
+	return err
+}
+
+// IsQueryTooOld reports whether Telegram refused to answer a callback query
+// because its time to answer is over.
+func IsQueryTooOld(err error) bool {
+	return isAPIError(err, http.StatusBadRequest, "query is too old")
+}
+
+// isAPIError reports whether err is a Bot API error with this HTTP code whose
+// description contains desc (case-insensitive).
+func isAPIError(err error, code int, desc string) bool {
+	var e *APIError
+	return errors.As(err, &e) && e.Code == code && strings.Contains(strings.ToLower(e.Description), desc)
+}
+
+// Update is the part of a Bot API update newsagent reads: a message, a
+// change of the reactions a user set on a message, or a click on an inline
+// keyboard button.
 type Update struct {
 	UpdateID        int64            `json:"update_id"`
 	Message         *Message         `json:"message"`
 	MessageReaction *MessageReaction `json:"message_reaction"`
+	CallbackQuery   *CallbackQuery   `json:"callback_query"`
+}
+
+// CallbackQuery is a click on an inline keyboard button. Message is the
+// message with the button (only its id and chat are read; date 0 means it is
+// no longer accessible); it is missing if Telegram identifies the message by
+// inline_message_id instead.
+type CallbackQuery struct {
+	ID      string   `json:"id"`
+	From    *User    `json:"from"`
+	Message *Message `json:"message"`
+	Data    string   `json:"data"`
 }
 
 // Message is an incoming message.
@@ -198,16 +259,16 @@ type Chat struct {
 // UpdatesLimit is how many updates Updates asks for at once.
 const UpdatesLimit = 20
 
-// Updates fetches pending messages and reactions with getUpdates, without
-// waiting for new ones. offset > 0 confirms every update before it, so
-// Telegram drops them; offset 0 returns the earliest unconfirmed updates.
+// Updates fetches pending messages, reactions and button clicks with
+// getUpdates, without waiting for new ones. offset > 0 confirms every update
+// before it, so Telegram drops them; offset 0 returns the earliest unconfirmed updates.
 // Only one program may read a bot's updates: never call this with a bot
 // token another program reads updates for.
 func (c *Client) Updates(ctx context.Context, offset int64) ([]Update, error) {
 	req := map[string]any{
 		"limit":           UpdatesLimit,
 		"timeout":         0,
-		"allowed_updates": []string{"message", "message_reaction"},
+		"allowed_updates": []string{"message", "message_reaction", "callback_query"},
 	}
 	if offset > 0 {
 		req["offset"] = offset
@@ -242,13 +303,8 @@ var rejections = []string{"can't parse entities", "message is too long", "messag
 // IsRejected reports whether Telegram refused the message because of its
 // content, so sending the same message again can never succeed.
 func IsRejected(err error) bool {
-	var e *APIError
-	if !errors.As(err, &e) || e.Code != http.StatusBadRequest {
-		return false
-	}
-	d := strings.ToLower(e.Description)
 	for _, r := range rejections {
-		if strings.Contains(d, r) {
+		if isAPIError(err, http.StatusBadRequest, r) {
 			return true
 		}
 	}

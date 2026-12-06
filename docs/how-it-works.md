@@ -85,10 +85,11 @@ Twice a day, the items scoring 6 or higher are grouped into short themed section
 
 ## Feedback
 
-Optional, off by default. React with 👍 or 👎 to a ping, or reply to it with `/good` or `/bad`.
+Optional, off by default. Tap the 👍 or 👎 button under a ping, react to it with 👍 or 👎, or reply to it with `/good` or `/bad`.
 
 - The scoring prompt then gets the titles of the last 20 items you liked and the last 20 you disliked, as a hint to your taste.
-- Votes also count on digest messages that show at most 3 items (for every item in them). Votes on larger digest messages are ignored, since they are likely about the whole digest.
+- Votes also count on digest messages that show at most 3 items (for every item in them); these get the buttons too. Votes on larger digest messages are ignored, since they are likely about the whole digest. Alarms get no buttons.
+- Taps are read at the next poll (up to 15 min later): then the chosen button gets a ✓. Until then Telegram shows a progress indicator on the button, until it gives up waiting.
 - Needs `telegram.feedback: true` and a bot token that **only newsagent uses** (see [setup](setup.md#feedback-optional)).
 
 ## Alarms

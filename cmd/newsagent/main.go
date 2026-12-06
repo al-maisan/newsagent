@@ -119,7 +119,7 @@ func run() error {
 	}
 	if cfg.Telegram.Feedback {
 		chat, _ := cfg.FeedbackChatID() // validated in config.Load
-		a.Feedback = &app.Feedback{ChatID: chat, SendID: tg.SendID, Updates: tg.Updates}
+		a.Feedback = &app.Feedback{ChatID: chat, SendID: tg.SendID, Updates: tg.Updates, Answer: tg.AnswerCallback, EditKeyboard: tg.EditKeyboard}
 		a.Model.(*llm.Claude).Feedback = func(ctx context.Context) ([]string, []string, error) {
 			return st.Feedback(ctx, llm.MaxFeedbackTitles)
 		}
