@@ -459,7 +459,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 			continue
 		}
 		q.pings--
-		err = a.sendItems(ctx, a.renderUrgent(it), []int64{it.ID}, nil, 0)
+		_, err = a.sendItems(ctx, a.renderUrgent(it), store.Sent{Items: []int64{it.ID}})
 		rejected := telegram.IsRejected(err)
 		if err != nil && !rejected {
 			return true, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
@@ -599,22 +599,27 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 		return fmt.Errorf("digest: model output references none of the %d items", len(items))
 	}
 	var errs []error
+	// With Feedback, msg's lines are numbered already, so the parts are
+	// split from the numbered text and never exceed chunkLimit.
 	parts := telegram.SplitParts(msg, chunkLimit)
 	sent := make([]bool, len(parts))
+	var digest int64 // the first sent message's id: groups the digest's messages
 	for i, part := range parts {
-		text, lines := part.Text, [][]int64(nil)
-		if a.Feedback != nil {
-			text, lines = numberLines(part, spans)
-		}
-		if err := a.sendItems(ctx, text, partIDs(spans, part), lines, len(parts)); err != nil {
+		before, lines := partLines(spans, part)
+		m := store.Sent{Items: partIDs(spans, part), Lines: lines, LinesBefore: before, Parts: len(parts), Digest: digest}
+		mid, err := a.sendItems(ctx, part.Text, m)
+		if err != nil {
 			if !telegram.IsRejected(err) {
 				return errors.Join(append(errs, fmt.Errorf("send digest: %w", err))...)
 			}
-			slog.Error("digest part rejected, skipped", "part", i, "bytes", len(text), "err", err)
+			slog.Error("digest part rejected, skipped", "part", i, "bytes", len(part.Text), "err", err)
 			errs = append(errs, fmt.Errorf("digest part %d rejected: %w", i, err))
 			continue
 		}
 		sent[i] = true
+		if digest == 0 {
+			digest = mid
+		}
 	}
 	if len(errs) > 0 {
 		ids = delivered(ids, spans, parts, sent)
@@ -674,31 +679,25 @@ func partIDs(spans []span, p telegram.Part) []int64 {
 	return ids
 }
 
-// bullet starts each item line of a digest.
+// bullet starts each item line of a digest without Feedback; with it, the
+// lines are numbered instead ("1. ", "2. ", …), straight through the whole
+// digest, so the reader can vote on single lines.
 const bullet = "• "
 
-// numberLines numbers the lines that start in part p, from 1, in place of
-// their bullet, so the reader can vote on single lines; it returns the
-// numbered text and the items of each numbered line, in order. p's offsets
-// still refer to the unnumbered message, as partIDs and delivered expect.
-// "99. " is no longer than the bullet; larger numbers add a byte each, and
-// a part (at most chunkLimit bytes, at least 24 per line) has too few lines
-// for that to reach telegram.MaxLen.
-func numberLines(p telegram.Part, spans []span) (string, [][]int64) {
-	var b strings.Builder
-	var lines [][]int64
-	last := 0
+// partLines returns the items of each line that starts in part p, in order,
+// and how many lines start in earlier parts: the line numbers of p are
+// before+1 to before+len(lines). A line cut over several parts belongs to
+// the part it starts in, where its number is.
+func partLines(spans []span, p telegram.Part) (before int, lines [][]int64) {
 	for _, s := range spans {
-		off := s.start - p.Start
-		if off < 0 || s.start >= p.End || !strings.HasPrefix(p.Text[off:], bullet) {
-			continue
+		switch {
+		case s.start < p.Start:
+			before++
+		case s.start < p.End:
+			lines = append(lines, s.ids)
 		}
-		lines = append(lines, s.ids)
-		b.WriteString(p.Text[last:off] + strconv.Itoa(len(lines)) + ". ")
-		last = off + len(bullet)
 	}
-	b.WriteString(p.Text[last:])
-	return b.String(), lines
+	return before, lines
 }
 
 // delivered keeps the ids shown by at least one line whose parts were all
@@ -797,7 +796,8 @@ func (a *App) renderUrgent(it store.Item) string {
 }
 
 // renderDigest returns the message, the ids of the items it shows and where
-// each item line is in the message.
+// each item line is in the message. With Feedback, each line starts with
+// its number instead of the bullet.
 func (a *App) renderDigest(title string, sections []llm.Section, items []store.Item, now time.Time) (string, []int64, []span) {
 	byID := make(map[int64]store.Item, len(items))
 	for _, it := range items {
@@ -820,6 +820,11 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 		b.WriteString("\n<b>" + plain(clip(strings.TrimSpace(heading), 60)) + "</b>\n")
 		for _, l := range lines {
 			start := b.Len()
+			if a.Feedback != nil {
+				b.WriteString(strconv.Itoa(len(spans)+1) + ". ")
+			} else {
+				b.WriteString(bullet)
+			}
 			b.WriteString(l.text)
 			spans = append(spans, span{start, b.Len(), l.ids})
 			b.WriteString("\n")
@@ -848,7 +853,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 					ids = append(ids, id)
 				}
 			}
-			lines = append(lines, line{bullet + plain(clip(text, maxEntryRunes)) + " " + strings.Join(refs, " "), shown})
+			lines = append(lines, line{plain(clip(text, maxEntryRunes)) + " " + strings.Join(refs, " "), shown})
 		}
 		block(s.Heading, lines)
 	}
@@ -856,7 +861,7 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 	var missed []line
 	for _, it := range items {
 		if it.Priority == store.PriorityDigest && !used[it.ID] {
-			missed = append(missed, line{bullet + plain(clip(it.Title, 200)) + " " + a.links(it), []int64{it.ID}})
+			missed = append(missed, line{plain(clip(it.Title, 200)) + " " + a.links(it), []int64{it.ID}})
 			ids = append(ids, it.ID)
 		}
 	}

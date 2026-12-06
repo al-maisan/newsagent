@@ -19,10 +19,11 @@ import (
 // click on the message's 👍 or 👎 button, a 👍 or 👎 reaction, or a reply
 // "/good" or "/bad". A vote on a digest message counts for every item in it,
 // but only if it shows at most maxVoteItems; only such messages get buttons.
-// Digest lines are numbered, and a reply "/good 3 7" or "/bad 5" votes on
-// those lines of the message only, whatever its size. Sent without replying,
-// it votes on the lines of the latest digest sent before it, if that digest
-// went out in one message.
+// Digest lines are numbered straight through all messages of a digest, and
+// a reply "/good 3 7" or "/bad 5" to any of them votes on those lines of the
+// digest, whatever its size. Sent without replying, it votes on the lines
+// of the latest digest sent before it (if that was sent by an older version,
+// which numbered each message from 1: only if it went out in one message).
 //
 // Only one program may read a bot's updates (getUpdates), so Feedback must
 // only be set for a bot token that no other program uses.
@@ -325,32 +326,37 @@ func thumbs(rs []telegram.Reaction) int {
 	return map[int]int{1: 1, 2: -1}[v]
 }
 
-// sendItems sends a message that shows items, with lines[i] the items of
-// its line numbered i+1; parts is 0 for a ping, else the number of messages
-// of the digest it is part of. With Feedback set, it adds the vote buttons
-// if the message shows at most maxVoteItems items, and records the message's
-// id, lines and parts, so a vote on it can be attributed; a failure to
-// record is only logged, since the message went out.
-func (a *App) sendItems(ctx context.Context, html string, ids []int64, lines [][]int64, parts int) error {
+// sendItems sends a message that shows the items of m (see store.Sent; its
+// MessageID is set here, and a digest's first message, m.Digest 0, gets its
+// own id as digest id) and returns its id (0 if unknown or without
+// Feedback). With Feedback set, it adds the vote buttons if the message
+// shows at most maxVoteItems items, and records the message, so a vote on
+// it can be attributed; a failure to record is only logged, since the
+// message went out.
+func (a *App) sendItems(ctx context.Context, html string, m store.Sent) (int64, error) {
 	if a.Feedback == nil {
-		return a.Send(ctx, html)
+		return 0, a.Send(ctx, html)
 	}
 	var kb *telegram.InlineKeyboard
-	if n := len(distinct(ids)); n > 0 && n <= maxVoteItems {
+	if n := len(distinct(m.Items)); n > 0 && n <= maxVoteItems {
 		kb = voteKeyboard(0)
 	}
 	mid, err := a.Feedback.SendID(ctx, html, kb)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if mid != 0 && len(ids) > 0 {
+	if mid != 0 && len(m.Items) > 0 {
+		m.MessageID = mid
+		if m.Parts > 0 && m.Digest == 0 {
+			m.Digest = mid
+		}
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
 		defer cancel()
-		if err := a.Store.RecordMessage(rctx, mid, ids, lines, parts, a.Now()); err != nil {
+		if err := a.Store.RecordMessage(rctx, m, a.Now()); err != nil {
 			slog.Warn("feedback: record message", "message_id", mid, "err", err)
 		}
 	}
-	return nil
+	return mid, nil
 }
 
 // distinct returns ids without repeats, in order.

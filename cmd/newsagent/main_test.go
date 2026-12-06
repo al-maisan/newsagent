@@ -62,7 +62,7 @@ func TestFeedbackOn(t *testing.T) {
 	if _, err := st.Insert(context.Background(), []store.Item{{Source: "hn", ExtID: "1", Title: "Huge", URL: "https://e.com/1"}}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.RecordMessage(context.Background(), 10, []int64{1}, nil, 0, now); err != nil {
+	if err := st.RecordMessage(context.Background(), store.Sent{MessageID: 10, Items: []int64{1}}, now); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
