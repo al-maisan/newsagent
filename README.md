@@ -42,7 +42,7 @@ hourly         newsagent hourly   the same, only what's new (optional)
 3. **Ping:** before a ping, a second short Claude call looks at the item alone. It pings only if the item must interrupt you now and its text doesn't try to steer the rating.
 4. **Digest:** Claude groups the notable items into themed sections and leaves out stories that already went out.
 
-You can tune the scoring with example scores (`llm.examples`), a per-source nudge (`thresholds.bias`), a keyword filter (`filter.drop`) and, optionally, your 👍/👎 votes in Telegram (buttons under each ping, or replies like `/good 3 7` or `/good 3, 7` to vote on single digest lines).
+You can tune the scoring with example scores (`llm.examples`), a per-source nudge (`thresholds.bias`), a keyword filter (`filter.drop`) and, optionally, your 👍/👎 votes in Telegram (buttons under each ping, or messages like `/good 3 7` or `/good 3, 7` to vote on single digest lines; reply to the digest message to be sure the vote counts).
 
 All the details (scoring, pings, digests, X, feedback, safety, reliability, costs): [docs/how-it-works.md](docs/how-it-works.md).
 

@@ -20,7 +20,9 @@ import (
 // "/good" or "/bad". A vote on a digest message counts for every item in it,
 // but only if it shows at most maxVoteItems; only such messages get buttons.
 // Digest lines are numbered, and a reply "/good 3 7" or "/bad 5" votes on
-// those lines of the message only, whatever its size.
+// those lines of the message only, whatever its size. Sent without replying,
+// it votes on the lines of the latest digest sent before it, if that digest
+// went out in one message.
 //
 // Only one program may read a bot's updates (getUpdates), so Feedback must
 // only be set for a bot token that no other program uses.
@@ -40,7 +42,7 @@ type Feedback struct {
 	// telegram.Client.EditKeyboard).
 	EditKeyboard func(ctx context.Context, messageID int64, kb *telegram.InlineKeyboard) error
 	// React sets a reaction on a message (see telegram.Client.React); it
-	// confirms counted numbered replies. Optional.
+	// confirms counted numbered votes. Optional.
 	React func(ctx context.Context, messageID int64, emoji string) error
 }
 
@@ -92,7 +94,7 @@ const maxVoteItems = 3
 // maxVoteLines is the most line numbers one reply may vote on.
 const maxVoteLines = 20
 
-// countedReaction is set on a numbered reply whose vote counted.
+// countedReaction is set on a numbered vote that counted.
 const countedReaction = "👌"
 
 // readFeedback applies the reader's new votes. Each page of updates is
@@ -155,6 +157,7 @@ func (a *App) readFeedback(ctx context.Context) error {
 		slog.Info("feedback read", "votes", counts[store.VoteApplied], "votes_on_large_digest_parts", counts[store.VoteTooMany],
 			"votes_on_unknown_messages", counts[store.VoteUnknown], "max_items", maxVoteItems,
 			"line_votes_without_valid_line", counts[store.VoteNoLine], "line_numbers_out_of_range", ignored,
+			"line_votes_without_digest", counts[store.VoteNoDigest], "line_votes_on_split_digests", counts[store.VoteSplitDigest],
 			"invalid_line_votes", invalid, "button_clicks", clicks.n, "clicks_answered_too_late", clicks.late,
 			"click_calls_skipped", clicks.skipped)
 	}
@@ -230,10 +233,11 @@ func (a *App) answerClicks(ctx context.Context, page []click, votes []store.Vote
 }
 
 // vote returns the reader's vote in u, if any, and an error for a reader's
-// numbered reply that is malformed (ignored). Only the reader's own
-// messages, reactions and button clicks in their private chat count; message
-// text and button data are untrusted and only matched against the known
-// commands and data. A click has no time of its own: it counts as now.
+// numbered reply or vote that is malformed (ignored). A numbered vote that
+// is not a reply is on the latest digest sent before the message's date;
+// any other vote must be a reply. Only the reader's own messages, reactions
+// and button clicks in their private chat count; message text and button
+// data are untrusted and only matched against the known commands and data. A click has no time of its own: it counts as now.
 func (f *Feedback) vote(u telegram.Update, now time.Time) (store.Vote, bool, error) {
 	if q := u.CallbackQuery; q != nil {
 		m := q.Message
@@ -247,14 +251,20 @@ func (f *Feedback) vote(u telegram.Update, now time.Time) (store.Vote, bool, err
 		return store.Vote{MessageID: m.MessageID, Value: val, At: now}, true, nil
 	}
 	if m := u.Message; m != nil {
-		if m.Chat.Type != "private" || m.Chat.ID != f.ChatID || m.From == nil || m.From.ID != f.ChatID || m.From.IsBot || m.ReplyTo == nil {
+		if m.Chat.Type != "private" || m.Chat.ID != f.ChatID || m.From == nil || m.From.ID != f.ChatID || m.From.IsBot {
 			return store.Vote{}, false, nil
 		}
 		val, lines, err := command(m.Text)
 		if val == 0 || err != nil {
 			return store.Vote{}, false, err
 		}
-		return store.Vote{MessageID: m.ReplyTo.MessageID, Value: val, At: time.Unix(m.Date, 0), Lines: lines}, true, nil
+		v := store.Vote{Value: val, At: time.Unix(m.Date, 0), Lines: lines}
+		if m.ReplyTo != nil {
+			v.MessageID = m.ReplyTo.MessageID
+		} else if v.Latest = len(lines) > 0; !v.Latest {
+			return store.Vote{}, false, nil
+		}
+		return v, true, nil
 	}
 	if r := u.MessageReaction; r != nil {
 		if r.Chat.Type != "private" || r.Chat.ID != f.ChatID || r.User == nil || r.User.ID != f.ChatID || r.User.IsBot {
@@ -320,11 +330,12 @@ func thumbs(rs []telegram.Reaction) int {
 }
 
 // sendItems sends a message that shows items, with lines[i] the items of
-// its line numbered i+1. With Feedback set, it adds the vote buttons if the
-// message shows at most maxVoteItems items, and records the message's id and
-// lines, so a vote on it can be attributed; a failure to record is only
-// logged, since the message went out.
-func (a *App) sendItems(ctx context.Context, html string, ids []int64, lines [][]int64) error {
+// its line numbered i+1; parts is 0 for a ping, else the number of messages
+// of the digest it is part of. With Feedback set, it adds the vote buttons
+// if the message shows at most maxVoteItems items, and records the message's
+// id, lines and parts, so a vote on it can be attributed; a failure to
+// record is only logged, since the message went out.
+func (a *App) sendItems(ctx context.Context, html string, ids []int64, lines [][]int64, parts int) error {
 	if a.Feedback == nil {
 		return a.Send(ctx, html)
 	}
@@ -339,7 +350,7 @@ func (a *App) sendItems(ctx context.Context, html string, ids []int64, lines [][
 	if mid != 0 && len(ids) > 0 {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
 		defer cancel()
-		if err := a.Store.RecordMessage(rctx, mid, ids, lines, a.Now()); err != nil {
+		if err := a.Store.RecordMessage(rctx, mid, ids, lines, parts, a.Now()); err != nil {
 			slog.Warn("feedback: record message", "message_id", mid, "err", err)
 		}
 	}

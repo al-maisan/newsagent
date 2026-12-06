@@ -96,7 +96,7 @@ Optional, off by default. Tap the 👍 or 👎 button under a ping, react to it 
 
 - The scoring prompt then gets the titles of the last 20 items you liked and the last 20 you disliked, as a hint to your taste.
 - Votes also count on digest messages that show at most 3 items (for every item in them); these get the buttons too. Votes on larger digest messages are ignored, since they are likely about the whole digest. Alarms get no buttons.
-- Digest lines are numbered (`1.`, `2.`, … in each message). Reply to a digest message with `/good 3 7` (or `/good 3, 7`) or `/bad 5` to vote on those lines only, in a digest message of any size; a line with several links votes for all of them. A counted reply gets a 👌 reaction at the next poll.
+- Digest lines are numbered (`1.`, `2.`, … in each message). Reply to a digest message with `/good 3 7` (or `/good 3, 7`) or `/bad 5` to vote on those lines only, in a digest message of any size; a line with several links votes for all of them. Sent without replying, `/good 3 7` votes on the latest digest (daily or hourly, not a ping) sent in the 24 hours before your message, unless that digest went out in several messages (then the numbers are ambiguous and the vote is ignored). Replying is the reliable way: long digests (most daily ones) are split into several messages. A counted numbered vote gets a 👌 reaction at the next poll.
 - Taps are read at the next poll (up to 15 min later): then the chosen button gets a ✓. Until then Telegram shows a progress indicator on the button, until it gives up waiting.
 - Needs `telegram.feedback: true` and a bot token that **only newsagent uses** (see [setup](setup.md#feedback-optional)).
 
