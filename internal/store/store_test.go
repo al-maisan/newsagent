@@ -1160,10 +1160,10 @@ func TestFeedbackVotes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Message 10 is a ping of item 1, message 11 a digest part with 2 and 3.
-	if err := s.RecordMessage(ctx, 10, []int64{1}, nil, now); err != nil {
+	if err := s.RecordMessage(ctx, 10, []int64{1}, nil, 0, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordMessage(ctx, 11, []int64{2, 3, 3}, nil, now); err != nil {
+	if err := s.RecordMessage(ctx, 11, []int64{2, 3, 3}, nil, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	votes := []Vote{
@@ -1236,10 +1236,10 @@ func TestFeedbackLineVotes(t *testing.T) {
 	}
 	// Message 20: line 1 shows items 1 and 2 (one story), line 2 item 3,
 	// line 3 item 4; message 21 is a ping without lines.
-	if err := s.RecordMessage(ctx, 20, []int64{1, 2, 3, 4}, [][]int64{{1, 2}, {3}, {4}}, now); err != nil {
+	if err := s.RecordMessage(ctx, 20, []int64{1, 2, 3, 4}, [][]int64{{1, 2}, {3}, {4}}, 1, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordMessage(ctx, 21, []int64{5}, nil, now); err != nil {
+	if err := s.RecordMessage(ctx, 21, []int64{5}, nil, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	votes := []Vote{
@@ -1291,12 +1291,95 @@ func TestOpenAddsFeedbackTables(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.RecordMessage(context.Background(), 1, []int64{1}, [][]int64{{1}}, time.Now()); err != nil {
+		if err := s.RecordMessage(context.Background(), 1, []int64{1}, [][]int64{{1}}, 1, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := s.Feedback(context.Background(), 1); err != nil {
 			t.Fatal(err)
 		}
 		s.Close()
+	}
+}
+
+func TestApplyVotesLatestDigest(t *testing.T) {
+	// A database from before #109: sent_messages without parts, with a
+	// message recorded then (a ping or a digest part: unknown).
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(schema, "\tparts      INTEGER,\n", "", 1)
+	if old == schema {
+		t.Fatal("parts column not found in schema")
+	}
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sent_messages (message_id, item_id, sent_at) VALUES (5, 1, ?)`, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	var items []Item
+	for _, t := range []string{"one", "two", "three", "four", "five", "six"} {
+		items = append(items, Item{Source: "a", ExtID: t, Title: t, URL: "u/" + t})
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	at := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
+	for _, r := range []struct {
+		mid   int64
+		ids   []int64
+		parts int
+		at    time.Time
+	}{
+		{10, []int64{1, 2}, 1, at(10)}, // digest of one message
+		{11, []int64{3}, 0, at(20)},    // ping
+		{12, []int64{4}, 2, at(30)},    // digest of two messages
+		{13, []int64{5}, 2, at(30)},
+		{14, []int64{6}, 1, at(40)}, // digest of one message
+	} {
+		var lines [][]int64
+		for _, id := range r.ids {
+			lines = append(lines, []int64{id})
+		}
+		if err := s.RecordMessage(ctx, r.mid, r.ids, lines, r.parts, r.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RecordMessage(ctx, 15, []int64{1}, nil, -1, at(50)); err == nil {
+		t.Fatal("negative parts accepted")
+	}
+	votes := []Vote{
+		{Value: 1, At: at(5), Lines: []int{1}, Latest: true},                 // latest: the old message
+		{Value: 1, At: at(25), Lines: []int{2}, Latest: true},                // 10 (the ping is skipped): two
+		{MessageID: 11, Value: 1, At: at(26), Lines: []int{1}, Latest: true}, // MessageID ignored: 10, one
+		{Value: -1, At: at(35), Lines: []int{1}, Latest: true},               // split digest
+		{Value: -1, At: at(39), Lines: []int{3}, Latest: true},               // still split: no line 3 checked
+		{Value: -1, At: at(40), Lines: []int{1, 2}, Latest: true},            // 14, sent the same second: six; 2 out of range
+		{Value: 1, At: now.Add(-time.Minute), Lines: []int{1}, Latest: true}, // nothing before
+		{MessageID: 10, Value: -1, At: at(45), Lines: []int{1}},              // replies unchanged: one
+	}
+	want := fmt.Sprint([]VoteResult{VoteNoDigest, VoteApplied, VoteApplied, VoteSplitDigest, VoteSplitDigest, VoteApplied, VoteNoDigest, VoteApplied})
+	for range 2 { // applying the same votes twice changes nothing
+		res, ignored, err := s.ApplyVotes(ctx, votes, 3)
+		if err != nil || fmt.Sprint(res) != want || ignored != 1 {
+			t.Fatalf("apply: res=%v ignored=%d err=%v", res, ignored, err)
+		}
+		liked, disliked, err := s.Feedback(ctx, 10)
+		if err != nil || fmt.Sprint(liked) != "[two]" || fmt.Sprint(disliked) != "[one six]" {
+			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
+		}
+	}
+	if _, _, err := s.ApplyVotes(ctx, []Vote{{Value: 1, At: at(45), Latest: true}}, 3); err == nil {
+		t.Fatal("latest-digest vote without lines accepted")
 	}
 }

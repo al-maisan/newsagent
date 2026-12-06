@@ -463,7 +463,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 			continue
 		}
 		q.pings--
-		err = a.sendItems(ctx, a.renderUrgent(it), []int64{it.ID}, nil)
+		err = a.sendItems(ctx, a.renderUrgent(it), []int64{it.ID}, nil, 0)
 		rejected := telegram.IsRejected(err)
 		if err != nil && !rejected {
 			return true, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
@@ -610,7 +610,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 		if a.Feedback != nil {
 			text, lines = numberLines(part, spans)
 		}
-		if err := a.sendItems(ctx, text, partIDs(spans, part), lines); err != nil {
+		if err := a.sendItems(ctx, text, partIDs(spans, part), lines, len(parts)); err != nil {
 			if !telegram.IsRejected(err) {
 				return errors.Join(append(errs, fmt.Errorf("send digest: %w", err))...)
 			}

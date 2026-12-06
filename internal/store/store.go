@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS sent_messages (
 	message_id INTEGER NOT NULL,
 	item_id    INTEGER NOT NULL,
 	sent_at    INTEGER NOT NULL,
+	parts      INTEGER,
 	PRIMARY KEY (message_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS sent_messages_sent ON sent_messages (sent_at);
@@ -163,6 +164,7 @@ func Open(path string) (*Store, error) {
 }
 
 // migrate adds columns that databases created by older versions lack.
+// Messages recorded before sent_messages had parts keep it NULL (unknown).
 // The check and the ALTERs run in one write transaction (BEGIN IMMEDIATE),
 // so units that start at the same time upgrade the database only once.
 // A new canon_url column is filled in for the stored items; they are not
@@ -177,27 +179,28 @@ func migrate(db *sql.DB) error {
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return err
 	}
-	for _, c := range []struct{ name, def string }{
-		{"priority", "TEXT NOT NULL DEFAULT ''"},
-		{"mention", "INTEGER NOT NULL DEFAULT 0"},
-		{"hourly_sent_at", "INTEGER"},
-		{"score_retries", "INTEGER NOT NULL DEFAULT 0"},
-		{"urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
-		{"ping_checks", "INTEGER NOT NULL DEFAULT 0"},
-		{"original_published_at", "INTEGER NOT NULL DEFAULT 0"},
-		{"points", "INTEGER"},
-		{"comments", "INTEGER"},
-		{"reposts", "INTEGER"},
-		{"scored_points", "INTEGER"},
-		{"rescored", "INTEGER NOT NULL DEFAULT 0"},
-		{"canon_url", "TEXT NOT NULL DEFAULT ''"},
-		{"dup_of", "INTEGER"},
-		{"steering", "INTEGER NOT NULL DEFAULT 0"},
+	for _, c := range []struct{ table, name, def string }{
+		{"items", "priority", "TEXT NOT NULL DEFAULT ''"},
+		{"items", "mention", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "hourly_sent_at", "INTEGER"},
+		{"items", "score_retries", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "ping_checks", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "original_published_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "points", "INTEGER"},
+		{"items", "comments", "INTEGER"},
+		{"items", "reposts", "INTEGER"},
+		{"items", "scored_points", "INTEGER"},
+		{"items", "rescored", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "canon_url", "TEXT NOT NULL DEFAULT ''"},
+		{"items", "dup_of", "INTEGER"},
+		{"items", "steering", "INTEGER NOT NULL DEFAULT 0"},
+		{"sent_messages", "parts", "INTEGER"},
 	} {
 		var n int
-		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = ?`, c.name).Scan(&n)
+		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.name).Scan(&n)
 		if err == nil && n == 0 {
-			_, err = conn.ExecContext(ctx, `ALTER TABLE items ADD COLUMN `+c.name+` `+c.def)
+			_, err = conn.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.name+` `+c.def)
 			if err == nil && c.name == "canon_url" {
 				err = backfillCanon(ctx, conn)
 			}
@@ -752,16 +755,21 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
 
 // RecordMessage remembers which items a sent Telegram message shows, and
 // the items of each of its numbered lines (lines[0] is line 1), so the
-// reader's vote on it, or on its lines, can be attributed.
-func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []int64, lines [][]int64, now time.Time) error {
+// reader's vote on it, or on its lines, can be attributed. parts is 0 for a
+// ping, else the number of message parts of the digest the message is a
+// part of.
+func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []int64, lines [][]int64, parts int, now time.Time) error {
+	if parts < 0 {
+		return fmt.Errorf("record message: bad parts %d", parts)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	for _, id := range itemIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_messages (message_id, item_id, sent_at) VALUES (?, ?, ?)`,
-			messageID, id, now.Unix()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_messages (message_id, item_id, sent_at, parts) VALUES (?, ?, ?, ?)`,
+			messageID, id, now.Unix(), parts); err != nil {
 			return err
 		}
 	}
@@ -779,12 +787,15 @@ func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []in
 // Vote is the reader's vote on a sent message: +1 (liked), -1 (disliked) or
 // 0 (vote withdrawn). At is when the reader voted. Lines, if set, are the
 // numbers of the message's lines voted on (+1 or -1 only); otherwise the
-// vote is on the whole message.
+// vote is on the whole message. Latest, for a vote with Lines, means the
+// message is not known (MessageID is ignored): the vote is on the latest
+// digest message sent at or before At.
 type Vote struct {
 	MessageID int64
 	Value     int
 	At        time.Time
 	Lines     []int
+	Latest    bool
 }
 
 // VoteResult is what ApplyVotes did with a vote.
@@ -800,6 +811,13 @@ const (
 	// VoteNoLine: none of the vote's line numbers is a line of the message,
 	// the vote was ignored.
 	VoteNoLine
+	// VoteNoDigest: a Latest vote found no digest message sent at or before
+	// it, or the latest message it found was recorded before messages had
+	// a kind (it may be a ping or a digest part); the vote was ignored.
+	VoteNoDigest
+	// VoteSplitDigest: a Latest vote's digest went out in several messages,
+	// each numbered from 1, so its lines are ambiguous; the vote was ignored.
+	VoteSplitDigest
 )
 
 // ApplyVotes applies votes in order to the items of their messages, in one
@@ -809,9 +827,11 @@ const (
 // are votes on messages showing more than maxItems items: such a vote is
 // likely about the whole digest, not each item in it. A vote with Lines
 // counts for the items of those lines of the message, whatever their number;
-// line numbers the message lacks are ignored. It returns what it did with
-// each vote, in the order of votes, and how many line numbers it ignored;
-// results only hold once the transaction committed, i.e. if err is nil.
+// line numbers the message lacks are ignored. A Latest vote counts for the
+// latest digest message sent at or before its time, if that digest went out
+// in one message. It returns what it did with each vote, in the order of
+// votes, and how many line numbers it ignored; results only hold once the
+// transaction committed, i.e. if err is nil.
 func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]VoteResult, int, error) {
 	if len(votes) == 0 {
 		return nil, 0, nil
@@ -824,6 +844,20 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]V
 	res := make([]VoteResult, len(votes))
 	ignored := 0
 	for i, v := range votes {
+		if v.Latest {
+			if len(v.Lines) == 0 {
+				return nil, 0, errors.New("apply votes: latest-digest vote without lines")
+			}
+			r, mid, err := latestDigest(ctx, tx, v.At)
+			if err != nil {
+				return nil, 0, err
+			}
+			if r != VoteApplied {
+				res[i] = r
+				continue
+			}
+			v.MessageID = mid
+		}
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_messages WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
 			return nil, 0, err
@@ -864,6 +898,28 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]V
 		return nil, 0, err
 	}
 	return res, ignored, nil
+}
+
+// latestDigest returns the id of the latest message sent at or before at
+// that is not a ping (VoteApplied), if it is a whole digest of one message.
+// Recording a message is the last step of sending it, so a digest sent
+// after at was recorded after at too, and never counts.
+func latestDigest(ctx context.Context, tx *sql.Tx, at time.Time) (VoteResult, int64, error) {
+	var mid int64
+	var parts sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT message_id, parts FROM sent_messages
+		WHERE sent_at <= ? AND (parts IS NULL OR parts > 0) ORDER BY sent_at DESC, message_id DESC LIMIT 1`, at.Unix()).Scan(&mid, &parts)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return VoteNoDigest, 0, nil
+	case err != nil:
+		return 0, 0, err
+	case !parts.Valid:
+		return VoteNoDigest, 0, nil
+	case parts.Int64 > 1:
+		return VoteSplitDigest, 0, nil
+	}
+	return VoteApplied, mid, nil
 }
 
 // applyLines applies a vote on lines of a recorded message to the items of

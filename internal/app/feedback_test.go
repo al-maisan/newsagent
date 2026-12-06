@@ -469,7 +469,7 @@ func TestFeedbackNumberedReplies(t *testing.T) {
 		group, bot,
 		reply(10, 101, reader, "/good "+strings.Join(many, " ")), // too many
 		reply(11, 101, reader, "/good"),                          // bare: 5 items, not counted
-		reply(12, 0, reader, "/good 2"),                          // not a reply
+		reply(12, 0, reader, "/good"),                            // bare, not a reply
 		reply(13, 777, reader, "/good 2"),                        // unknown message
 		reply(14, 101, reader, "/bad 99999999999999999999999"),   // out of range
 	}
@@ -495,6 +495,70 @@ func TestFeedbackNumberedReplies(t *testing.T) {
 	}
 	if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[D B A]" || len(disliked) != 0 {
 		t.Fatalf("liked=%q disliked=%q", liked, disliked)
+	}
+}
+
+// A numbered vote that is not a reply is on the latest digest sent before
+// the message's date: not a ping, an alarm or a later digest.
+func TestFeedbackNumberedWithoutReply(t *testing.T) {
+	a, b := numberedApp(t) // digest 101 at now: 1. A B, 2. C, 3. D, 4. E
+	ctx := context.Background()
+	cur := now
+	a.Now = func() time.Time { return cur }
+	m := a.Model.(*fakeModel)
+	m.scores["Huge"], m.scores["F"] = 10, 7
+	a.Sources = []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		return []store.Item{item("9", "Huge"), item("10", "F")}, nil, nil
+	}}}
+	cur = now.Add(10 * time.Minute)
+	if err := a.Poll(ctx); err != nil { // ping 102
+		t.Fatal(err)
+	}
+	a.Raise(ctx, "test", "Alarm", "detail", 0) // alarms are not recorded
+	cur = now.Add(20 * time.Minute)
+	m.sections = []llm.Section{{Heading: "H", Entries: []llm.Entry{{Text: "f", ItemIDs: []int64{7}}}}}
+	if err := a.Digest(ctx, store.Hourly); err != nil { // digest 103: 1. F
+		t.Fatal(err)
+	}
+	if len(b.sent) != 3 || !strings.Contains(b.sent[102], "Huge") || !strings.HasPrefix(b.sent[103], "🕐") || !strings.Contains(b.sent[103], "1. f ") {
+		t.Fatalf("want ping 102 and digest 103, got %v", b.sent)
+	}
+	var reacted []string
+	a.Feedback.React = func(_ context.Context, mid int64, emoji string) error {
+		reacted = append(reacted, fmt.Sprintf("%d %s", mid, emoji))
+		return nil
+	}
+	at := func(u telegram.Update, d time.Duration) telegram.Update {
+		u.Message.Date = now.Add(d).Unix()
+		return u
+	}
+	other := reply(7, 0, 6, "/good 3")
+	cur = now.Add(30 * time.Minute)
+	b.pages[0] = []telegram.Update{
+		at(reply(1, 0, reader, "/good 1"), -time.Minute),      // before any digest
+		at(reply(2, 0, reader, "/good 2"), 5*time.Minute),     // 101: C
+		at(reply(3, 0, reader, "/bad 1, 4"), 15*time.Minute),  // after the ping, before 103: 101: A B, E
+		at(reply(4, 0, reader, "/good 1"), 20*time.Minute),    // 103, sent the same second: F
+		at(reply(5, 0, reader, "/good"), 25*time.Minute),      // bare: ignored
+		at(reply(6, 0, reader, "/bad 2 3"), 25*time.Minute),   // 103 has no line 2 or 3
+		at(other, 25*time.Minute),                             // someone else
+		at(reply(8, 101, reader, "/good 3"), 26*time.Minute),  // reply: 101: D
+		at(reply(9, 0, reader, "/good 2;3"), 27*time.Minute),  // malformed
+		at(reply(10, 0, reader, "/good 4"), 28*time.Minute),   // 103 has no line 4
+		at(reply(11, 0, reader, "/good 1 4"), 29*time.Minute), // a later vote wins: F, line 4 out of range
+	}
+	for range 2 { // Telegram sends the same page again: same result
+		if err := a.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		liked, disliked, err := a.Store.Feedback(ctx, 20)
+		if err != nil || fmt.Sprint(liked) != "[F D C]" || fmt.Sprint(disliked) != "[E B A]" {
+			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
+		}
+	}
+	// Only the counted numbered votes are confirmed.
+	if fmt.Sprint(reacted) != "[1002 👌 1003 👌 1004 👌 1008 👌 1011 👌 1002 👌 1003 👌 1004 👌 1008 👌 1011 👌]" {
+		t.Fatalf("reactions %q", reacted)
 	}
 }
 
@@ -564,12 +628,14 @@ func TestDigestNumberedParts(t *testing.T) {
 		t.Fatalf("bad second part %q", p)
 	}
 	first, _, _ := strings.Cut(p[3:], " ")
-	b.pages[0] = []telegram.Update{reply(1, 101, reader, "/good 1")}
+	// Without a reply, the numbers of a digest of several parts are
+	// ambiguous (even if a part was rejected): ignored.
+	b.pages[0] = []telegram.Update{reply(1, 101, reader, "/good 1"), reply(2, 0, reader, "/bad 1")}
 	if err := a.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if liked, _, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[T"+first[1:]+"]" {
-		t.Fatalf("line 1 of part 2 (%s): liked %q", first, liked)
+	if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[T"+first[1:]+"]" || len(disliked) != 0 {
+		t.Fatalf("line 1 of part 2 (%s): liked %q disliked %q", first, liked, disliked)
 	}
 	pending, err := a.Store.PendingDigest(ctx, false, a.DigestScore, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
 	if err != nil || len(pending) == 0 || pending[0].Title != "T1" {
