@@ -271,14 +271,15 @@ func (f *Feedback) vote(u telegram.Update, now time.Time) (store.Vote, bool, err
 
 // command parses a reply: "/good" or "/bad" (also "/good@newsbot"), 1 or -1,
 // and 0 for anything else. Words after a bare command are ignored, but if
-// any of them has a digit the reply votes on lines: then every word must be
-// a whole number (a line number), and at most maxVoteLines distinct ones are
-// allowed; lines holds them in order, without repeats.
+// any of them has a digit the reply votes on lines: then every word
+// (separated by spaces and/or commas) must be a whole number (a line
+// number), and at most maxVoteLines distinct ones are allowed; lines holds
+// them in order, without repeats.
 func command(text string) (val int, lines []int, err error) {
 	cmd, rest, _ := strings.Cut(strings.TrimSpace(text), " ")
 	cmd, _, _ = strings.Cut(cmd, "@")
 	val = map[string]int{"/good": 1, "/bad": -1}[strings.ToLower(cmd)]
-	args := strings.Fields(rest)
+	args := strings.FieldsFunc(rest, func(r rune) bool { return unicode.IsSpace(r) || r == ',' })
 	if val == 0 || !slices.ContainsFunc(args, func(a string) bool { return strings.IndexFunc(a, unicode.IsDigit) >= 0 }) {
 		return val, nil, nil
 	}

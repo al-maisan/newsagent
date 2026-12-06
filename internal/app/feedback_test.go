@@ -461,7 +461,7 @@ func TestFeedbackNumberedReplies(t *testing.T) {
 	b.pages[0] = []telegram.Update{
 		reply(1, 101, reader, "/good 1 3"),              // A, B (one line) and D
 		reply(2, 101, reader, "/bad@newsbot 3 03 3 99"), // D only: repeats, 99 out of range
-		reply(3, 101, reader, "/good 2,4"),              // not whole numbers
+		reply(3, 101, reader, "/good 2;4"),              // not whole numbers
 		reply(4, 101, reader, "/good 2 and 4"),          // a word among numbers
 		reply(5, 101, reader, "/good -2"),               // not a whole number
 		reply(6, 101, reader, "/good 0 5"),              // no such lines
@@ -508,6 +508,12 @@ func TestCommand(t *testing.T) {
 		{"/good", 1, "[]", false},
 		{" /BAD@newsbot please", -1, "[]", false},
 		{"/good 3 7", 1, "[3 7]", false},
+		{"/good 3,7", 1, "[3 7]", false},
+		{"/good 3, 7", 1, "[3 7]", false},
+		{"/good 3,,7,", 1, "[3 7]", false},
+		{"/good , 3 ,7 , ", 1, "[3 7]", false},
+		{"/good thanks, mate", 1, "[]", false},
+		{"/good 3;7", 0, "[]", true},
 		{"/bad@newsbot  5\n5 05", -1, "[5]", false},
 		{"/good 1.5", 0, "[]", true},
 		{"/good ３", 0, "[]", true}, // only ASCII digits
