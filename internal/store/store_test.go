@@ -1359,23 +1359,25 @@ func TestApplyVotesLatestDigest(t *testing.T) {
 		t.Fatal("negative parts accepted")
 	}
 	votes := []Vote{
-		{Value: 1, At: at(5), Lines: []int{1}, Latest: true},                 // latest: the old message
-		{Value: 1, At: at(25), Lines: []int{2}, Latest: true},                // 10 (the ping is skipped): two
-		{MessageID: 11, Value: 1, At: at(26), Lines: []int{1}, Latest: true}, // MessageID ignored: 10, one
-		{Value: -1, At: at(35), Lines: []int{1}, Latest: true},               // split digest
-		{Value: -1, At: at(39), Lines: []int{3}, Latest: true},               // still split: no line 3 checked
-		{Value: -1, At: at(40), Lines: []int{1, 2}, Latest: true},            // 14, sent the same second: six; 2 out of range
-		{Value: 1, At: now.Add(-time.Minute), Lines: []int{1}, Latest: true}, // nothing before
-		{MessageID: 10, Value: -1, At: at(45), Lines: []int{1}},              // replies unchanged: one
+		{Value: 1, At: at(5), Lines: []int{1}, Latest: true},                                        // latest: the old message
+		{Value: 1, At: at(25), Lines: []int{2}, Latest: true},                                       // 10 (the ping is skipped): two
+		{MessageID: 11, Value: 1, At: at(26), Lines: []int{1}, Latest: true},                        // MessageID ignored: 10, one
+		{Value: -1, At: at(35), Lines: []int{1}, Latest: true},                                      // split digest
+		{Value: -1, At: at(39), Lines: []int{3}, Latest: true},                                      // still split: no line 3 checked
+		{Value: -1, At: at(40), Lines: []int{1, 2}, Latest: true},                                   // 14, sent the same second: six; 2 out of range
+		{Value: 1, At: now.Add(-time.Minute), Lines: []int{1}, Latest: true},                        // nothing before
+		{MessageID: 10, Value: -1, At: at(45), Lines: []int{1}},                                     // replies unchanged: one
+		{Value: 1, At: at(40).Add(LatestDigestWindow), Lines: []int{1}, Latest: true},               // 14, exactly 24h old: six
+		{Value: 1, At: at(40).Add(LatestDigestWindow + time.Second), Lines: []int{1}, Latest: true}, // older: none
 	}
-	want := fmt.Sprint([]VoteResult{VoteNoDigest, VoteApplied, VoteApplied, VoteSplitDigest, VoteSplitDigest, VoteApplied, VoteNoDigest, VoteApplied})
+	want := fmt.Sprint([]VoteResult{VoteNoDigest, VoteApplied, VoteApplied, VoteSplitDigest, VoteSplitDigest, VoteApplied, VoteNoDigest, VoteApplied, VoteApplied, VoteNoDigest})
 	for range 2 { // applying the same votes twice changes nothing
 		res, ignored, err := s.ApplyVotes(ctx, votes, 3)
 		if err != nil || fmt.Sprint(res) != want || ignored != 1 {
 			t.Fatalf("apply: res=%v ignored=%d err=%v", res, ignored, err)
 		}
 		liked, disliked, err := s.Feedback(ctx, 10)
-		if err != nil || fmt.Sprint(liked) != "[two]" || fmt.Sprint(disliked) != "[one six]" {
+		if err != nil || fmt.Sprint(liked) != "[six two]" || fmt.Sprint(disliked) != "[one]" {
 			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
 		}
 	}

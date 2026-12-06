@@ -812,7 +812,7 @@ const (
 	// the vote was ignored.
 	VoteNoLine
 	// VoteNoDigest: a Latest vote found no digest message sent at or before
-	// it, or the latest message it found was recorded before messages had
+	// it, within LatestDigestWindow, or the latest message it found was recorded before messages had
 	// a kind (it may be a ping or a digest part); the vote was ignored.
 	VoteNoDigest
 	// VoteSplitDigest: a Latest vote's digest went out in several messages,
@@ -829,7 +829,7 @@ const (
 // counts for the items of those lines of the message, whatever their number;
 // line numbers the message lacks are ignored. A Latest vote counts for the
 // latest digest message sent at or before its time, if that digest went out
-// in one message. It returns what it did with each vote, in the order of
+// in one message within LatestDigestWindow. It returns what it did with each vote, in the order of
 // votes, and how many line numbers it ignored; results only hold once the
 // transaction committed, i.e. if err is nil.
 func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]VoteResult, int, error) {
@@ -900,15 +900,21 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]V
 	return res, ignored, nil
 }
 
-// latestDigest returns the id of the latest message sent at or before at
-// that is not a ping (VoteApplied), if it is a whole digest of one message.
+// LatestDigestWindow is how long before a vote without a reply its digest
+// may have been sent: an older digest is not the one the reader means.
+const LatestDigestWindow = 24 * time.Hour
+
+// latestDigest returns the id of the latest message sent at or before at,
+// and at most LatestDigestWindow before it, that is not a ping
+// (VoteApplied), if it is a whole digest of one message.
 // Recording a message is the last step of sending it, so a digest sent
 // after at was recorded after at too, and never counts.
 func latestDigest(ctx context.Context, tx *sql.Tx, at time.Time) (VoteResult, int64, error) {
 	var mid int64
 	var parts sql.NullInt64
 	err := tx.QueryRowContext(ctx, `SELECT message_id, parts FROM sent_messages
-		WHERE sent_at <= ? AND (parts IS NULL OR parts > 0) ORDER BY sent_at DESC, message_id DESC LIMIT 1`, at.Unix()).Scan(&mid, &parts)
+		WHERE sent_at <= ? AND sent_at >= ? AND (parts IS NULL OR parts > 0) ORDER BY sent_at DESC, message_id DESC LIMIT 1`,
+		at.Unix(), at.Add(-LatestDigestWindow).Unix()).Scan(&mid, &parts)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return VoteNoDigest, 0, nil
