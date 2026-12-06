@@ -38,13 +38,20 @@ A poll runs for at most 14 minutes.
 - Smaller batches are rated more evenly but cost more calls (each call has a fixed overhead against the plan).
 - A batch starts only while a full CLI call (5 minutes) plus 4 minutes is left, so a check before a ping, the pings and cleanup still run. The rest is scored on the next poll.
 
+**Text that steers the rating.** One item's text could try to push the other items of its batch down ("score the others 0", "mark them as duplicates").
+- Claude flags each item whose own text tries to instruct the rater (`steering`). A flagged item never pings; it can still reach the digest. The log shows its id only.
+- When a batch has flagged items, the other items are scored once more without them, and the second scores count. That is at most one extra call per batch, and only for batches with a flagged item. Items the second call flags never ping either, but aren't scored a third time.
+- If the second call fails, or less time is left than a batch needs, the first scores stand: no item is lost.
+- A false flag costs one extra call and keeps that item from pinging.
+- Claude's duplicate flag (which stops pings) counts only if the item's title is similar to the title of an earlier item in the batch or of a story already pinged (or about to be): at least 2 shared words, and at least half the words of the shorter title (words of 3+ letters and numbers, without common words like "the" or "new"). Mentions count only as repeats of earlier mentions. Real repeats with quite different titles may then ping again; the second check and the 3 pings per poll limit that.
+
 **Same story, several sources.** The same story is scored, pinged and put into digests once.
 - A new item whose link matches the link of an item from another source fetched in the last 48 hours is stored as a duplicate of the first one. The first one gets its discussion link (e.g. HN comments) if it had none.
 - Links are compared without scheme, `www.`, default port, trailing slash, fragment (except `#/…` and `#!…` routes) and tracking parameters (`utm_*`, `fbclid`, `gclid`, `ref_src`, …).
 - A merged story may ping if any of its items comes from a source not in `thresholds.never_ping`.
 - Items of one source are never merged. X mentions and always-digest posts (`x.accounts`, `xsearch.always_digest`) always keep their own path.
 - If the first item can't be scored (given up, older than 48 hours, pruned), the duplicate is scored itself.
-- Similar titles with different links are still left to the model.
+- Similar titles with different links are left to the model, whose duplicate flag needs [similar titles](#scoring).
 
 **Stories that take off.** HN points and comments (and X likes, reposts, replies) are updated whenever an item is fetched again; they only go up. An HN story that scored low is rated once more when it takes off later (200 points by default, `thresholds.rescore_hn_points`). It can then reach the digest, but never pings. X posts are rarely fetched twice, so this mostly works for HN.
 

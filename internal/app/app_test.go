@@ -30,6 +30,12 @@ type fakeModel struct {
 	checkErr   error
 	checked    []string // titles passed to CheckUrgent
 	texts      []string // texts passed to Score
+	// steering are titles Score flags as steering; while one of them is in
+	// a Score call, the titles in steered get the score given there.
+	steering     map[string]bool
+	steered      map[string]int
+	scoreErrFrom int        // if > 0, scoreErr applies from this Score call on
+	batches      [][]string // titles per Score call
 }
 
 func (f *fakeModel) CheckUrgent(_ context.Context, it store.Item) (llm.Check, error) {
@@ -46,18 +52,30 @@ func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []stri
 		f.onScore()
 	}
 	f.reported = append(f.reported, reported)
-	if f.scoreErr != nil {
+	var titles []string
+	hostile := false
+	for _, it := range items {
+		titles = append(titles, it.Title)
+		hostile = hostile || f.steering[it.Title]
+	}
+	f.batches = append(f.batches, titles)
+	if f.scoreErr != nil && f.scoreCall >= f.scoreErrFrom {
 		return nil, f.scoreErr
 	}
 	var out []store.Score
 	for _, it := range items {
 		f.texts = append(f.texts, it.Text)
 		if !f.skip[it.Title] {
+			score, ok := f.steered[it.Title]
+			if !hostile || !ok {
+				score = f.scores[it.Title]
+			}
 			out = append(out, store.Score{
 				ID:        it.ID,
-				Score:     f.scores[it.Title],
+				Score:     score,
 				Summary:   "sum " + it.Title,
 				Duplicate: f.duplicates[it.Title],
+				Steering:  f.steering[it.Title],
 			})
 		}
 	}
@@ -1537,5 +1555,103 @@ func TestSameStoryAccountPostStillInDigest(t *testing.T) {
 	d := (*sent)[len(*sent)-1]
 	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@acct: big") || !strings.Contains(d, "about Big") {
 		t.Fatalf("account post must reach the digest: %q", d)
+	}
+}
+
+// steeringModel scores "Huge" 10, or 0 while the steering item "Evil" (10)
+// is in the same call.
+func steeringModel() *fakeModel {
+	return &fakeModel{
+		scores:   map[string]int{"Huge": 10, "Evil": 10, "Meh": 3},
+		steering: map[string]bool{"Evil": true},
+		steered:  map[string]int{"Huge": 0},
+	}
+}
+
+// scoresByTitle returns the stored scores of all scored items.
+func scoresByTitle(t *testing.T, a *App) map[string]int {
+	t.Helper()
+	items, err := a.Store.PendingDigest(context.Background(), false, 0, now.Add(-digestWindow), 100, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]int{}
+	for _, it := range items {
+		out[it.Title] = it.Score
+	}
+	return out
+}
+
+func TestPollSteeringRescoresOthersOnce(t *testing.T) {
+	m := steeringModel()
+	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Evil"), item("3", "Meh")})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m.scoreCall != 2 || strings.Join(m.batches[1], ",") != "Huge,Meh" {
+		t.Fatalf("want one re-score without Evil, got %q", m.batches)
+	}
+	if got := scoresByTitle(t, a); got["Huge"] != 10 || got["Evil"] != 10 || got["Meh"] != 3 {
+		t.Fatalf("want the second scores for the others, got %v", got)
+	}
+	// Evil never pings and is not even checked.
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "Huge") || strings.Join(m.checked, ",") != "Huge" {
+		t.Fatalf("want only Huge pinged: sent=%q checked=%q", *sent, m.checked)
+	}
+}
+
+func TestPollSteeringAloneNoRescore(t *testing.T) {
+	m := steeringModel()
+	a, sent := newApp(t, m, []store.Item{item("2", "Evil")})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m.scoreCall != 1 || len(*sent) != 0 {
+		t.Fatalf("want no re-score and no ping: calls=%d sent=%q", m.scoreCall, *sent)
+	}
+}
+
+// If the re-score fails or there is no time for it, the first scores stand:
+// no item is lost or left unscored.
+func TestPollSteeringRescoreFailureKeepsFirstScores(t *testing.T) {
+	cases := map[string]func(*App, *fakeModel) context.Context{
+		"usage limit": func(_ *App, m *fakeModel) context.Context {
+			m.scoreErr, m.scoreErrFrom = &llm.TransientError{Err: errors.New("limit, resets 7am"), UsageLimit: true}, 2
+			return context.Background()
+		},
+		"error": func(_ *App, m *fakeModel) context.Context {
+			m.scoreErr, m.scoreErrFrom = errors.New("bad output"), 2
+			return context.Background()
+		},
+		"no time": func(a *App, m *fakeModel) context.Context {
+			left := 12 * time.Minute
+			m.onScore = func() { left -= 10 * time.Minute }
+			a.ScoreBudget = 6 * time.Minute
+			a.until = func(time.Time) time.Duration { return left }
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			t.Cleanup(cancel)
+			return ctx
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := steeringModel()
+			a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Evil"), item("3", "Meh")})
+			if err := a.Poll(setup(a, m)); err != nil {
+				t.Fatal(err)
+			}
+			if got := scoresByTitle(t, a); len(got) != 3 || got["Huge"] != 0 || got["Evil"] != 10 || got["Meh"] != 3 {
+				t.Fatalf("want the first scores kept, got %v", got)
+			}
+			un, err := a.Store.Unscored(context.Background(), now.Add(-scoreWindow), 10)
+			if err != nil || len(un) != 0 {
+				t.Fatalf("want all items scored: %v %v", un, err)
+			}
+			for _, s := range *sent {
+				if strings.Contains(s, "Evil") || strings.Contains(s, "Huge") {
+					t.Fatalf("no ping expected, got %q", *sent)
+				}
+			}
+		})
 	}
 }

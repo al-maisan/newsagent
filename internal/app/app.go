@@ -261,6 +261,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			}
 			return fmt.Errorf("score: %w", err)
 		}
+		scores = a.rescoreWithoutSteering(ctx, items, reported, scores)
 		a.applyBias(items, scores)
 		if err := a.Store.SaveScores(ctx, ids, scores); err != nil {
 			return fmt.Errorf("save scores: %w", err)
@@ -280,6 +281,66 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+// rescoreWithoutSteering scores the batch once more without the items the
+// model flagged as steering (their text tries to instruct the rater), since
+// such text can push the other items' scores down or get them marked as
+// duplicates. The second scores replace the first ones; flagged items keep
+// theirs and never ping (store.PingRules). At most one extra call per batch:
+// items the second call flags are not re-scored again. If the call can't run
+// (too little time left) or fails, the first scores stand, so no item is lost.
+func (a *App) rescoreWithoutSteering(ctx context.Context, items []store.Item, reported []string, scores []store.Score) []store.Score {
+	flagged := map[int64]bool{}
+	var ids []int64
+	for _, sc := range scores {
+		if sc.Steering {
+			flagged[sc.ID] = true
+			ids = append(ids, sc.ID)
+		}
+	}
+	if len(flagged) == 0 {
+		return scores
+	}
+	// Ids only: the flagged text is hostile and must not reach the logs.
+	slog.Warn("items flagged as steering, they never ping", "ids", ids)
+	var rest []store.Item
+	for _, it := range items {
+		if !flagged[it.ID] {
+			rest = append(rest, it)
+		}
+	}
+	if len(rest) == 0 {
+		return scores
+	}
+	if left, ok := a.timeLeft(ctx); ok && a.ScoreBudget > 0 && left < a.ScoreBudget {
+		slog.Warn("re-score without steering items skipped: too little time left, first scores kept", "items", len(rest), "left", left.Round(time.Second), "need", a.ScoreBudget)
+		return scores
+	}
+	second, err := a.Model.Score(ctx, rest, reported)
+	a.usageLimitAlarm(ctx, err)
+	if err != nil {
+		slog.Warn("re-score without steering items failed, first scores kept", "items", len(rest), "err", err)
+		return scores
+	}
+	byID := make(map[int64]store.Score, len(second))
+	for _, sc := range second {
+		byID[sc.ID] = sc
+	}
+	for i, sc := range scores {
+		if s2, ok := byID[sc.ID]; ok {
+			scores[i] = s2
+			delete(byID, sc.ID)
+		}
+	}
+	// Items only the second call scored (the first one left them out).
+	for _, it := range rest {
+		if sc, ok := byID[it.ID]; ok {
+			scores = append(scores, sc)
+		}
+	}
+	slog.Info("re-scored without steering items", "items", len(rest), "scored", len(second))
+	return scores
 }
 
 // applyBias adds each source's bias to the model's scores. The biased score
