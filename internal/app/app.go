@@ -82,8 +82,9 @@ type App struct {
 	// that scored below DigestScore is scored once more (see
 	// store.RescoreRising; 0: off).
 	RescoreHN, RescoreX int
-	// Feedback, if set, reads the reader's votes at the start of each poll
-	// (off by default; see Feedback).
+	// Feedback, if set, lets ReadFeedback read the reader's votes and adds
+	// vote buttons and line numbers to pings and digests (off by default;
+	// see Feedback).
 	Feedback *Feedback
 }
 
@@ -115,11 +116,6 @@ const (
 func (a *App) Poll(ctx context.Context) error {
 	now := a.Now()
 	var errs []error
-	// Votes first: they are cheap and inform this poll's scoring.
-	if err := a.readFeedback(ctx); err != nil {
-		slog.Warn("reading feedback failed", "err", err)
-		errs = append(errs, err)
-	}
 	failed := 0
 	for _, src := range a.Sources {
 		items, commit, err := src.Fetch(ctx)

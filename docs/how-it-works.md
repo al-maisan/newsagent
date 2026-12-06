@@ -16,11 +16,12 @@ The details behind the [README](../README.md). Config keys are explained in the 
 
 | Command | Run by | What it does |
 |---|---|---|
-| `newsagent poll` | `newsagent-poll.timer`, every 15 min at :07/:22/:37/:52 | read your votes (only with `telegram.feedback`) → fetch sources → store new items in SQLite → send pings still pending → score with Claude → send new urgent pings |
+| `newsagent poll` | `newsagent-poll.timer`, every 15 min at :07/:22/:37/:52 | fetch sources → store new items in SQLite → send pings still pending → score with Claude → send new urgent pings |
 | `newsagent digest` | `newsagent-digest.timer`, 08:00 and 18:00 Europe/Istanbul | group notable items that no digest showed yet into a digest → send |
 | `newsagent hourly` | `newsagent-hourly.timer` (optional), 09:00–23:00 Europe/Istanbul, not 18:00 | short update with notable items that were in no digest yet → send; nothing is sent if there is nothing new |
+| `newsagent feedback` | `newsagent-feedback.timer` (optional), every minute | read your votes and store them (only with `telegram.feedback`; otherwise it exits at once) |
 
-A poll runs for at most 14 minutes.
+A poll runs for at most 14 minutes, a feedback run for at most 45 seconds. Runs may overlap: they share the SQLite database, and each write waits (up to 10 s) for the other's write to finish.
 
 ## Scoring
 
@@ -96,8 +97,8 @@ Optional, off by default. Tap the 👍 or 👎 button under a ping, react to it 
 
 - The scoring prompt then gets the titles of the last 20 items you liked and the last 20 you disliked, as a hint to your taste.
 - Votes also count on digest messages that show at most 3 items (for every item in them); these get the buttons too. Votes on larger digest messages are ignored, since they are likely about the whole digest. Alarms get no buttons.
-- Digest lines are numbered (`1.`, `2.`, … in each message). Reply to a digest message with `/good 3 7` (or `/good 3, 7`) or `/bad 5` to vote on those lines only, in a digest message of any size; a line with several links votes for all of them. Sent without replying, `/good 3 7` votes on the latest digest (daily or hourly, not a ping) sent in the 24 hours before your message, unless that digest went out in several messages (then the numbers are ambiguous and the vote is ignored). Replying is the reliable way: long digests (most daily ones) are split into several messages. A counted numbered vote gets a 👌 reaction at the next poll.
-- Taps are read at the next poll (up to 15 min later): then the chosen button gets a ✓. Until then Telegram shows a progress indicator on the button, until it gives up waiting.
+- Digest lines are numbered (`1.`, `2.`, … in each message). Reply to a digest message with `/good 3 7` (or `/good 3, 7`) or `/bad 5` to vote on those lines only, in a digest message of any size; a line with several links votes for all of them. Sent without replying, `/good 3 7` votes on the latest digest (daily or hourly, not a ping) sent in the 24 hours before your message, unless that digest went out in several messages (then the numbers are ambiguous and the vote is ignored). Replying is the reliable way: long digests (most daily ones) are split into several messages. A counted numbered vote gets a 👌 reaction within about a minute.
+- Votes are read every minute (`newsagent feedback`), so a tap gets its ✓ within about a minute. Until then Telegram shows a progress indicator on the button, until it gives up waiting.
 - Needs `telegram.feedback: true` and a bot token that **only newsagent uses** (see [setup](setup.md#feedback-optional)).
 
 ## Alarms

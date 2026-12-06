@@ -35,6 +35,7 @@ Each item appears in one message only. Every post of the accounts in `x.accounts
 every 15 min   newsagent poll     fetch → store → score with Claude → ping
 08:00, 18:00   newsagent digest   group notable items → send
 hourly         newsagent hourly   the same, only what's new (optional)
+every minute   newsagent feedback read your 👍/👎 votes (optional)
 ```
 
 1. **Fetch:** new items from all sources go into SQLite. The same story from several sources is stored once.

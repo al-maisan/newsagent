@@ -1385,3 +1385,59 @@ func TestApplyVotesLatestDigest(t *testing.T) {
 		t.Fatal("latest-digest vote without lines accepted")
 	}
 }
+
+// TestConcurrentProcesses runs the feedback unit's writes (ApplyVotes reads
+// before it writes) against a poll's writes on another connection, as two
+// processes do: none may fail with SQLITE_BUSY.
+func TestConcurrentProcesses(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "t.db")
+	poll, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer poll.Close()
+	fb, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fb.Close()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	if _, err := poll.Insert(ctx, []Item{{Source: "a", ExtID: "0", Title: "zero", URL: "u0"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := poll.RecordMessage(ctx, 1, []int64{1}, [][]int64{{1}}, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	const rounds = 100
+	errs := make(chan error, 2)
+	go func() {
+		for i := range rounds {
+			it := Item{Source: "a", ExtID: fmt.Sprint(i + 1), Title: "t", URL: fmt.Sprint("u", i+1)}
+			if _, err := poll.Insert(ctx, []Item{it}, now); err != nil {
+				errs <- fmt.Errorf("insert %d: %w", i, err)
+				return
+			}
+			if err := poll.SaveScores(ctx, []int64{1}, []Score{{ID: 1, Score: i % 10}}); err != nil {
+				errs <- fmt.Errorf("save scores %d: %w", i, err)
+				return
+			}
+		}
+		errs <- nil
+	}()
+	go func() {
+		for i := range rounds {
+			votes := []Vote{{MessageID: 1, Value: 1 - 2*(i%2), At: now}, {Value: 1, At: now, Lines: []int{1}, Latest: true}}
+			if res, _, err := fb.ApplyVotes(ctx, votes, 3); err != nil || res[0] != VoteApplied || res[1] != VoteApplied {
+				errs <- fmt.Errorf("apply votes %d: res=%v err=%w", i, res, err)
+				return
+			}
+		}
+		errs <- nil
+	}()
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
