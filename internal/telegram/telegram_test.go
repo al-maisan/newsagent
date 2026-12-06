@@ -330,9 +330,13 @@ func TestAnswerCallbackAndEditKeyboard(t *testing.T) {
 	if err := c.EditKeyboard(ctx, 42, kb); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.React(ctx, 43, "👌"); err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		"/botSECRET123/answerCallbackQuery map[callback_query_id:q1 text:Saved 👍]",
 		"/botSECRET123/editMessageReplyMarkup map[chat_id:5 message_id:42 reply_markup:map[inline_keyboard:[[map[callback_data:v:+1 text:👍 ✓]]]]]",
+		"/botSECRET123/setMessageReaction map[chat_id:5 message_id:43 reaction:[map[emoji:👌 type:emoji]]]",
 	}
 	if strings.Join(reqs, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("requests\n%s", strings.Join(reqs, "\n"))
@@ -352,7 +356,7 @@ func TestAnswerCallbackAndEditKeyboard(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 	c = &Client{HTTP: http.DefaultClient, BaseURL: "http://127.0.0.1:1", Token: "SECRET123", ChatID: "5"}
-	for _, err := range []error{c.AnswerCallback(ctx, "q", ""), c.EditKeyboard(ctx, 1, kb)} {
+	for _, err := range []error{c.AnswerCallback(ctx, "q", ""), c.EditKeyboard(ctx, 1, kb), c.React(ctx, 1, "👌")} {
 		if err == nil || strings.Contains(err.Error(), "SECRET123") {
 			t.Fatalf("error must not contain token: %v", err)
 		}

@@ -108,6 +108,14 @@ CREATE TABLE IF NOT EXISTS sent_messages (
 	PRIMARY KEY (message_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS sent_messages_sent ON sent_messages (sent_at);
+CREATE TABLE IF NOT EXISTS sent_lines (
+	message_id INTEGER NOT NULL,
+	line       INTEGER NOT NULL,
+	item_id    INTEGER NOT NULL,
+	sent_at    INTEGER NOT NULL,
+	PRIMARY KEY (message_id, line, item_id)
+);
+CREATE INDEX IF NOT EXISTS sent_lines_sent ON sent_lines (sent_at);
 CREATE TABLE IF NOT EXISTS feedback (
 	item_id  INTEGER PRIMARY KEY,
 	title    TEXT    NOT NULL,
@@ -731,8 +739,10 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sent_messages WHERE sent_at < ?`, now.Add(-Retention).Unix()); err != nil {
-		return 0, err
+	for _, t := range []string{"sent_messages", "sent_lines"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t+` WHERE sent_at < ?`, now.Add(-Retention).Unix()); err != nil {
+			return 0, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM feedback WHERE voted_at < ?`, now.Add(-FeedbackRetention).Unix()); err != nil {
 		return 0, err
@@ -740,9 +750,10 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
 	return n, tx.Commit()
 }
 
-// RecordMessage remembers which items a sent Telegram message shows, so the
-// reader's vote on it can be attributed.
-func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []int64, now time.Time) error {
+// RecordMessage remembers which items a sent Telegram message shows, and
+// the items of each of its numbered lines (lines[0] is line 1), so the
+// reader's vote on it, or on its lines, can be attributed.
+func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []int64, lines [][]int64, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -754,15 +765,26 @@ func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []in
 			return err
 		}
 	}
+	for i, ids := range lines {
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_lines (message_id, line, item_id, sent_at) VALUES (?, ?, ?, ?)`,
+				messageID, i+1, id, now.Unix()); err != nil {
+				return err
+			}
+		}
+	}
 	return tx.Commit()
 }
 
 // Vote is the reader's vote on a sent message: +1 (liked), -1 (disliked) or
-// 0 (vote withdrawn). At is when the reader voted.
+// 0 (vote withdrawn). At is when the reader voted. Lines, if set, are the
+// numbers of the message's lines voted on (+1 or -1 only); otherwise the
+// vote is on the whole message.
 type Vote struct {
 	MessageID int64
 	Value     int
 	At        time.Time
+	Lines     []int
 }
 
 // VoteResult is what ApplyVotes did with a vote.
@@ -775,6 +797,9 @@ const (
 	VoteApplied
 	// VoteTooMany: the message shows too many items, the vote was ignored.
 	VoteTooMany
+	// VoteNoLine: none of the vote's line numbers is a line of the message,
+	// the vote was ignored.
+	VoteNoLine
 )
 
 // ApplyVotes applies votes in order to the items of their messages, in one
@@ -782,25 +807,36 @@ const (
 // same votes again gives the same result. Votes on messages that are not
 // recorded (alarms, other programs' messages, pruned) are ignored, and so
 // are votes on messages showing more than maxItems items: such a vote is
-// likely about the whole digest, not each item in it. It returns what it
-// did with each vote, in the order of votes; results only hold once the
-// transaction committed, i.e. if err is nil.
-func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]VoteResult, error) {
+// likely about the whole digest, not each item in it. A vote with Lines
+// counts for the items of those lines of the message, whatever their number;
+// line numbers the message lacks are ignored. It returns what it did with
+// each vote, in the order of votes, and how many line numbers it ignored;
+// results only hold once the transaction committed, i.e. if err is nil.
+func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]VoteResult, int, error) {
 	if len(votes) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer tx.Rollback()
 	res := make([]VoteResult, len(votes))
+	ignored := 0
 	for i, v := range votes {
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_messages WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if n == 0 {
+			continue
+		}
+		if len(v.Lines) > 0 {
+			r, skipped, err := applyLines(ctx, tx, v)
+			if err != nil {
+				return nil, 0, err
+			}
+			res[i], ignored = r, ignored+skipped
 			continue
 		}
 		if n > maxItems {
@@ -821,13 +857,41 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]V
 			err = fmt.Errorf("apply votes: bad vote %d", v.Value)
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return res, nil
+	return res, ignored, nil
+}
+
+// applyLines applies a vote on lines of a recorded message to the items of
+// those lines. It returns VoteNoLine if the message has none of the lines,
+// and how many of the line numbers it lacks.
+func applyLines(ctx context.Context, tx *sql.Tx, v Vote) (VoteResult, int, error) {
+	if v.Value != 1 && v.Value != -1 {
+		return 0, 0, fmt.Errorf("apply votes: bad line vote %d", v.Value)
+	}
+	r, missing := VoteNoLine, 0
+	for _, l := range v.Lines {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_lines WHERE message_id = ? AND line = ?`, v.MessageID, l).Scan(&n); err != nil {
+			return 0, 0, err
+		}
+		if n == 0 {
+			missing++
+			continue
+		}
+		r = VoteApplied
+		if _, err := tx.ExecContext(ctx, `INSERT INTO feedback (item_id, title, vote, voted_at)
+			SELECT i.id, i.title, ?, ? FROM sent_lines l JOIN items i ON i.id = l.item_id WHERE l.message_id = ? AND l.line = ?
+			ON CONFLICT (item_id) DO UPDATE SET title = excluded.title, vote = excluded.vote, voted_at = excluded.voted_at`,
+			v.Value, v.At.Unix(), v.MessageID, l); err != nil {
+			return 0, 0, err
+		}
+	}
+	return r, missing, nil
 }
 
 // Feedback returns the titles of the items the reader liked and disliked,
