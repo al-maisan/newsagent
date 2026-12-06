@@ -135,8 +135,9 @@ type Config struct {
 	Telegram struct {
 		ChatID string `json:"chat_id"`
 		// Feedback reads the reader's 👍/👎 reactions and /good, /bad
-		// replies with getUpdates. Only one program may read a bot's
-		// updates: enable it only for a bot token newsagent uses alone.
+		// replies with getUpdates (newsagent feedback). Only one program
+		// may read a bot's updates: enable it only for a bot token
+		// newsagent uses alone.
 		Feedback bool `json:"feedback"`
 	} `json:"telegram"`
 

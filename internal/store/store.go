@@ -144,9 +144,13 @@ const MaxPingChecks = 3
 // Store wraps the SQLite database.
 type Store struct{ db *sql.DB }
 
-// Open opens (and if needed creates) the database at path.
+// Open opens (and if needed creates) the database at path. Several units
+// may use it at the same time (the feedback unit runs every minute), so
+// transactions take the write lock when they begin (_txlock=immediate) and
+// wait up to busy_timeout for it: a transaction that read first and then
+// wrote would fail at once (SQLITE_BUSY) if another one wrote in between.
 func Open(path string) (*Store, error) {
-	dsn := "file:" + path + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	dsn := "file:" + path + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)

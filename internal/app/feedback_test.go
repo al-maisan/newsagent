@@ -135,12 +135,11 @@ func TestFeedbackFromPingAndDigest(t *testing.T) {
 		{UpdateID: 11},                  // other update type
 	}
 	b.pages[12] = []telegram.Update{reply(12, 101, reader, "/good")}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// The first poll read once; this one reads until an empty page, which
-	// confirms the last one.
-	if fmt.Sprint(b.offsets) != "[0 0 12 13]" {
+	// Reads until an empty page, which confirms the last one.
+	if fmt.Sprint(b.offsets) != "[0 12 13]" {
 		t.Fatalf("offsets %v", b.offsets)
 	}
 	// The digest (102) showed both items, so /bad on it disliked both; the
@@ -152,7 +151,7 @@ func TestFeedbackFromPingAndDigest(t *testing.T) {
 	// Taking the reaction back withdraws the vote.
 	b.pages[0] = []telegram.Update{react(13, 101, reader, "👍", "")}
 	b.pages[12] = nil
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if liked, _, _ := a.Store.Feedback(ctx, 20); len(liked) != 0 {
@@ -165,7 +164,7 @@ func TestFeedbackUnconfirmedOnStoreFailure(t *testing.T) {
 	b := withFeedback(a)
 	b.pages[0] = []telegram.Update{react(1, 101, reader, "", "👍")}
 	a.Store.Close()
-	if err := a.readFeedback(context.Background()); err == nil {
+	if err := a.ReadFeedback(context.Background()); err == nil {
 		t.Fatal("want store error")
 	}
 	// Not confirmed: the next poll gets the same updates again.
@@ -174,14 +173,34 @@ func TestFeedbackUnconfirmedOnStoreFailure(t *testing.T) {
 	}
 }
 
-func TestFeedbackErrorDoesNotStopPoll(t *testing.T) {
+// The poll never reads updates: the feedback command is their only reader
+// (a second one gets 409 Conflict). It still sends with buttons.
+func TestPollDoesNotReadFeedback(t *testing.T) {
 	m := &fakeModel{scores: map[string]int{"Huge": 10}}
 	a, _ := newApp(t, m, []store.Item{item("1", "Huge")})
 	b := withFeedback(a)
+	b.pages[0] = []telegram.Update{react(1, 101, reader, "", "👍")}
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.offsets) != 0 || len(b.sent) != 1 || b.kbs[101] == nil {
+		t.Fatalf("offsets %v sent %v", b.offsets, b.sent)
+	}
+	if liked, _, _ := a.Store.Feedback(context.Background(), 20); len(liked) != 0 {
+		t.Fatalf("poll applied votes: %q", liked)
+	}
+}
+
+func TestReadFeedbackError(t *testing.T) {
+	a, _ := newApp(t, &fakeModel{}, nil)
+	b := withFeedback(a)
 	b.err = errors.New("telegram: http 409: Conflict")
-	err := a.Poll(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "feedback") || len(b.sent) != 1 {
-		t.Fatalf("err=%v sent=%d", err, len(b.sent))
+	if err := a.ReadFeedback(context.Background()); err == nil || !strings.Contains(err.Error(), "feedback") {
+		t.Fatalf("err=%v", err)
+	}
+	a.Feedback = nil // off: nothing to read
+	if err := a.ReadFeedback(context.Background()); err != nil || len(b.offsets) != 1 {
+		t.Fatalf("err=%v offsets %v", err, b.offsets)
 	}
 }
 
@@ -215,7 +234,7 @@ func TestFeedbackIgnoresLargeDigestParts(t *testing.T) {
 		t.Fatalf("buttons on a large digest part: %s", buttons(b.kbs[101]))
 	}
 	b.pages[0] = []telegram.Update{react(1, 101, reader, "", "👍"), reply(2, 101, reader, "/bad"), press(3, 101, reader, dataLike)}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if liked, disliked, err := a.Store.Feedback(ctx, 20); err != nil || len(liked)+len(disliked) != 0 {
@@ -265,7 +284,7 @@ func TestFeedbackButtons(t *testing.T) {
 		press(8, 102, reader, "v:+1;item=2"), // unknown data
 		press(9, 777, reader, dataLike),      // unknown message
 	}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	liked, disliked, err := a.Store.Feedback(ctx, 20)
@@ -282,7 +301,7 @@ func TestFeedbackButtons(t *testing.T) {
 	}
 	// A reaction still works on a message with buttons.
 	b.pages[0] = []telegram.Update{react(10, 101, reader, "", "👎")}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(disliked) != "[Huge Mid]" {
@@ -314,7 +333,7 @@ func TestFeedbackClickAnswerFailures(t *testing.T) {
 	b.answerErr = &telegram.APIError{Code: 400, Description: "Bad Request: query is too old and response timeout expired or query ID is invalid"}
 	b.editErr = errors.New("telegram: http 502: Bad Gateway")
 	b.pages[0] = []telegram.Update{press(1, 101, reader, dataLike)}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if liked, _, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[Huge]" || len(b.answers) != 1 || len(b.edits) != 1 {
@@ -322,7 +341,7 @@ func TestFeedbackClickAnswerFailures(t *testing.T) {
 	}
 	b.answerErr = errors.New("telegram: http 502: Bad Gateway")
 	b.pages[0] = []telegram.Update{press(2, 101, reader, dataDislike)}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(disliked) != "[Huge]" {
@@ -330,7 +349,7 @@ func TestFeedbackClickAnswerFailures(t *testing.T) {
 	}
 	// Telegram sends the same page again (confirmation lost): same result.
 	b.answerErr, b.editErr = nil, nil
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if liked, disliked, _ := a.Store.Feedback(ctx, 20); len(liked) != 0 || fmt.Sprint(disliked) != "[Huge]" {
@@ -346,7 +365,7 @@ func TestFeedbackClicksUnansweredOnStoreFailure(t *testing.T) {
 	b := withFeedback(a)
 	b.pages[0] = []telegram.Update{press(1, 101, reader, dataLike)}
 	a.Store.Close()
-	if err := a.readFeedback(context.Background()); err == nil {
+	if err := a.ReadFeedback(context.Background()); err == nil {
 		t.Fatal("want store error")
 	}
 	// Not stored: not answered or marked, and the click comes back.
@@ -384,7 +403,10 @@ func TestFeedbackSlowTelegramSkipsAnswers(t *testing.T) {
 		return hang(ctx)
 	}
 	b.pages[0] = []telegram.Update{press(1, 101, reader, dataDislike), press(2, 101, reader, dataLike)}
-	if err := a.Poll(ctx); err != nil {
+	// The run's deadline (a.until stands in for the time left before it).
+	rctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	if err := a.ReadFeedback(rctx); err != nil {
 		t.Fatal(err)
 	}
 	// The votes are stored and the page confirmed; one answer was tried, the
@@ -392,7 +414,7 @@ func TestFeedbackSlowTelegramSkipsAnswers(t *testing.T) {
 	if liked, _, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[Huge]" {
 		t.Fatalf("liked=%q", liked)
 	}
-	if fmt.Sprint(b.offsets) != "[0 0 3]" || len(b.answers) != 1 || len(b.edits) != 0 {
+	if fmt.Sprint(b.offsets) != "[0 3]" || len(b.answers) != 1 || len(b.edits) != 0 {
 		t.Fatalf("offsets %v answers %q edits %q", b.offsets, b.answers, b.edits)
 	}
 }
@@ -474,7 +496,7 @@ func TestFeedbackNumberedReplies(t *testing.T) {
 		reply(14, 101, reader, "/bad 99999999999999999999999"),   // out of range
 	}
 	for range 2 { // Telegram sends the same page again: same result
-		if err := a.Poll(ctx); err != nil {
+		if err := a.ReadFeedback(ctx); err != nil {
 			t.Fatal(err)
 		}
 		liked, disliked, err := a.Store.Feedback(ctx, 20)
@@ -490,7 +512,7 @@ func TestFeedbackNumberedReplies(t *testing.T) {
 	// fails the poll nor loses the vote.
 	a.Feedback.React = func(context.Context, int64, string) error { return errors.New("telegram: http 502: Bad Gateway") }
 	b.pages[0] = []telegram.Update{reply(20, 101, reader, "/good 3")}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[D B A]" || len(disliked) != 0 {
@@ -548,7 +570,7 @@ func TestFeedbackNumberedWithoutReply(t *testing.T) {
 		at(reply(11, 0, reader, "/good 1 4"), 29*time.Minute), // a later vote wins: F, line 4 out of range
 	}
 	for range 2 { // Telegram sends the same page again: same result
-		if err := a.Poll(ctx); err != nil {
+		if err := a.ReadFeedback(ctx); err != nil {
 			t.Fatal(err)
 		}
 		liked, disliked, err := a.Store.Feedback(ctx, 20)
@@ -631,7 +653,7 @@ func TestDigestNumberedParts(t *testing.T) {
 	// Without a reply, the numbers of a digest of several parts are
 	// ambiguous (even if a part was rejected): ignored.
 	b.pages[0] = []telegram.Update{reply(1, 101, reader, "/good 1"), reply(2, 0, reader, "/bad 1")}
-	if err := a.Poll(ctx); err != nil {
+	if err := a.ReadFeedback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[T"+first[1:]+"]" || len(disliked) != 0 {

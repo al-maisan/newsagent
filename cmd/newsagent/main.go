@@ -1,16 +1,19 @@
 // Command newsagent watches tech news sources and your X timeline and keeps
 // you up to date via Telegram.
 //
-// Usage: newsagent [-config path] poll|digest|hourly
+// Usage: newsagent [-config path] poll|digest|hourly|feedback
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -35,28 +38,46 @@ const (
 	checkBudget = llm.CheckTimeout + checkMargin
 )
 
+// feedbackTimeout bounds one feedback run. It runs every minute, so it ends
+// well within the minute and TimeoutStartSec (55s) of
+// newsagent-feedback.service; votes it could not confirm in time come back
+// in the next run.
+const feedbackTimeout = 45 * time.Second
+
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	if err := run(); err != nil {
+	if err := run(os.Args[1:], os.Getenv, telegram.BaseURL, nil); err != nil {
 		slog.Error("failed", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	cfgPath := flag.String("config", "/etc/newsagent/config.json", "config file")
-	flag.Parse()
-	cmd := flag.Arg(0)
-	if flag.NArg() != 1 || (cmd != "poll" && cmd != "digest" && cmd != "hourly") {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly")
+// run runs the command in args. Telegram is reached at tgURL, with tgHTTP
+// (nil: the client the sources use).
+func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.Client) error {
+	fs := flag.NewFlagSet("newsagent", flag.ContinueOnError)
+	cfgPath := fs.String("config", "/etc/newsagent/config.json", "config file")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	cfg, err := config.Load(*cfgPath, os.Getenv)
+	cmd := fs.Arg(0)
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback")
+	}
+	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
 		return err
 	}
+	timeout := runTimeout
+	if cmd == "feedback" {
+		if !cfg.Telegram.Feedback {
+			return nil // no votes to read: no Telegram call, no database
+		}
+		timeout = feedbackTimeout
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	ctx, cancel = context.WithTimeout(ctx, runTimeout)
+	ctx, cancel = context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	st, err := store.Open(cfg.DBPath)
@@ -64,6 +85,19 @@ func run() error {
 		return err
 	}
 	defer st.Close()
+	hc := sources.NewClient()
+	tg := &telegram.Client{HTTP: cmp.Or(tgHTTP, hc), BaseURL: tgURL, Token: cfg.Secrets.TelegramToken, ChatID: cfg.Telegram.ChatID}
+	var fb *app.Feedback
+	if cfg.Telegram.Feedback {
+		chat, _ := cfg.FeedbackChatID() // validated in config.Load
+		fb = &app.Feedback{ChatID: chat, SendID: tg.SendID, Updates: tg.Updates, Answer: tg.AnswerCallback, EditKeyboard: tg.EditKeyboard,
+			React: tg.React}
+	}
+	if cmd == "feedback" {
+		// Only votes: the only reader of the bot's updates.
+		a := &app.App{Store: st, Now: time.Now, Feedback: fb}
+		return a.ReadFeedback(ctx)
+	}
 	// Replies are not in the account feeds when excluded, so they get no
 	// digest priority there either.
 	if cfg.X.Enabled && !cfg.X.ExcludeReplies {
@@ -78,12 +112,10 @@ func run() error {
 			slog.Warn("feed uses plain http: its content can be changed in transit", "feed", f.Name)
 		}
 	}
-	hc := sources.NewClient()
 	drop, err := app.DropPattern(cfg.Filter.Drop)
 	if err != nil {
 		return fmt.Errorf("filter.drop: %w", err)
 	}
-	tg := &telegram.Client{HTTP: hc, BaseURL: telegram.BaseURL, Token: cfg.Secrets.TelegramToken, ChatID: cfg.Telegram.ChatID}
 	a := &app.App{
 		Store: st,
 		Model: &llm.Claude{
@@ -116,11 +148,9 @@ func run() error {
 		RescoreHN:     cfg.Thresholds.RescoreHNPoints,
 		RescoreX:      cfg.Thresholds.RescoreXLikes,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
+		Feedback:      fb,
 	}
-	if cfg.Telegram.Feedback {
-		chat, _ := cfg.FeedbackChatID() // validated in config.Load
-		a.Feedback = &app.Feedback{ChatID: chat, SendID: tg.SendID, Updates: tg.Updates, Answer: tg.AnswerCallback, EditKeyboard: tg.EditKeyboard,
-			React: tg.React}
+	if fb != nil {
 		a.Model.(*llm.Claude).Feedback = func(ctx context.Context) ([]string, []string, error) {
 			return st.Feedback(ctx, llm.MaxFeedbackTitles)
 		}

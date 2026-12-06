@@ -66,20 +66,16 @@ func voteKeyboard(chosen int) *telegram.InlineKeyboard {
 	return &telegram.InlineKeyboard{Rows: [][]telegram.Button{{{Text: up, Data: dataLike}, {Text: down, Data: dataDislike}}}}
 }
 
-// maxFeedbackPages and feedbackTimeout cap the getUpdates calls per poll,
-// so reading votes never holds up scoring for long. Updates of a page that
-// was not confirmed come back in the next poll and are applied again, which
-// gives the same result.
-const (
-	maxFeedbackPages = 10
-	feedbackTimeout  = time.Minute
-)
+// maxFeedbackPages caps the getUpdates calls per run; the caller's
+// deadline caps its time. Updates of a page that was not confirmed come back
+// in the next run and are applied again, which gives the same result.
+const maxFeedbackPages = 10
 
 // clickTimeout caps each answer to a button click, each button edit and
 // each reaction confirming a numbered reply.
 // They are cosmetic (the votes are stored by then), so they stop once less
-// than clickTimeout+clickReserve of the feedback time is left: the reserve
-// is for reading, and so confirming, the next page of updates.
+// than clickTimeout+clickReserve is left before the run's deadline: the
+// reserve is for reading, and so confirming, the next page of updates.
 const (
 	clickTimeout = 5 * time.Second
 	clickReserve = 15 * time.Second
@@ -97,19 +93,19 @@ const maxVoteLines = 20
 // countedReaction is set on a numbered vote that counted.
 const countedReaction = "👌"
 
-// readFeedback applies the reader's new votes. Each page of updates is
-// confirmed to Telegram (by asking for the next one) only after its votes
-// are stored, so a failure never loses a vote. Telegram's own confirmation
-// is the read position: update ids may jump after a week without updates,
-// so a stored offset could skip new ones. Button clicks are answered only
-// after their page's votes are stored.
-func (a *App) readFeedback(ctx context.Context) error {
+// ReadFeedback applies the reader's new votes (nil Feedback: nothing to do).
+// The feedback command runs it every minute; nothing else may read the
+// bot's updates. Each page of updates is confirmed to Telegram (by asking
+// for the next one) only after its votes are stored, so a failure never
+// loses a vote. Telegram's own confirmation is the read position: update
+// ids may jump after a week without updates, so a stored offset could skip
+// new ones. Button clicks are answered only after their page's votes are
+// stored.
+func (a *App) ReadFeedback(ctx context.Context) error {
 	f := a.Feedback
 	if f == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
-	defer cancel()
 	var offset int64
 	counts := map[store.VoteResult]int{}
 	clicks := clickStats{}

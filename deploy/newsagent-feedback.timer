@@ -1,0 +1,11 @@
+[Unit]
+Description=newsagent feedback (votes) every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+# No catch-up after downtime: the next run reads all pending votes.
+Persistent=false
+
+[Install]
+WantedBy=timers.target
