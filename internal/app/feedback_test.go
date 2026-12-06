@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -616,25 +617,106 @@ func TestCommand(t *testing.T) {
 	}
 }
 
-// Lines are numbered per message part; a vote picks lines of the part it
-// replies to, and a rejected part's items stay pending.
-func TestDigestNumberedParts(t *testing.T) {
+// longDigestApp returns an app with feedback on whose digest has n lines,
+// line i showing item (i-1)%10+1 (titles T1..T10) with text "E<i> " and
+// pad bytes, so the digest is split into several messages.
+func longDigestApp(t *testing.T, n, pad int) *App {
+	t.Helper()
 	var entries []llm.Entry
 	var items []store.Item
 	scores := map[string]int{}
-	for i := 1; i <= 8; i++ {
+	for i := 1; i <= 10; i++ {
 		title := fmt.Sprint("T", i)
 		scores[title] = 7
 		items = append(items, item(fmt.Sprint(i), title))
-		entries = append(entries, llm.Entry{Text: fmt.Sprint("E", i, " ", strings.Repeat("x", 590)), ItemIDs: []int64{int64(i)}})
+	}
+	for i := 1; i <= n; i++ {
+		entries = append(entries, llm.Entry{Text: fmt.Sprint("E", i, " ", strings.Repeat("x", pad)), ItemIDs: []int64{int64((i-1)%10 + 1)}})
 	}
 	m := &fakeModel{scores: scores, sections: []llm.Section{{Heading: "Long", Entries: entries}}}
 	a, _ := newApp(t, m, items)
-	b := withFeedback(a)
-	ctx := context.Background()
-	if err := a.Poll(ctx); err != nil {
+	if err := a.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	return a
+}
+
+// lineNumbers returns the numbers that start the lines of a digest message.
+func lineNumbers(msg string) []int {
+	var out []int
+	for _, l := range strings.Split(msg, "\n") {
+		if n, rest, ok := strings.Cut(l, ". E"); ok {
+			if v, err := strconv.Atoi(n); err == nil && strings.HasPrefix(rest, strings.Split(l, ". ")[0]+" ") {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+// Lines are numbered straight through all messages of a digest (also past
+// 99, and no part grows past chunkLimit); a numbered vote replying to any
+// of them, or sent without a reply, picks lines of the whole digest.
+func TestDigestNumberedThrough(t *testing.T) {
+	const lines = 150
+	a := longDigestApp(t, lines, 60)
+	b := withFeedback(a)
+	ctx := context.Background()
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.sent) < 3 {
+		t.Fatalf("want 3+ messages, got %d", len(b.sent))
+	}
+	next := 1
+	for mid := int64(101); mid <= 100+int64(len(b.sent)); mid++ {
+		p := b.sent[mid]
+		if len(p) > chunkLimit || strings.Contains(p, bullet) {
+			t.Fatalf("message %d: %d bytes or bullet left", mid, len(p))
+		}
+		for _, n := range lineNumbers(p) {
+			if n != next {
+				t.Fatalf("message %d: line %d, want %d", mid, n, next)
+			}
+			next++
+		}
+	}
+	if next != lines+1 {
+		t.Fatalf("numbered %d lines, want %d", next-1, lines)
+	}
+	var reacted []string
+	a.Feedback.React = func(_ context.Context, mid int64, emoji string) error {
+		reacted = append(reacted, fmt.Sprintf("%d %s", mid, emoji))
+		return nil
+	}
+	last := 100 + int64(len(b.sent))
+	b.pages[0] = []telegram.Update{
+		reply(1, 102, reader, "/good 1"),                    // line 1 (message 101) by reply to 102: T1
+		reply(2, 101, reader, "/good 149"),                  // last message's line: T9
+		reply(3, 0, reader, "/bad 2 105"),                   // no reply, split digest: T2, T5
+		reply(4, last, reader, "/bad 151"),                  // out of range
+		reply(5, 0, reader, "/good 0 "+fmt.Sprint(lines+1)), // out of range
+	}
+	for range 2 { // Telegram sends the same page again: same result
+		if err := a.ReadFeedback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		liked, disliked, err := a.Store.Feedback(ctx, 20)
+		if err != nil || fmt.Sprint(liked) != "[T9 T1]" || fmt.Sprint(disliked) != "[T5 T2]" {
+			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
+		}
+	}
+	if fmt.Sprint(reacted) != "[1001 👌 1002 👌 1003 👌 1001 👌 1002 👌 1003 👌]" {
+		t.Fatalf("reactions %q", reacted)
+	}
+}
+
+// A rejected part's lines keep their numbers in the other parts and can't
+// be voted on; its items stay pending.
+func TestDigestNumberedRejectedPart(t *testing.T) {
+	a := longDigestApp(t, 8, 590)
+	b := withFeedback(a)
+	ctx := context.Background()
 	sendID := a.Feedback.SendID
 	a.Feedback.SendID = func(ctx context.Context, s string, kb *telegram.InlineKeyboard) (int64, error) {
 		if strings.Contains(s, "E1 ") {
@@ -646,18 +728,19 @@ func TestDigestNumberedParts(t *testing.T) {
 		t.Fatalf("want one part rejected and one sent, err=%v sent=%v", err, b.sent)
 	}
 	p := b.sent[101]
-	if !strings.HasPrefix(p, "1. E") || strings.Contains(p, bullet) || len(p) > chunkLimit {
-		t.Fatalf("bad second part %q", p)
+	nums := lineNumbers(p)
+	if len(nums) == 0 || nums[0] == 1 || len(p) > chunkLimit {
+		t.Fatalf("second part not numbered on: %v %q", nums, p)
 	}
-	first, _, _ := strings.Cut(p[3:], " ")
-	// Without a reply, the numbers of a digest of several parts are
-	// ambiguous (even if a part was rejected): ignored.
-	b.pages[0] = []telegram.Update{reply(1, 101, reader, "/good 1"), reply(2, 0, reader, "/bad 1")}
-	if err := a.ReadFeedback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[T"+first[1:]+"]" || len(disliked) != 0 {
-		t.Fatalf("line 1 of part 2 (%s): liked %q disliked %q", first, liked, disliked)
+	first := fmt.Sprint(nums[0])
+	b.pages[0] = []telegram.Update{reply(1, 0, reader, "/good "+first), reply(2, 101, reader, "/bad 1")}
+	for range 2 {
+		if err := a.ReadFeedback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[T"+first+"]" || len(disliked) != 0 {
+			t.Fatalf("line %s: liked %q disliked %q", first, liked, disliked)
+		}
 	}
 	pending, err := a.Store.PendingDigest(ctx, false, a.DigestScore, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
 	if err != nil || len(pending) == 0 || pending[0].Title != "T1" {
@@ -665,23 +748,55 @@ func TestDigestNumberedParts(t *testing.T) {
 	}
 }
 
-func TestNumberLines(t *testing.T) {
-	// Line 1 is cut over parts 1 and 2; line 2 is in part 2. Part 2 starts
-	// inside line 1: only line 2 is numbered there.
-	msg := "T\n• aaaa bbbb\n• cc"
-	spans := []span{{2, 15, []int64{1, 2}}, {16, 22, []int64{3}}}
-	for _, c := range []struct {
-		p     telegram.Part
-		text  string
-		lines string
-	}{
-		{telegram.Part{Text: msg[:10], Start: 0, End: 10}, "T\n1. aaaa", "[[1 2]]"},
-		{telegram.Part{Text: msg[11:], Start: 11, End: len(msg)}, "bbbb\n1. cc", "[[3]]"},
-		{telegram.Part{Text: msg, Start: 0, End: len(msg)}, "T\n1. aaaa bbbb\n2. cc", "[[1 2] [3]]"},
+// Digests recorded before lines were numbered through (no digest id) keep
+// their per-message numbers; a vote without a reply on such a split digest
+// is ignored.
+func TestFeedbackOldSplitDigest(t *testing.T) {
+	a, b := numberedApp(t) // digest 101: 1. A B, 2. C, 3. D, 4. E
+	ctx := context.Background()
+	for _, m := range []store.Sent{
+		{MessageID: 201, Items: []int64{1, 3}, Lines: [][]int64{{1}, {3}}, Parts: 2},
+		{MessageID: 202, Items: []int64{4}, Lines: [][]int64{{4}}, Parts: 2},
 	} {
-		text, lines := numberLines(c.p, spans)
-		if text != c.text || fmt.Sprint(lines) != c.lines {
-			t.Errorf("part %d-%d: %q %v", c.p.Start, c.p.End, text, lines)
+		if err := a.Store.RecordMessage(ctx, m, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := func(u telegram.Update) telegram.Update {
+		u.Message.Date = now.Add(2 * time.Minute).Unix()
+		return u
+	}
+	b.pages[0] = []telegram.Update{
+		at(reply(1, 202, reader, "/good 1")), // 202's line 1: D
+		at(reply(2, 202, reader, "/good 2")), // 202 has one line
+		at(reply(3, 0, reader, "/bad 1")),    // old split digest: ignored
+		at(reply(4, 101, reader, "/bad 2")),  // C
+	}
+	if err := a.ReadFeedback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if liked, disliked, _ := a.Store.Feedback(ctx, 20); fmt.Sprint(liked) != "[D]" || fmt.Sprint(disliked) != "[C]" {
+		t.Fatalf("liked %q disliked %q", liked, disliked)
+	}
+}
+
+func TestPartLines(t *testing.T) {
+	// Line 1 is cut over parts 1 and 2; line 2 is in part 2. Part 2 starts
+	// inside line 1: only line 2 belongs to it.
+	msg := "T\n1. aaaa bbbb\n2. cc"
+	spans := []span{{2, 15, []int64{1, 2}}, {16, 21, []int64{3}}}
+	for _, c := range []struct {
+		p      telegram.Part
+		before int
+		lines  string
+	}{
+		{telegram.Part{Text: msg[:10], Start: 0, End: 10}, 0, "[[1 2]]"},
+		{telegram.Part{Text: msg[11:], Start: 11, End: len(msg)}, 1, "[[3]]"},
+		{telegram.Part{Text: msg, Start: 0, End: len(msg)}, 0, "[[1 2] [3]]"},
+	} {
+		before, lines := partLines(spans, c.p)
+		if before != c.before || fmt.Sprint(lines) != c.lines {
+			t.Errorf("part %d-%d: %d %v", c.p.Start, c.p.End, before, lines)
 		}
 	}
 }

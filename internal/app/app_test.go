@@ -593,18 +593,24 @@ func TestRenderDigestSpans(t *testing.T) {
 		{Heading: "H1", Entries: []llm.Entry{{Text: "one", ItemIDs: []int64{1, 2, 1, 99}}}},
 		{Heading: "H2", Entries: []llm.Entry{{Text: "two", ItemIDs: []int64{2}}, {Text: "none", ItemIDs: []int64{99}}}},
 	}
-	msg, ids, spans := a.renderDigest("T", sections, items, now)
-	if fmt.Sprint(ids) != "[1 2 3]" || len(spans) != 3 {
-		t.Fatalf("ids %v spans %v", ids, spans)
-	}
-	want := []struct {
-		prefix string
-		ids    string
-	}{{"• one ", "[1 2]"}, {"• two ", "[2]"}, {"• C ", "[3]"}}
-	for i, s := range spans {
-		line := msg[s.start:s.end]
-		if !strings.HasPrefix(line, want[i].prefix) || strings.Contains(line, "\n") || fmt.Sprint(s.ids) != want[i].ids {
-			t.Errorf("span %d: %q %v", i, line, s.ids)
+	// With feedback, lines are numbered instead of bulleted.
+	for _, marks := range [][]string{{"• ", "• ", "• "}, {"1. ", "2. ", "3. "}} {
+		if marks[0] == "1. " {
+			withFeedback(a)
+		}
+		msg, ids, spans := a.renderDigest("T", sections, items, now)
+		if fmt.Sprint(ids) != "[1 2 3]" || len(spans) != 3 {
+			t.Fatalf("ids %v spans %v", ids, spans)
+		}
+		want := []struct {
+			prefix string
+			ids    string
+		}{{marks[0] + "one ", "[1 2]"}, {marks[1] + "two ", "[2]"}, {marks[2] + "C ", "[3]"}}
+		for i, s := range spans {
+			line := msg[s.start:s.end]
+			if !strings.HasPrefix(line, want[i].prefix) || strings.Contains(line, "\n") || fmt.Sprint(s.ids) != want[i].ids {
+				t.Errorf("span %d: %q %v", i, line, s.ids)
+			}
 		}
 	}
 }

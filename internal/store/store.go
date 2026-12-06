@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS sent_messages (
 	item_id    INTEGER NOT NULL,
 	sent_at    INTEGER NOT NULL,
 	parts      INTEGER,
+	digest_id  INTEGER,
 	PRIMARY KEY (message_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS sent_messages_sent ON sent_messages (sent_at);
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS sent_lines (
 	line       INTEGER NOT NULL,
 	item_id    INTEGER NOT NULL,
 	sent_at    INTEGER NOT NULL,
+	digest_id  INTEGER,
 	PRIMARY KEY (message_id, line, item_id)
 );
 CREATE INDEX IF NOT EXISTS sent_lines_sent ON sent_lines (sent_at);
@@ -168,7 +170,9 @@ func Open(path string) (*Store, error) {
 }
 
 // migrate adds columns that databases created by older versions lack.
-// Messages recorded before sent_messages had parts keep it NULL (unknown).
+// Messages recorded before sent_messages had parts keep it NULL (unknown);
+// messages and lines recorded before they had a digest_id keep it NULL
+// (lines numbered per message).
 // The check and the ALTERs run in one write transaction (BEGIN IMMEDIATE),
 // so units that start at the same time upgrade the database only once.
 // A new canon_url column is filled in for the stored items; they are not
@@ -200,6 +204,8 @@ func migrate(db *sql.DB) error {
 		{"items", "dup_of", "INTEGER"},
 		{"items", "steering", "INTEGER NOT NULL DEFAULT 0"},
 		{"sent_messages", "parts", "INTEGER"},
+		{"sent_messages", "digest_id", "INTEGER"},
+		{"sent_lines", "digest_id", "INTEGER"},
 	} {
 		var n int
 		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.name).Scan(&n)
@@ -214,7 +220,7 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	for _, ix := range []string{`items_canon ON items (canon_url)`, `items_dup ON items (dup_of)`} {
+	for _, ix := range []string{`items_canon ON items (canon_url)`, `items_dup ON items (dup_of)`, `sent_lines_digest ON sent_lines (digest_id, line)`} {
 		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+ix); err != nil {
 			conn.ExecContext(ctx, `ROLLBACK`)
 			return err
@@ -757,30 +763,57 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
 	return n, tx.Commit()
 }
 
+// Sent is a sent Telegram message that shows items, as RecordMessage
+// records it.
+type Sent struct {
+	MessageID int64
+	Items     []int64 // the items the message shows
+	// Lines are the items of each numbered line of the message: Lines[i] is
+	// line LinesBefore+i+1.
+	Lines       [][]int64
+	LinesBefore int
+	// Parts is 0 for a ping, else the number of messages of the digest the
+	// message is a part of.
+	Parts int
+	// Digest is an id unique to the digest send the message is a part of
+	// (0 for a ping). Its messages number their lines straight through, so
+	// a line number refers to the whole digest. 0 with Parts > 0 records a
+	// digest message as older versions did: lines numbered per message,
+	// from 1.
+	Digest int64
+}
+
 // RecordMessage remembers which items a sent Telegram message shows, and
-// the items of each of its numbered lines (lines[0] is line 1), so the
-// reader's vote on it, or on its lines, can be attributed. parts is 0 for a
-// ping, else the number of message parts of the digest the message is a
-// part of.
-func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []int64, lines [][]int64, parts int, now time.Time) error {
-	if parts < 0 {
-		return fmt.Errorf("record message: bad parts %d", parts)
+// the items of each of its numbered lines, so the reader's vote on it, or
+// on its lines, can be attributed.
+func (s *Store) RecordMessage(ctx context.Context, m Sent, now time.Time) error {
+	switch {
+	case m.Parts < 0 || m.Digest < 0 || m.LinesBefore < 0:
+		return fmt.Errorf("record message: bad parts %d, digest %d or lines before %d", m.Parts, m.Digest, m.LinesBefore)
+	case m.Parts == 0 && m.Digest != 0:
+		return errors.New("record message: digest id on a ping")
+	case m.Digest == 0 && m.LinesBefore != 0:
+		return errors.New("record message: lines numbered on from another message without a digest id")
+	}
+	var digest any // NULL without a digest id
+	if m.Digest != 0 {
+		digest = m.Digest
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, id := range itemIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_messages (message_id, item_id, sent_at, parts) VALUES (?, ?, ?, ?)`,
-			messageID, id, now.Unix(), parts); err != nil {
+	for _, id := range m.Items {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_messages (message_id, item_id, sent_at, parts, digest_id) VALUES (?, ?, ?, ?, ?)`,
+			m.MessageID, id, now.Unix(), m.Parts, digest); err != nil {
 			return err
 		}
 	}
-	for i, ids := range lines {
+	for i, ids := range m.Lines {
 		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_lines (message_id, line, item_id, sent_at) VALUES (?, ?, ?, ?)`,
-				messageID, i+1, id, now.Unix()); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sent_lines (message_id, line, item_id, sent_at, digest_id) VALUES (?, ?, ?, ?, ?)`,
+				m.MessageID, m.LinesBefore+i+1, id, now.Unix(), digest); err != nil {
 				return err
 			}
 		}
@@ -790,10 +823,11 @@ func (s *Store) RecordMessage(ctx context.Context, messageID int64, itemIDs []in
 
 // Vote is the reader's vote on a sent message: +1 (liked), -1 (disliked) or
 // 0 (vote withdrawn). At is when the reader voted. Lines, if set, are the
-// numbers of the message's lines voted on (+1 or -1 only); otherwise the
-// vote is on the whole message. Latest, for a vote with Lines, means the
+// numbers of the lines voted on (+1 or -1 only): lines of the message's
+// whole digest if it has a digest id, else of the message only; otherwise
+// the vote is on the whole message. Latest, for a vote with Lines, means the
 // message is not known (MessageID is ignored): the vote is on the latest
-// digest message sent at or before At.
+// digest sent at or before At.
 type Vote struct {
 	MessageID int64
 	Value     int
@@ -820,7 +854,8 @@ const (
 	// a kind (it may be a ping or a digest part); the vote was ignored.
 	VoteNoDigest
 	// VoteSplitDigest: a Latest vote's digest went out in several messages,
-	// each numbered from 1, so its lines are ambiguous; the vote was ignored.
+	// each numbered from 1 (recorded by an older version, without a digest
+	// id), so its lines are ambiguous; the vote was ignored.
 	VoteSplitDigest
 )
 
@@ -830,12 +865,13 @@ const (
 // recorded (alarms, other programs' messages, pruned) are ignored, and so
 // are votes on messages showing more than maxItems items: such a vote is
 // likely about the whole digest, not each item in it. A vote with Lines
-// counts for the items of those lines of the message, whatever their number;
-// line numbers the message lacks are ignored. A Latest vote counts for the
-// latest digest message sent at or before its time, if that digest went out
-// in one message within LatestDigestWindow. It returns what it did with each vote, in the order of
-// votes, and how many line numbers it ignored; results only hold once the
-// transaction committed, i.e. if err is nil.
+// counts for the items of those lines of the message's digest (of the
+// message only if it has no digest id), whatever their number; line numbers
+// the digest lacks are ignored. A Latest vote counts for the latest digest
+// sent at or before its time within LatestDigestWindow, if it has a digest
+// id or went out in one message. It returns what it did with each vote, in
+// the order of votes, and how many line numbers it ignored; results only
+// hold once the transaction committed, i.e. if err is nil.
 func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]VoteResult, int, error) {
 	if len(votes) == 0 {
 		return nil, 0, nil
@@ -910,20 +946,23 @@ const LatestDigestWindow = 24 * time.Hour
 
 // latestDigest returns the id of the latest message sent at or before at,
 // and at most LatestDigestWindow before it, that is not a ping
-// (VoteApplied), if it is a whole digest of one message.
+// (VoteApplied), if it has a digest id (its lines are numbered through the
+// whole digest) or is a whole digest of one message.
 // Recording a message is the last step of sending it, so a digest sent
 // after at was recorded after at too, and never counts.
 func latestDigest(ctx context.Context, tx *sql.Tx, at time.Time) (VoteResult, int64, error) {
 	var mid int64
-	var parts sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT message_id, parts FROM sent_messages
+	var parts, digest sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT message_id, parts, digest_id FROM sent_messages
 		WHERE sent_at <= ? AND sent_at >= ? AND (parts IS NULL OR parts > 0) ORDER BY sent_at DESC, message_id DESC LIMIT 1`,
-		at.Unix(), at.Add(-LatestDigestWindow).Unix()).Scan(&mid, &parts)
+		at.Unix(), at.Add(-LatestDigestWindow).Unix()).Scan(&mid, &parts, &digest)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return VoteNoDigest, 0, nil
 	case err != nil:
 		return 0, 0, err
+	case digest.Valid:
+		return VoteApplied, mid, nil
 	case !parts.Valid:
 		return VoteNoDigest, 0, nil
 	case parts.Int64 > 1:
@@ -933,16 +972,25 @@ func latestDigest(ctx context.Context, tx *sql.Tx, at time.Time) (VoteResult, in
 }
 
 // applyLines applies a vote on lines of a recorded message to the items of
-// those lines. It returns VoteNoLine if the message has none of the lines,
-// and how many of the line numbers it lacks.
+// those lines: lines of its whole digest if it has a digest id, else of the
+// message only. It returns VoteNoLine if none of the lines exist, and how
+// many of the line numbers are missing.
 func applyLines(ctx context.Context, tx *sql.Tx, v Vote) (VoteResult, int, error) {
 	if v.Value != 1 && v.Value != -1 {
 		return 0, 0, fmt.Errorf("apply votes: bad line vote %d", v.Value)
 	}
+	var digest sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT digest_id FROM sent_messages WHERE message_id = ? LIMIT 1`, v.MessageID).Scan(&digest); err != nil {
+		return 0, 0, err
+	}
+	where, key := `l.message_id = ?`, v.MessageID
+	if digest.Valid {
+		where, key = `l.digest_id = ?`, digest.Int64
+	}
 	r, missing := VoteNoLine, 0
 	for _, l := range v.Lines {
 		var n int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_lines WHERE message_id = ? AND line = ?`, v.MessageID, l).Scan(&n); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_lines l WHERE `+where+` AND l.line = ?`, key, l).Scan(&n); err != nil {
 			return 0, 0, err
 		}
 		if n == 0 {
@@ -951,9 +999,9 @@ func applyLines(ctx context.Context, tx *sql.Tx, v Vote) (VoteResult, int, error
 		}
 		r = VoteApplied
 		if _, err := tx.ExecContext(ctx, `INSERT INTO feedback (item_id, title, vote, voted_at)
-			SELECT i.id, i.title, ?, ? FROM sent_lines l JOIN items i ON i.id = l.item_id WHERE l.message_id = ? AND l.line = ?
+			SELECT i.id, i.title, ?, ? FROM sent_lines l JOIN items i ON i.id = l.item_id WHERE `+where+` AND l.line = ?
 			ON CONFLICT (item_id) DO UPDATE SET title = excluded.title, vote = excluded.vote, voted_at = excluded.voted_at`,
-			v.Value, v.At.Unix(), v.MessageID, l); err != nil {
+			v.Value, v.At.Unix(), key, l); err != nil {
 			return 0, 0, err
 		}
 	}

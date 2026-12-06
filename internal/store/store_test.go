@@ -1160,10 +1160,10 @@ func TestFeedbackVotes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Message 10 is a ping of item 1, message 11 a digest part with 2 and 3.
-	if err := s.RecordMessage(ctx, 10, []int64{1}, nil, 0, now); err != nil {
+	if err := s.RecordMessage(ctx, Sent{MessageID: 10, Items: []int64{1}}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordMessage(ctx, 11, []int64{2, 3, 3}, nil, 0, now); err != nil {
+	if err := s.RecordMessage(ctx, Sent{MessageID: 11, Items: []int64{2, 3, 3}}, now); err != nil {
 		t.Fatal(err)
 	}
 	votes := []Vote{
@@ -1236,10 +1236,10 @@ func TestFeedbackLineVotes(t *testing.T) {
 	}
 	// Message 20: line 1 shows items 1 and 2 (one story), line 2 item 3,
 	// line 3 item 4; message 21 is a ping without lines.
-	if err := s.RecordMessage(ctx, 20, []int64{1, 2, 3, 4}, [][]int64{{1, 2}, {3}, {4}}, 1, now); err != nil {
+	if err := s.RecordMessage(ctx, Sent{MessageID: 20, Items: []int64{1, 2, 3, 4}, Lines: [][]int64{{1, 2}, {3}, {4}}, Parts: 1}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordMessage(ctx, 21, []int64{5}, nil, 0, now); err != nil {
+	if err := s.RecordMessage(ctx, Sent{MessageID: 21, Items: []int64{5}}, now); err != nil {
 		t.Fatal(err)
 	}
 	votes := []Vote{
@@ -1291,7 +1291,7 @@ func TestOpenAddsFeedbackTables(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.RecordMessage(context.Background(), 1, []int64{1}, [][]int64{{1}}, 1, time.Now()); err != nil {
+		if err := s.RecordMessage(context.Background(), Sent{MessageID: 1, Items: []int64{1}, Lines: [][]int64{{1}}, Parts: 1}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := s.Feedback(context.Background(), 1); err != nil {
@@ -1310,8 +1310,9 @@ func TestApplyVotesLatestDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := strings.Replace(schema, "\tparts      INTEGER,\n", "", 1)
-	if old == schema {
-		t.Fatal("parts column not found in schema")
+	old = strings.ReplaceAll(old, "\tdigest_id  INTEGER,\n", "")
+	if strings.Count(schema, "digest_id")-strings.Count(old, "digest_id") != 2 || strings.Contains(old, "parts") {
+		t.Fatal("parts or digest_id columns not found in schema")
 	}
 	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 	if _, err := db.Exec(old); err != nil {
@@ -1351,11 +1352,11 @@ func TestApplyVotesLatestDigest(t *testing.T) {
 		for _, id := range r.ids {
 			lines = append(lines, []int64{id})
 		}
-		if err := s.RecordMessage(ctx, r.mid, r.ids, lines, r.parts, r.at); err != nil {
+		if err := s.RecordMessage(ctx, Sent{MessageID: r.mid, Items: r.ids, Lines: lines, Parts: r.parts}, r.at); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.RecordMessage(ctx, 15, []int64{1}, nil, -1, at(50)); err == nil {
+	if err := s.RecordMessage(ctx, Sent{MessageID: 15, Items: []int64{1}, Parts: -1}, at(50)); err == nil {
 		t.Fatal("negative parts accepted")
 	}
 	votes := []Vote{
@@ -1386,6 +1387,106 @@ func TestApplyVotesLatestDigest(t *testing.T) {
 	}
 }
 
+// Digests sent since #113 number their lines straight through all their
+// messages: a numbered vote replying to any of them, or without a reply,
+// picks lines of the whole digest. Messages recorded before (no digest_id
+// column yet, or digest 0) keep numbers per message.
+func TestApplyVotesDigestLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.ReplaceAll(schema, "\tdigest_id  INTEGER,\n", "")
+	if strings.Contains(old, "digest_id") {
+		t.Fatal("digest_id columns not found in schema")
+	}
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	// Before #113: a digest of two messages 10 and 11, each with line 1.
+	for _, r := range [][2]int64{{10, 1}, {11, 2}} {
+		if _, err := db.Exec(`INSERT INTO sent_messages (message_id, item_id, sent_at, parts) VALUES (?, ?, ?, 2)`, r[0], r[1], at(0).Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO sent_lines (message_id, line, item_id, sent_at) VALUES (?, 1, ?, ?)`, r[0], r[1], at(0).Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	var items []Item
+	for i := 1; i <= 9; i++ {
+		items = append(items, Item{Source: "a", ExtID: fmt.Sprint(i), Title: fmt.Sprint("t", i), URL: fmt.Sprint("u/", i)})
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	// Digest 20 of three messages: 20 has lines 1 (items 3, 4) and 2 (5),
+	// 21 lines 3 (6) and 4 (7), 22 line 5 (8). Then a ping, 23.
+	for _, m := range []Sent{
+		{MessageID: 20, Items: []int64{3, 4, 5}, Lines: [][]int64{{3, 4}, {5}}, Parts: 3, Digest: 20},
+		{MessageID: 21, Items: []int64{6, 7}, Lines: [][]int64{{6}, {7}}, LinesBefore: 2, Parts: 3, Digest: 20},
+		{MessageID: 22, Items: []int64{8}, Lines: [][]int64{{8}}, LinesBefore: 4, Parts: 3, Digest: 20},
+		{MessageID: 23, Items: []int64{9}},
+	} {
+		if err := s.RecordMessage(ctx, m, at(10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []Sent{
+		{MessageID: 30, Items: []int64{1}, Digest: 30},                                      // digest id on a ping
+		{MessageID: 30, Items: []int64{1}, Lines: [][]int64{{1}}, LinesBefore: 1, Parts: 2}, // numbered on without a digest id
+		{MessageID: 30, Items: []int64{1}, Parts: 2, Digest: -1},
+		{MessageID: 30, Items: []int64{1}, Parts: 2, Digest: 30, LinesBefore: -1},
+	} {
+		if err := s.RecordMessage(ctx, bad, at(10)); err == nil {
+			t.Fatalf("bad message accepted: %+v", bad)
+		}
+	}
+	votes := []Vote{
+		{MessageID: 11, Value: 1, At: at(1), Lines: []int{1}},                                       // old digest, reply: 11's line 1: t2
+		{Value: 1, At: at(5), Lines: []int{1}, Latest: true},                                        // old split digest: ignored
+		{MessageID: 22, Value: 1, At: at(11), Lines: []int{1, 4}},                                   // line 1 of 20 by reply to 22: t3 t4; t7
+		{MessageID: 20, Value: -1, At: at(12), Lines: []int{5, 6}},                                  // line 5 of 22: t8; 6 out of range
+		{Value: -1, At: at(13), Lines: []int{3}, Latest: true},                                      // split digest 20 (ping 23 skipped): t6
+		{MessageID: 23, Value: 1, At: at(14), Lines: []int{1}},                                      // the ping has no lines
+		{Value: 1, At: at(14), Lines: []int{9}, Latest: true},                                       // digest 20 has no line 9
+		{MessageID: 21, Value: 1, At: at(15), Lines: []int{2}},                                      // t5
+		{Value: 1, At: at(10).Add(LatestDigestWindow + time.Second), Lines: []int{1}, Latest: true}, // too old
+	}
+	want := fmt.Sprint([]VoteResult{VoteApplied, VoteSplitDigest, VoteApplied, VoteApplied, VoteApplied, VoteNoLine, VoteNoLine, VoteApplied, VoteNoDigest})
+	for range 2 { // applying the same votes twice changes nothing
+		res, ignored, err := s.ApplyVotes(ctx, votes, 3)
+		if err != nil || fmt.Sprint(res) != want || ignored != 3 {
+			t.Fatalf("apply: res=%v ignored=%d err=%v", res, ignored, err)
+		}
+		liked, disliked, err := s.Feedback(ctx, 20)
+		if err != nil || fmt.Sprint(liked) != "[t5 t7 t4 t3 t2]" || fmt.Sprint(disliked) != "[t6 t8]" {
+			t.Fatalf("liked=%q disliked=%q err=%v", liked, disliked, err)
+		}
+	}
+	// Two digests: numbers never mix.
+	if err := s.RecordMessage(ctx, Sent{MessageID: 40, Items: []int64{1}, Lines: [][]int64{{1}}, Parts: 1, Digest: 40}, at(20)); err != nil {
+		t.Fatal(err)
+	}
+	res, _, err := s.ApplyVotes(ctx, []Vote{{Value: -1, At: at(21), Lines: []int{2}, Latest: true}, {MessageID: 21, Value: -1, At: at(21), Lines: []int{2}}}, 3)
+	if err != nil || fmt.Sprint(res) != fmt.Sprint([]VoteResult{VoteNoLine, VoteApplied}) {
+		t.Fatalf("second digest: res=%v err=%v", res, err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sent_lines WHERE digest_id IS NULL`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("old lines changed: %d err=%v", n, err)
+	}
+}
+
 // TestConcurrentProcesses runs the feedback unit's writes (ApplyVotes reads
 // before it writes) against a poll's writes on another connection, as two
 // processes do: none may fail with SQLITE_BUSY.
@@ -1406,7 +1507,7 @@ func TestConcurrentProcesses(t *testing.T) {
 	if _, err := poll.Insert(ctx, []Item{{Source: "a", ExtID: "0", Title: "zero", URL: "u0"}}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := poll.RecordMessage(ctx, 1, []int64{1}, [][]int64{{1}}, 1, now); err != nil {
+	if err := poll.RecordMessage(ctx, Sent{MessageID: 1, Items: []int64{1}, Lines: [][]int64{{1}}, Parts: 1}, now); err != nil {
 		t.Fatal(err)
 	}
 	const rounds = 100
