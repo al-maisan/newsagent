@@ -82,7 +82,18 @@ const (
 	nameMaxAge  = 30 * 24 * time.Hour // usernames are looked up again after this
 	firstLook   = 24 * time.Hour      // how far back the first read of a feed goes
 	notFound    = "-"                 // cached id of a username X does not know
+	// xBilled is how many posts X may bill per post read: the post and,
+	// through expansions=referenced_tweets.id, the post it quotes and the
+	// one it replies to (or the one it reposts).
+	xBilled = 3
 )
+
+// xPost is a post X returned through an expansion.
+type xPost struct {
+	ID       string `json:"id"`
+	Text     string `json:"text"`
+	AuthorID string `json:"author_id"`
+}
 
 type xTimeline struct {
 	Data []struct {
@@ -90,7 +101,8 @@ type xTimeline struct {
 		Text      string `json:"text"`
 		AuthorID  string `json:"author_id"`
 		CreatedAt string `json:"created_at"`
-		// ReferencedTweets marks reposts ({"type":"retweeted","id":original}).
+		// ReferencedTweets marks reposts ({"type":"retweeted","id":original})
+		// and quotes ({"type":"quoted","id":quoted post}).
 		ReferencedTweets []struct {
 			Type string `json:"type"`
 			ID   string `json:"id"`
@@ -101,6 +113,9 @@ type xTimeline struct {
 			Replies int `json:"reply_count"`
 		} `json:"public_metrics"`
 	} `json:"data"`
+	Includes struct {
+		Tweets []xPost `json:"tweets"` // referenced posts, billed like the rest
+	} `json:"includes"`
 	Meta struct {
 		NewestID string `json:"newest_id"`
 	} `json:"meta"`
@@ -168,7 +183,7 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Prog
 			return nil, nil, fmt.Errorf("x read budget: bad value %q in %s", v, b.key)
 		}
 	}
-	if b.left() < 5 { // the API's minimum max_results is 5
+	if b.left() < 5*xBilled { // the API's minimum max_results is 5
 		slog.Info("x daily read budget used up", "used", b.used, "max", x.MaxPerDay)
 		x.raiseDailyCap(ctx, b)
 		return nil, nil, nil
@@ -212,7 +227,7 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Prog
 	if x.HomeTimeline {
 		read("home", "/users/"+uid+"/timelines/reverse_chronological", kvXSinceID, false, "", "", x.ExcludeReplies)
 	}
-	if b.left() < 5 { // used up by this poll: alarm now, the next poll may be on the next day
+	if b.left() < 5*xBilled { // used up by this poll: alarm now, the next poll may be on the next day
 		x.raiseDailyCap(ctx, b)
 	}
 	// The spend is saved already. Returning the items despite a failed save
@@ -228,18 +243,21 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Prog
 
 // read fetches one feed's posts newer than the stored since id and returns
 // them with the feed's newest id ("" if none). The spend is saved at once,
-// the since id is left to the caller (see Progress).
+// the since id is left to the caller (see Progress). Referenced posts are
+// expanded so a quote ("Yup.") comes with the post it quotes; they are
+// billed and counted, so max_results leaves room for them in the budget.
 // Authors come from the username cache, not from expansions=author_id: X
 // bills every expanded user ($0.010 per author per UTC day), while a cached
 // name costs one lookup per author every nameMaxAge.
 func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) ([]store.Item, string, error) {
-	n := min(x.MaxPerPoll, b.left(), 100)
+	n := min(x.MaxPerPoll, b.left()/xBilled, 100)
 	if n < 5 {
 		return nil, "", nil
 	}
 	q := url.Values{
 		"max_results": {strconv.Itoa(n)},
 		"post.fields": {"created_at,author_id,public_metrics,referenced_tweets"},
+		"expansions":  {"referenced_tweets.id"},
 	}
 	if excludeReplies {
 		q.Set("exclude", "replies")
@@ -257,18 +275,28 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 	if err := x.get(ctx, path, q, &tl); err != nil {
 		return nil, "", err
 	}
-	if err := b.spend(ctx, len(tl.Data)); err != nil {
+	if err := b.spend(ctx, len(tl.Data)+len(tl.Includes.Tweets)); err != nil {
 		return nil, "", err
 	}
 
-	names := map[string]string{}
-	if author == "" {
-		ids := make([]string, 0, len(tl.Data))
-		for _, p := range tl.Data {
+	refs := make(map[string]xPost, len(tl.Includes.Tweets))
+	for _, t := range tl.Includes.Tweets {
+		refs[t.ID] = t
+	}
+	// Quoted and replied-to posts are context for the model; their authors'
+	// names are looked up like the posts' own.
+	var ids []string
+	for _, p := range tl.Data {
+		if author == "" {
 			ids = append(ids, p.AuthorID)
 		}
-		names = x.usernames(ctx, kv, ids, now)
+		for _, r := range p.ReferencedTweets {
+			if c, ok := refs[r.ID]; ok && (r.Type == "quoted" || r.Type == "replied_to") {
+				ids = append(ids, c.AuthorID)
+			}
+		}
 	}
+	names := x.usernames(ctx, kv, ids, now)
 	var out []store.Item
 	for _, p := range tl.Data {
 		if p.ID == "" {
@@ -287,22 +315,29 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 		}
 		// A repost is stored as its original, like xsearch does, so the same
 		// post reposted by several accounts or read by both sources is one
-		// item. Its author and text come from "RT @author: …" (looking them up
-		// would be billed).
+		// item. Its author comes from "RT @author: …" (a lookup would be
+		// billed), its text from the expanded original (the RT text is cut).
 		var orig time.Time
+		var refText []string // what the post quotes or replies to
 		for _, r := range p.ReferencedTweets {
-			if r.Type != "retweeted" || r.ID == "" {
-				continue
-			}
-			id, link, orig = r.ID, "https://x.com/i/web/status/"+url.PathEscape(r.ID), snowflakeTime(r.ID)
-			if m := rtPrefix.FindStringSubmatch(text); m != nil {
-				text = m[2]
-				link = "https://x.com/" + url.PathEscape(m[1]) + "/status/" + url.PathEscape(r.ID)
-				if name != "" {
-					title = "@" + name + " reposted @" + m[1] + ": " + text
+			c, ok := refs[r.ID]
+			switch {
+			case r.Type == "quoted" && ok:
+				refText = append(refText, withRef("quoting", names[c.AuthorID], c.Text))
+			case r.Type == "replied_to" && ok:
+				refText = append(refText, withRef("replying to", names[c.AuthorID], c.Text))
+			case r.Type == "retweeted" && r.ID != "" && id == p.ID:
+				id, link, orig = r.ID, "https://x.com/i/web/status/"+url.PathEscape(r.ID), snowflakeTime(r.ID)
+				if m := rtPrefix.FindStringSubmatch(text); m != nil {
+					if text = m[2]; ok && plain(c.Text) != "" {
+						text = plain(c.Text)
+					}
+					link = "https://x.com/" + url.PathEscape(m[1]) + "/status/" + url.PathEscape(r.ID)
+					if name != "" {
+						title = "@" + name + " reposted @" + m[1] + ": " + text
+					}
 				}
 			}
-			break
 		}
 		out = append(out, store.Item{
 			Source:    "x",
@@ -310,7 +345,7 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 			Title:     clip(title, 300),
 			URL:       link,
 			Author:    name,
-			Text:      fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes), p.PublicMetrics.Likes, p.PublicMetrics.Reposts, p.PublicMetrics.Replies),
+			Text:      fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes)+strings.Join(refText, ""), p.PublicMetrics.Likes, p.PublicMetrics.Reposts, p.PublicMetrics.Replies),
 			Published: parseTime(p.CreatedAt),
 			// The original's date comes from its id: an expansion would be billed.
 			OriginalPublished: orig,
@@ -434,6 +469,19 @@ func snowflakeTime(id string) time.Time {
 		return time.Time{}
 	}
 	return time.UnixMilli(int64(n>>22) + 1288834974657).UTC()
+}
+
+// withRef returns " [<how> @author: text]" for a post that a post quotes or
+// replies to, so the model sees what "Yup." answers; "" if text is empty.
+func withRef(how, author, text string) string {
+	if text = plain(text); text == "" {
+		return ""
+	}
+	who := "a post"
+	if author != "" {
+		who = "@" + author
+	}
+	return " [" + how + " " + who + ": " + clip(text, maxTextRunes) + "]"
 }
 
 // rtPrefix splits a repost's text "RT @author: text".

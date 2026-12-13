@@ -148,7 +148,7 @@ func TestXFetch(t *testing.T) {
 	}))
 	defer srv.Close()
 	x := &X{Client: srv.Client(), BaseURL: srv.URL, Auth: OAuth1{"a", "b", "c", "d"},
-		MaxPerPoll: 50, MaxPerDay: 60, MinInterval: 30 * time.Minute, ExcludeReplies: true, HomeTimeline: true}
+		MaxPerPoll: 50, MaxPerDay: 200, MinInterval: 30 * time.Minute, ExcludeReplies: true, HomeTimeline: true}
 	kv := memKV{kvXReads + "2020-01-01": "7"} // an old day's counter
 	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 
@@ -173,7 +173,7 @@ func TestXFetch(t *testing.T) {
 	if err := p.Save(context.Background(), kv); err != nil || kv[kvXSinceID] != "900" {
 		t.Fatalf("progress not saved: %v %v", err, kv)
 	}
-	if !strings.Contains(calls[1], "max_results=50") || !strings.Contains(calls[1], "exclude=replies") || strings.Contains(calls[1], "expansions") {
+	if !strings.Contains(calls[1], "max_results=50") || !strings.Contains(calls[1], "exclude=replies") || !strings.Contains(calls[1], "expansions=referenced_tweets.id") {
 		t.Fatalf("bad query %q", calls[1])
 	}
 	// The author's name was looked up once and cached.
@@ -185,7 +185,7 @@ func TestXFetch(t *testing.T) {
 	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(10*time.Minute)); items != nil || len(calls) != 3 {
 		t.Fatalf("polled before min interval")
 	}
-	// Later: since_id used, budget capped at the daily remainder (60-1).
+	// Later: since_id used.
 	if _, _, err := x.Fetch(context.Background(), kv, now.Add(31*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -196,10 +196,16 @@ func TestXFetch(t *testing.T) {
 	if len(calls) != 4 {
 		t.Fatalf("username looked up again: %q", calls)
 	}
-	// Budget used up: no call.
-	kv[kvXReads+"2026-11-23"] = "58"
+	// Near the cap: max_results leaves room for the expanded posts.
+	kv[kvXReads+"2026-11-23"] = "170"
 	kv[kvXLastPoll] = "0"
-	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(time.Hour)); items != nil || len(calls) != 4 {
+	if _, _, err := x.Fetch(context.Background(), kv, now.Add(time.Hour)); err != nil || !strings.Contains(calls[4], "max_results=10") {
+		t.Fatalf("bad capped query %q %v", calls, err)
+	}
+	// Budget used up (fewer than 5 posts with their expansions left): no call.
+	kv[kvXReads+"2026-11-23"] = "186"
+	kv[kvXLastPoll] = "0"
+	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(2*time.Hour)); items != nil || len(calls) != 5 {
 		t.Fatalf("polled over budget")
 	}
 }
@@ -490,36 +496,76 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 		case "/users/me":
 			fmt.Fprint(w, `{"data":{"id":"42"}}`)
 		case "/users":
-			fmt.Fprint(w, `{"data":[{"id":"7","username":"hdmoore"}]}`)
+			fmt.Fprint(w, `{"data":[{"id":"7","username":"hdmoore"},{"id":"8","username":"the_nassar"}]}`)
 		default:
 			query = r.URL.RawQuery
 			fmt.Fprint(w, `{"data":[
 				{"id":"9001","text":"RT @BleepinComputer: OpenRouter drops AI providers &amp; more…","author_id":"7","created_at":"2026-11-24T08:00:00Z",
 				 "referenced_tweets":[{"type":"retweeted","id":"1585841080431321088"}]},
 				{"id":"9002","text":"own post","author_id":"7","created_at":"2026-11-24T08:01:00Z",
-				 "referenced_tweets":[{"type":"quoted","id":"8002"}]}],
-				"meta":{"newest_id":"9002"}}`)
+				 "referenced_tweets":[{"type":"quoted","id":"8002"}]},
+				{"id":"9003","text":"reply","author_id":"7","created_at":"2026-11-24T08:02:00Z",
+				 "referenced_tweets":[{"type":"replied_to","id":"8003"}]},
+				{"id":"9004","text":"RT @gone: cut text…","author_id":"7","created_at":"2026-11-24T08:03:00Z",
+				 "referenced_tweets":[{"type":"retweeted","id":"8004"}]}],
+				"includes":{"tweets":[{"id":"1585841080431321088","text":"OpenRouter drops AI providers &amp; keeps the rest","author_id":"9"},
+					{"id":"8002","text":"Bitcoiners underestimate &amp; AI risk","author_id":"8"},
+					{"id":"8003","text":"question","author_id":"8"}]},
+				"meta":{"newest_id":"9003"}}`)
 		}
 	}))
 	defer srv.Close()
 	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 10, MaxPerDay: 100, MinInterval: time.Hour, HomeTimeline: true}
-	items, _, err := x.Fetch(context.Background(), memKV{}, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
-	if err != nil || len(items) != 2 {
+	kv := memKV{}
+	items, _, err := x.Fetch(context.Background(), kv, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
+	if err != nil || len(items) != 4 {
 		t.Fatal(items, err)
 	}
-	if !strings.Contains(query, "referenced_tweets") || strings.Contains(query, "expansions") {
+	if !strings.Contains(query, "expansions=referenced_tweets.id") {
 		t.Fatalf("bad query %q", query)
+	}
+	// Expanded posts are billed: 4 read + 3 expanded.
+	if kv[kvXReads+"2026-11-24"] != "7" {
+		t.Fatalf("spend %v", kv)
 	}
 	rt := items[0]
 	if rt.ExtID != "1585841080431321088" || rt.URL != "https://x.com/BleepinComputer/status/1585841080431321088" ||
-		rt.Title != "@hdmoore reposted @BleepinComputer: OpenRouter drops AI providers & more…" || rt.Author != "hdmoore" ||
+		rt.Title != "@hdmoore reposted @BleepinComputer: OpenRouter drops AI providers & keeps the rest" || rt.Author != "hdmoore" ||
 		!rt.Published.Equal(time.Date(2026, 11, 24, 8, 0, 0, 0, time.UTC)) ||
 		!rt.OriginalPublished.Equal(time.Date(2022, 10, 28, 3, 49, 11, 734e6, time.UTC)) {
 		t.Fatalf("bad repost %+v", rt)
 	}
-	// A quote is the quoting account's own post.
-	if items[1].ExtID != "9002" || items[1].Title != "@hdmoore: own post" || !items[1].OriginalPublished.IsZero() {
+	// A quote is the quoting account's own post, with the quoted post in its text.
+	if items[1].ExtID != "9002" || items[1].Title != "@hdmoore: own post" || !items[1].OriginalPublished.IsZero() ||
+		!strings.HasPrefix(items[1].Text, "own post [quoting @the_nassar: Bitcoiners underestimate & AI risk] (likes") {
 		t.Fatalf("bad quote %+v", items[1])
+	}
+	// A reply gets the post it replies to; a repost gets nothing.
+	if !strings.HasPrefix(items[2].Text, "reply [replying to @the_nassar: question] (likes") {
+		t.Fatalf("bad reply %+v", items[2])
+	}
+	if strings.Contains(rt.Text, "[") {
+		t.Fatalf("context added to a repost: %q", rt.Text)
+	}
+	// Original not expanded: the RT text is used.
+	if items[3].ExtID != "8004" || items[3].Title != "@hdmoore reposted @gone: cut text…" {
+		t.Fatalf("bad repost fallback %+v", items[3])
+	}
+}
+
+func TestWithRef(t *testing.T) {
+	for _, c := range []struct{ author, text, want string }{
+		{"bob", "", ""},
+		{"bob", "  ", ""},
+		{"bob", "<b>AI</b> &amp; BTC", " [quoting @bob: AI & BTC]"},
+		{"", "AI", " [quoting a post: AI]"},
+	} {
+		if got := withRef("quoting", c.author, c.text); got != c.want {
+			t.Errorf("withRef(%q, %q) = %q, want %q", c.author, c.text, got, c.want)
+		}
+	}
+	if got := withRef("quoting", "a", strings.Repeat("y", 2*maxTextRunes)); !strings.HasSuffix(got, "…]") {
+		t.Errorf("long quote not clipped: %q", got)
 	}
 }
 

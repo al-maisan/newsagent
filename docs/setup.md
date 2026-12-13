@@ -166,7 +166,7 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 | `hn.top_n` | `30` | number of HN top stories to consider (1..500) |
 | `x.enabled` | `false` | read X (needs the four `X_*` secrets) |
 | `x.max_posts_per_poll` | `25` | 5..100, per request |
-| `x.max_posts_per_day` | `200` | hard daily cap (UTC day) on billed reads |
+| `x.max_posts_per_day` | `200` | hard daily cap (UTC day) on billed reads, including the posts that read posts quote, reply to or repost |
 | `x.min_interval` | `1h` | minimum time between X reads |
 | `x.mentions` | `false` | read mentions of you; scored as direct messages, pinged only when they score at least `thresholds.urgent`, aren't duplicates and come from someone you follow (an account in `x.accounts` or `xsearch.accounts`, or an author seen in the home timeline or those feeds in the last 30 days); other mentions reach the digest at most |
 | `x.accounts` | `[]` | usernames (without `@`) whose posts always go into the digest |
