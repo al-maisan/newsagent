@@ -252,11 +252,41 @@ func TestXSearchReposts(t *testing.T) {
 		t.Fatalf("bad repost item %+v", it)
 	}
 	// No original attached: kept as the plain repost.
+	if strings.Contains(it.Text, "quoting") {
+		t.Fatalf("quote added to a repost: %q", it.Text)
+	}
 	if items[1].ExtID != "5005" || items[1].Title != "@Bell: RT @gone: x" || !items[1].OriginalPublished.IsZero() {
 		t.Fatalf("bad fallback %+v", items[1])
 	}
 	// since_id follows the repost ids, not the original's.
 	if p[kvXSSince+x.queries()[0].key] != "5009" {
 		t.Fatalf("since_id %v", p)
+	}
+}
+
+func TestXSearchQuotes(t *testing.T) {
+	quote := `{"id":"6001","text":"Yup.","createdAt":"Sat Dec 12 21:18:00 +0000 2026","isQuote":true,"author":{"userName":"eastdakota"},
+		"quoted_tweet":{"id":"6000","text":"Bitcoiners underestimate &amp; AI risk","author":{"userName":"the_nassar"}}}`
+	// A repost of a quote: the original's quoted post is kept.
+	repost := `{"id":"6003","text":"RT @eastdakota: Yup.","createdAt":"Sat Dec 12 22:00:00 +0000 2026","isRetweet":true,"author":{"userName":"bell"},
+		"retweeted_tweet":{"id":"6002","text":"Nope.","createdAt":"Sat Dec 12 21:30:00 +0000 2026","author":{"userName":"eastdakota"},
+			"quoted_tweet":{"id":"6000","text":"AI risk","author":{"userName":"the_nassar"}}}}`
+	// Quoted post not available.
+	gone := `{"id":"6004","text":"Sure.","createdAt":"Sat Dec 12 23:00:00 +0000 2026","isQuote":true,"author":{"userName":"eastdakota"}}`
+	pages := map[string]string{"": `{"tweets":[` + quote + `,` + repost + `,` + gone + `],"has_next_page":false,"next_cursor":""}`}
+	srv, _ := xsServer(t, pages, nil)
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"eastdakota", "bell"}, IncludeReposts: true, MinInterval: time.Minute, MaxPerDay: 100}
+	items, _, err := x.Fetch(context.Background(), memKV{}, time.Now())
+	if err != nil || len(items) != 3 {
+		t.Fatal(items, err)
+	}
+	if items[0].Title != "@eastdakota: Yup." || !strings.HasPrefix(items[0].Text, "Yup. [quoting @the_nassar: Bitcoiners underestimate & AI risk] (likes") {
+		t.Fatalf("bad quote %+v", items[0])
+	}
+	if items[1].ExtID != "6002" || !strings.HasPrefix(items[1].Text, "Nope. [quoting @the_nassar: AI risk] (likes") {
+		t.Fatalf("bad reposted quote %+v", items[1])
+	}
+	if !strings.HasPrefix(items[2].Text, "Sure. (likes") {
+		t.Fatalf("bad quote without quoted post %+v", items[2])
 	}
 }
