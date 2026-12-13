@@ -294,7 +294,7 @@ func xsItem(t xsPost, orig *xsPost) store.Item {
 		Title:             clip(prefix+text, 300),
 		URL:               "https://x.com/" + url.PathEscape(post.Author.UserName) + "/status/" + url.PathEscape(post.ID),
 		Author:            t.Author.UserName,
-		Text:              fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", withQuote(clip(text, maxTextRunes), quoted.Author.UserName, quoted.Text), post.LikeCount, post.RetweetCount, post.ReplyCount),
+		Text:              fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes)+withRef("quoting", quoted.Author.UserName, quoted.Text), post.LikeCount, post.RetweetCount, post.ReplyCount),
 		Published:         pub.UTC(),
 		OriginalPublished: origPub.UTC(),
 		Metrics:           true,

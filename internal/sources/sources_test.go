@@ -505,8 +505,10 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 				{"id":"9002","text":"own post","author_id":"7","created_at":"2026-11-24T08:01:00Z",
 				 "referenced_tweets":[{"type":"quoted","id":"8002"}]},
 				{"id":"9003","text":"reply","author_id":"7","created_at":"2026-11-24T08:02:00Z",
-				 "referenced_tweets":[{"type":"replied_to","id":"8003"}]}],
-				"includes":{"tweets":[{"id":"1585841080431321088","text":"OpenRouter drops AI providers","author_id":"9"},
+				 "referenced_tweets":[{"type":"replied_to","id":"8003"}]},
+				{"id":"9004","text":"RT @gone: cut text…","author_id":"7","created_at":"2026-11-24T08:03:00Z",
+				 "referenced_tweets":[{"type":"retweeted","id":"8004"}]}],
+				"includes":{"tweets":[{"id":"1585841080431321088","text":"OpenRouter drops AI providers &amp; keeps the rest","author_id":"9"},
 					{"id":"8002","text":"Bitcoiners underestimate &amp; AI risk","author_id":"8"},
 					{"id":"8003","text":"question","author_id":"8"}]},
 				"meta":{"newest_id":"9003"}}`)
@@ -516,19 +518,19 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 10, MaxPerDay: 100, MinInterval: time.Hour, HomeTimeline: true}
 	kv := memKV{}
 	items, _, err := x.Fetch(context.Background(), kv, time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC))
-	if err != nil || len(items) != 3 {
+	if err != nil || len(items) != 4 {
 		t.Fatal(items, err)
 	}
 	if !strings.Contains(query, "expansions=referenced_tweets.id") {
 		t.Fatalf("bad query %q", query)
 	}
-	// Expanded posts are billed: 3 read + 3 expanded.
-	if kv[kvXReads+"2026-11-24"] != "6" {
+	// Expanded posts are billed: 4 read + 3 expanded.
+	if kv[kvXReads+"2026-11-24"] != "7" {
 		t.Fatalf("spend %v", kv)
 	}
 	rt := items[0]
 	if rt.ExtID != "1585841080431321088" || rt.URL != "https://x.com/BleepinComputer/status/1585841080431321088" ||
-		rt.Title != "@hdmoore reposted @BleepinComputer: OpenRouter drops AI providers & more…" || rt.Author != "hdmoore" ||
+		rt.Title != "@hdmoore reposted @BleepinComputer: OpenRouter drops AI providers & keeps the rest" || rt.Author != "hdmoore" ||
 		!rt.Published.Equal(time.Date(2026, 11, 24, 8, 0, 0, 0, time.UTC)) ||
 		!rt.OriginalPublished.Equal(time.Date(2022, 10, 28, 3, 49, 11, 734e6, time.UTC)) {
 		t.Fatalf("bad repost %+v", rt)
@@ -538,24 +540,31 @@ func TestXFetchRepostStoredAsOriginal(t *testing.T) {
 		!strings.HasPrefix(items[1].Text, "own post [quoting @the_nassar: Bitcoiners underestimate & AI risk] (likes") {
 		t.Fatalf("bad quote %+v", items[1])
 	}
-	// Repost and reply texts get no quote.
-	if strings.Contains(rt.Text, "quoting") || strings.Contains(items[2].Text, "quoting") {
-		t.Fatalf("quote added to a non-quote: %q %q", rt.Text, items[2].Text)
+	// A reply gets the post it replies to; a repost gets nothing.
+	if !strings.HasPrefix(items[2].Text, "reply [replying to @the_nassar: question] (likes") {
+		t.Fatalf("bad reply %+v", items[2])
+	}
+	if strings.Contains(rt.Text, "[") {
+		t.Fatalf("context added to a repost: %q", rt.Text)
+	}
+	// Original not expanded: the RT text is used.
+	if items[3].ExtID != "8004" || items[3].Title != "@hdmoore reposted @gone: cut text…" {
+		t.Fatalf("bad repost fallback %+v", items[3])
 	}
 }
 
-func TestWithQuote(t *testing.T) {
-	for _, c := range []struct{ text, author, quoted, want string }{
-		{"Yup.", "bob", "", "Yup."},
-		{"Yup.", "bob", "  ", "Yup."},
-		{"Yup.", "bob", "<b>AI</b> &amp; BTC", "Yup. [quoting @bob: AI & BTC]"},
-		{"Yup.", "", "AI", "Yup. [quoting a post: AI]"},
+func TestWithRef(t *testing.T) {
+	for _, c := range []struct{ author, text, want string }{
+		{"bob", "", ""},
+		{"bob", "  ", ""},
+		{"bob", "<b>AI</b> &amp; BTC", " [quoting @bob: AI & BTC]"},
+		{"", "AI", " [quoting a post: AI]"},
 	} {
-		if got := withQuote(c.text, c.author, c.quoted); got != c.want {
-			t.Errorf("withQuote(%q, %q, %q) = %q, want %q", c.text, c.author, c.quoted, got, c.want)
+		if got := withRef("quoting", c.author, c.text); got != c.want {
+			t.Errorf("withRef(%q, %q) = %q, want %q", c.author, c.text, got, c.want)
 		}
 	}
-	if got := withQuote("x", "a", strings.Repeat("y", 2*maxTextRunes)); !strings.HasSuffix(got, "…]") {
+	if got := withRef("quoting", "a", strings.Repeat("y", 2*maxTextRunes)); !strings.HasSuffix(got, "…]") {
 		t.Errorf("long quote not clipped: %q", got)
 	}
 }

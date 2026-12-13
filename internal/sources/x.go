@@ -283,16 +283,16 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 	for _, t := range tl.Includes.Tweets {
 		refs[t.ID] = t
 	}
-	quoted := map[string]xPost{} // by quoting post id
+	// Quoted and replied-to posts are context for the model; their authors'
+	// names are looked up like the posts' own.
 	var ids []string
 	for _, p := range tl.Data {
 		if author == "" {
 			ids = append(ids, p.AuthorID)
 		}
 		for _, r := range p.ReferencedTweets {
-			if q, ok := refs[r.ID]; ok && r.Type == "quoted" && q.Text != "" {
-				quoted[p.ID] = q
-				ids = append(ids, q.AuthorID)
+			if c, ok := refs[r.ID]; ok && (r.Type == "quoted" || r.Type == "replied_to") {
+				ids = append(ids, c.AuthorID)
 			}
 		}
 	}
@@ -315,23 +315,29 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 		}
 		// A repost is stored as its original, like xsearch does, so the same
 		// post reposted by several accounts or read by both sources is one
-		// item. Its author and text come from "RT @author: …" (looking them up
-		// would be billed).
-		q := quoted[p.ID]
+		// item. Its author comes from "RT @author: …" (a lookup would be
+		// billed), its text from the expanded original (the RT text is cut).
 		var orig time.Time
+		var refText []string // what the post quotes or replies to
 		for _, r := range p.ReferencedTweets {
-			if r.Type != "retweeted" || r.ID == "" {
-				continue
-			}
-			id, link, orig = r.ID, "https://x.com/i/web/status/"+url.PathEscape(r.ID), snowflakeTime(r.ID)
-			if m := rtPrefix.FindStringSubmatch(text); m != nil {
-				text = m[2]
-				link = "https://x.com/" + url.PathEscape(m[1]) + "/status/" + url.PathEscape(r.ID)
-				if name != "" {
-					title = "@" + name + " reposted @" + m[1] + ": " + text
+			c, ok := refs[r.ID]
+			switch {
+			case r.Type == "quoted" && ok:
+				refText = append(refText, withRef("quoting", names[c.AuthorID], c.Text))
+			case r.Type == "replied_to" && ok:
+				refText = append(refText, withRef("replying to", names[c.AuthorID], c.Text))
+			case r.Type == "retweeted" && r.ID != "" && id == p.ID:
+				id, link, orig = r.ID, "https://x.com/i/web/status/"+url.PathEscape(r.ID), snowflakeTime(r.ID)
+				if m := rtPrefix.FindStringSubmatch(text); m != nil {
+					if text = m[2]; ok && plain(c.Text) != "" {
+						text = plain(c.Text)
+					}
+					link = "https://x.com/" + url.PathEscape(m[1]) + "/status/" + url.PathEscape(r.ID)
+					if name != "" {
+						title = "@" + name + " reposted @" + m[1] + ": " + text
+					}
 				}
 			}
-			break
 		}
 		out = append(out, store.Item{
 			Source:    "x",
@@ -339,7 +345,7 @@ func (x *X) read(ctx context.Context, kv KV, b *budget, now time.Time, path, sin
 			Title:     clip(title, 300),
 			URL:       link,
 			Author:    name,
-			Text:      fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", withQuote(clip(text, maxTextRunes), names[q.AuthorID], q.Text), p.PublicMetrics.Likes, p.PublicMetrics.Reposts, p.PublicMetrics.Replies),
+			Text:      fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes)+strings.Join(refText, ""), p.PublicMetrics.Likes, p.PublicMetrics.Reposts, p.PublicMetrics.Replies),
 			Published: parseTime(p.CreatedAt),
 			// The original's date comes from its id: an expansion would be billed.
 			OriginalPublished: orig,
@@ -465,17 +471,17 @@ func snowflakeTime(id string) time.Time {
 	return time.UnixMilli(int64(n>>22) + 1288834974657).UTC()
 }
 
-// withQuote appends the post a quote post quotes (if any) to its text, so
-// the model sees what the quote answers.
-func withQuote(text, author, quoted string) string {
-	if quoted = plain(quoted); quoted == "" {
-		return text
+// withRef returns " [<how> @author: text]" for a post that a post quotes or
+// replies to, so the model sees what "Yup." answers; "" if text is empty.
+func withRef(how, author, text string) string {
+	if text = plain(text); text == "" {
+		return ""
 	}
 	who := "a post"
 	if author != "" {
 		who = "@" + author
 	}
-	return text + " [quoting " + who + ": " + clip(quoted, maxTextRunes) + "]"
+	return " [" + how + " " + who + ": " + clip(text, maxTextRunes) + "]"
 }
 
 // rtPrefix splits a repost's text "RT @author: text".

@@ -87,8 +87,8 @@ Twice a day, the items scoring 6 or higher are grouped into short themed section
 
 **Costs (official API).** X bills per post read.
 - Reads are capped per request and per UTC day (`x.max_posts_per_poll`, `x.max_posts_per_day`). Set a spend cap in the X Developer Console as a hard limit.
-- **Quotes:** a quote post ("Yup.") comes with the post it quotes, so the summary has context. The API returns referenced posts (quoted, replied to, reposted) together, and each one is billed and counted by `x.max_posts_per_day`. To keep that cap, a request asks for at most a third of what is left of the day's budget. With `xsearch`, twitterapi.io returns the quoted post for free.
-- X also bills each user object it returns, so authors' usernames are looked up once and cached for 30 days. These lookups ($0.010 per new author) are not counted by `x.max_posts_per_day`. They are high only while the cache fills (at most two per post read: its author and the author of a post it quotes, so up to ~$4 on a 200-post day) and small after that.
+- **Quotes, replies, reposts:** a quote or a reply ("Yup.") comes with the post it quotes or replies to, so the summary has context, and a repost comes with the original's full text. The API returns these referenced posts together, and each one is billed and counted by `x.max_posts_per_day`. To keep that cap, a request asks for at most a third of what is left of the day's budget. With `xsearch`, twitterapi.io returns the quoted post for free.
+- X also bills each user object it returns, so authors' usernames are looked up once and cached for 30 days. These lookups ($0.010 per new author) are not counted by `x.max_posts_per_day`. They are high only while the cache fills (at most three per post read: its author and the authors of the posts it quotes and replies to, so up to ~$6 on a 200-post day) and small after that.
 - The order is accounts, then mentions, then home timeline, so the daily budget goes to the feeds with guaranteed delivery first.
 - Each feed only reads posts newer than its last read. If more posts arrive than the cap allows, the excess is skipped.
 
