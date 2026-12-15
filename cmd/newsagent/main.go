@@ -61,12 +61,17 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	cmd := fs.Arg(0)
-	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback"}, cmd) {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback")
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "check"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|check")
 	}
 	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
 		return err
+	}
+	if cmd == "check" {
+		// Only the config and secrets: no database, no network.
+		slog.Info("config OK", "path", *cfgPath, "feeds", len(cfg.Feeds))
+		return nil
 	}
 	timeout := runTimeout
 	if cmd == "feedback" {

@@ -111,10 +111,16 @@ Fill in `secrets.env` using `deploy/secrets.env.example` as a template. The file
 
 Copy `deploy/config.example.json` to `/etc/newsagent/config.json` (mode 0644). Then set `telegram.chat_id`, replace or remove the `REPLACE_OR_REMOVE` entry in `x.accounts`, and adjust `llm.interests`. newsagent refuses to start while either placeholder is left.
 
+To check the config and secrets without fetching or sending anything (prints `config OK`, or the error):
+
+```sh
+sudo systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent check
+```
+
 ## 5. First run and enable
 
 ```sh
-sudo systemctl start newsagent-poll.service; journalctl -u newsagent-poll -n 50 --no-pager
+sudo systemctl start newsagent-poll.service; sudo journalctl -u newsagent-poll -n 50 --no-pager
 ```
 
 ```sh
@@ -156,7 +162,7 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 - Numbered replies: only whole numbers, separated by spaces and/or commas (`/good 3 7`, `/good 3,7`, `/good 3, 7`; empty pieces like `3,,7` are skipped), at most 20 different ones (repeats count once). A reply with anything else after the command that contains a digit (`/good 3;7`, `/good 3 and 7`, 21 numbers) is ignored whole (logged as `invalid_line_votes`); words without digits after the command (`/good thanks`) make it a vote on the whole message, as before. Numbers the digest doesn't have are skipped (`line_numbers_out_of_range`; a reply with none left: `line_votes_without_valid_line`), and so are the numbers of a digest message Telegram rejected (the other messages keep their numbers). Messages sent before this feature, and pings, have no line numbers. newsagent confirms a counted numbered vote with a 👌 reaction on it (`setMessageReaction`), under the same 5 s / skip rules as button answers; a failure is only logged.
 - Numbered votes without a reply: the digest is the latest one sent before your message's own time (Telegram's date of your message, compared with when newsagent recorded the digest), so an hourly update that goes out after your message doesn't take your vote. The vote is ignored if there is no digest in the 24 hours before your message (`line_votes_without_digest`). The same happens while the latest message before yours was sent by a version before this feature: newsagent can't tell whether it was a ping or a digest, so such votes are ignored until the next digest. `/good` or `/bad` without numbers and without a reply is ignored.
 - Digests sent by versions before lines were numbered through the whole digest number each message from 1 and keep working that way: a reply picks lines of the message you reply to, and a vote without a reply on such a digest that went out in several messages is ignored (the numbers are ambiguous; logged as `line_votes_on_split_digests`).
-- Replies always reach the bot in a private chat. For reactions, the Bot API docs say the bot "must be an administrator in the chat", which private chats don't have; if your 👍/👎 reactions have no effect (no `feedback read` line in `journalctl -u newsagent-feedback`), reply with `/good` or `/bad` instead.
+- Replies always reach the bot in a private chat. For reactions, the Bot API docs say the bot "must be an administrator in the chat", which private chats don't have; if your 👍/👎 reactions have no effect (no `feedback read` line in `sudo journalctl -u newsagent-feedback`), reply with `/good` or `/bad` instead.
 - Reactions arrive only because newsagent asks for them (`allowed_updates` = `message`, `message_reaction`, `callback_query`); Telegram keeps that setting for the bot.
 - Telegram keeps unread updates for 24 hours. Votes made while newsagent doesn't read them for longer are lost.
 - Votes on alarms or on messages older than 30 days are ignored. Votes are kept for a year.
@@ -201,19 +207,23 @@ Adds geopolitics and economy news from news agencies: at least 70% from BRICS co
 
 4. Optional: change the split with `"brics_share"` in the `"digest"` block (default 70: at least 70% BRICS).
 
-5. Save, then run one poll and check its log:
+5. Save, then check the config. It prints `config OK`, or the error, e.g. `parse config: …` for a missing comma; newsagent doesn't run until it is fixed:
 
    ```sh
-   sudo systemctl start newsagent-poll.service; journalctl -u newsagent-poll -n 50 --no-pager
+   sudo systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent check
    ```
 
-   A mistake in the config (e.g. a missing comma) shows up as a `parse config` or other config error, and newsagent doesn't run until it is fixed. Without errors, the log shows `fetched` lines for the new feeds.
+6. Run one poll and check its log; it shows `fetched` lines for the new feeds:
+
+   ```sh
+   sudo systemctl start newsagent-poll.service; sudo journalctl -u newsagent-poll -n 50 --no-pager
+   ```
 
 These feeds add a few hundred items a day, so scoring uses more of your plan; `filter.drop` can cut obvious noise.
 
 ## Operations
 
-- Logs: `journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -f`
+- Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -f`
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 - Renew `CLAUDE_CODE_OAUTH_TOKEN` yearly (`claude setup-token`). Until then, polls log `claude cli` errors.
