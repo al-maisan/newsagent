@@ -83,9 +83,13 @@ make build && scp newsagent deploy/newsagent-* shb:/tmp/
 
 ## 4. Install (on the host)
 
+Install the binary and the systemd units (also to upgrade: run only this command, then the next run of each timer uses the new version):
+
 ```sh
 sudo install -m 0755 /tmp/newsagent /usr/local/bin/ && sudo install -m 0644 /tmp/newsagent-*.service /tmp/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
 ```
+
+First install only: create the empty secrets file and open it in your editor. Don't run this on a host that has secrets already: it empties `secrets.env`.
 
 ```sh
 sudo install -d -m 0755 /etc/newsagent && sudo install -m 0600 /dev/null /etc/newsagent/secrets.env && sudoedit /etc/newsagent/secrets.env
@@ -125,7 +129,7 @@ With `"telegram": {"feedback": true}` you can vote on what newsagent sends: tap 
 
 Votes are read every minute by `newsagent feedback`, run by `newsagent-feedback.timer` (see step 5); polls never read them.
 
-To turn it on for a host that already runs newsagent, and when upgrading a host with feedback on from a version whose polls read the votes (without the timer, such a host no longer reads them): build and copy (step 3), install (step 4; it also installs the `newsagent-feedback` units and reloads systemd), make sure `/etc/newsagent/config.json` has `"feedback": true`, then:
+To turn it on for a host that already runs newsagent, and when upgrading a host with feedback on from a version whose polls read the votes (without the timer, such a host no longer reads them): build and copy (step 3), install (the first command of step 4; it also installs the `newsagent-feedback` units and reloads systemd), make sure `/etc/newsagent/config.json` has `"feedback": true`, then:
 
 ```sh
 sudo systemctl enable --now newsagent-feedback.timer && sudo systemctl start newsagent-feedback.service; sudo journalctl -u newsagent-feedback -n 20 --no-pager
