@@ -171,7 +171,7 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 
 ## World news (optional)
 
-Adds geopolitics and economy news from news agencies: at least 70% from BRICS countries, at most 30% from the rest of the world. All changes are in `/etc/newsagent/config.json` on the host. The feeds below were checked in December 2026; Reuters, AP and AFP have no public feeds, and Xinhua's feeds stopped in 2018.
+Adds geopolitics and economy news from news agencies: at least 70% from BRICS countries, at most 30% from the rest of the world. All changes are in `/etc/newsagent/config.json` on the host. The feeds below were checked in December 2026; Reuters, AP and AFP have no public feeds, Xinhua's feeds stopped in 2018, and Business Standard blocks servers (403).
 
 1. Open the config:
 
@@ -187,7 +187,6 @@ Adds geopolitics and economy news from news agencies: at least 70% from BRICS co
    {"name": "CGTN", "url": "https://www.cgtn.com/subscribe/rss/section/world.xml", "region": "brics"},
    {"name": "CGTN Business", "url": "https://www.cgtn.com/subscribe/rss/section/business.xml", "region": "brics"},
    {"name": "ET Economy", "url": "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms", "region": "brics"},
-   {"name": "BS Economy", "url": "https://www.business-standard.com/rss/economy-102.rss", "region": "brics"},
    {"name": "Agência Brasil", "url": "https://agenciabrasil.ebc.com.br/en/rss/ultimasnoticias/feed.xml", "region": "brics"},
    {"name": "SAnews", "url": "https://www.sanews.gov.za/rss.xml", "region": "brics"},
    {"name": "IRNA", "url": "https://en.irna.ir/rss", "region": "brics"},
