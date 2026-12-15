@@ -701,6 +701,31 @@ func (s *Store) RecentDigestTitles(ctx context.Context, recap bool, since time.T
 	return out, rows.Err()
 }
 
+// DigestSources returns how many items went out in digests after since,
+// per source, counting the digests RecentDigestTitles counts: both kinds,
+// or with recap set only daily digests.
+func (s *Store) DigestSources(ctx context.Context, recap bool, since time.Time) (map[string]int, error) {
+	cond, args := "digest_sent_at > ? OR hourly_sent_at > ?", []any{since.Unix(), since.Unix()}
+	if recap {
+		cond, args = "digest_sent_at > ?", args[:1]
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT source, COUNT(*) FROM items WHERE `+cond+` GROUP BY source`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var src string
+		var n int
+		if err := rows.Scan(&src, &n); err != nil {
+			return nil, err
+		}
+		out[src] = n
+	}
+	return out, rows.Err()
+}
+
 // MarkDigestSent records that items went out in a digest of the given kind.
 func (s *Store) MarkDigestSent(ctx context.Context, kind DigestKind, ids []int64, now time.Time) error {
 	col := "digest_sent_at"

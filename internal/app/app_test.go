@@ -1720,30 +1720,33 @@ func TestBRICSQuota(t *testing.T) {
 	}
 	a := &App{BRICS: map[string]bool{"b": true}, World: map[string]bool{"w": true}, BRICSShare: 70}
 	cases := []struct {
-		src, want string
-		limit     int
-		held      int
+		src, want            string
+		limit, held          int
+		sentBRICS, sentWorld int
 	}{
-		{"wwwwwbbbbbbb", "wwwbbbbbbb", 20, 2},         // 7 BRICS allow 3 world
-		{"bbbbbbbwwwww", "bbbbbbbwww", 20, 2},         // order kept, worst world left out
-		{"wowwo", "oo", 20, 3},                        // no BRICS: no world
-		{"obwwbo", "obbo", 20, 2},                     // 2 BRICS allow 2*30/70 = 0 world
-		{"wwwwwbbbbbbbbbb", "wwwbbbbbbb", 10, 2},      // the limit cuts BRICS: 7 BRICS allow 3 world
-		{"wwwwwwwwwwbbbbbbbbbb", "wwwbbbbbbb", 10, 7}, // the most world items that fit
-		{"bbbbbbbbbb", "bbbbb", 5, 0},                 // limit only
+		{"wwwwwbbbbbbb", "wwwbbbbbbb", 20, 2, 0, 0},         // 7 BRICS allow 3 world
+		{"bbbbbbbwwwww", "bbbbbbbwww", 20, 2, 0, 0},         // order kept, worst world left out
+		{"wowwo", "oo", 20, 3, 0, 0},                        // no BRICS: no world
+		{"obwwbo", "obbo", 20, 2, 0, 0},                     // 2 BRICS allow 2*30/70 = 0 world
+		{"wwwwwbbbbbbbbbb", "wwwbbbbbbb", 10, 2, 0, 0},      // the limit cuts BRICS: 7 BRICS allow 3 world
+		{"wwwwwwwwwwbbbbbbbbbb", "wwwbbbbbbb", 10, 7, 0, 0}, // the most world items that fit
+		{"bbbbbbbbbb", "bbbbb", 5, 0, 0, 0},                 // limit only
+		{"obwwbo", "obwwbo", 20, 0, 7, 1},                   // 9 BRICS in the window allow 3 world, 1 was sent
+		{"bww", "bw", 20, 1, 6, 2},                          // 7 BRICS allow 3 world, 2 were sent
+		{"wwb", "b", 20, 2, 0, 5},                           // the window is over the quota: no world
 	}
 	for _, tc := range cases {
-		got, held := a.bricsQuota(items(tc.src), tc.limit)
+		got, held := a.bricsQuota(items(tc.src), tc.limit, tc.sentBRICS, tc.sentWorld)
 		if srcs(got) != tc.want || held != tc.held {
-			t.Errorf("%s limit %d: got %s held %d, want %s held %d", tc.src, tc.limit, srcs(got), held, tc.want, tc.held)
+			t.Errorf("%s limit %d sent %d/%d: got %s held %d, want %s held %d", tc.src, tc.limit, tc.sentBRICS, tc.sentWorld, srcs(got), held, tc.want, tc.held)
 		}
-		w, b := strings.Count(srcs(got), "w"), strings.Count(srcs(got), "b")
-		if w*a.BRICSShare > b*(100-a.BRICSShare) {
+		w, b := strings.Count(srcs(got), "w")+tc.sentWorld, strings.Count(srcs(got), "b")+tc.sentBRICS
+		if strings.Contains(srcs(got), "w") && w*a.BRICSShare > b*(100-a.BRICSShare) {
 			t.Errorf("%s: %d world vs %d BRICS breaks the quota", tc.src, w, b)
 		}
 	}
 	// No quota: only the limit applies.
-	if got, held := (&App{BRICS: a.BRICS, BRICSShare: 70}).bricsQuota(items("wwwbo"), 4); srcs(got) != "wwwb" || held != 0 {
+	if got, held := (&App{BRICS: a.BRICS, BRICSShare: 70}).bricsQuota(items("wwwbo"), 4, 0, 0); srcs(got) != "wwwb" || held != 0 {
 		t.Errorf("no world sources: got %s held %d", srcs(got), held)
 	}
 }
@@ -1790,5 +1793,47 @@ func TestDigestBRICSQuota(t *testing.T) {
 	}
 	if len(*sent) != 2 || !strings.Contains((*sent)[1], "https://e.com/W2") {
 		t.Fatalf("W2 not sent with 3 new BRICS items: %q", *sent)
+	}
+}
+
+func TestHourlyBRICSQuotaUsesWindow(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{}}
+	var in []store.Item
+	add := func(ids ...string) {
+		for _, id := range ids {
+			it := item(id, id)
+			it.Source = map[byte]string{'W': "bbc", 'B': "tass"}[id[0]]
+			m.scores[id] = 7
+			in = append(in, it)
+		}
+	}
+	a, sent := newApp(t, m, nil)
+	a.Sources[0].Fetch = func(context.Context) ([]store.Item, func(context.Context) error, error) { return in, nil, nil }
+	a.BRICS, a.World, a.BRICSShare = map[string]bool{"tass": true}, map[string]bool{"bbc": true}, 70
+	run := func(kind store.DigestKind) string {
+		t.Helper()
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Digest(context.Background(), kind); err != nil {
+			t.Fatal(err)
+		}
+		return (*sent)[len(*sent)-1]
+	}
+	add("B1", "B2", "B3", "B4", "B5", "B6")
+	run(store.Daily)
+	// 1 BRICS item alone allows no world item, but with the 6 the daily
+	// showed, 7 BRICS items allow 3.
+	add("B7", "W1")
+	if msg := run(store.Hourly); !strings.Contains(msg, "https://e.com/W1") || !strings.Contains(msg, "https://e.com/B7") {
+		t.Fatalf("hourly lacks W1 or B7: %q", msg)
+	}
+	// Outside the window, earlier digests no longer count: 1 BRICS item
+	// allows no world item (inside it, 8 would allow 2 more).
+	a.Now = func() time.Time { return now.Add(quotaWindow + time.Minute) }
+	add("B8", "W2")
+	n := len(*sent)
+	if msg := run(store.Hourly); len(*sent) != n+1 || strings.Contains(msg, "https://e.com/W2") {
+		t.Fatalf("W2 sent with 1 BRICS item in the window: %q", *sent)
 	}
 }

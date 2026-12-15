@@ -1542,3 +1542,32 @@ func TestConcurrentProcesses(t *testing.T) {
 		}
 	}
 }
+
+func TestDigestSources(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)
+	s.Insert(ctx, []Item{
+		{Source: "a", ExtID: "1", Title: "daily a", URL: "https://e/1"},
+		{Source: "a", ExtID: "2", Title: "hourly a", URL: "https://e/2"},
+		{Source: "b", ExtID: "3", Title: "hourly b", URL: "https://e/3"},
+		{Source: "b", ExtID: "4", Title: "old b", URL: "https://e/4"},
+		{Source: "b", ExtID: "5", Title: "pending b", URL: "https://e/5"},
+	}, now)
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 10)
+	s.MarkDigestSent(ctx, Daily, []int64{un[0].ID}, now)
+	s.MarkDigestSent(ctx, Hourly, []int64{un[1].ID, un[2].ID}, now)
+	s.MarkDigestSent(ctx, Daily, []int64{un[1].ID}, now) // recap: shown twice, counted once
+	s.MarkDigestSent(ctx, Daily, []int64{un[3].ID}, now.Add(-48*time.Hour))
+	since := now.Add(-24 * time.Hour)
+	if got, err := s.DigestSources(ctx, false, since); err != nil || len(got) != 2 || got["a"] != 2 || got["b"] != 1 {
+		t.Fatalf("both kinds: %v %v", got, err)
+	}
+	if got, err := s.DigestSources(ctx, true, since); err != nil || len(got) != 1 || got["a"] != 2 {
+		t.Fatalf("recap, dailies only: %v %v", got, err)
+	}
+}

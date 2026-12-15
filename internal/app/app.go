@@ -121,6 +121,10 @@ const (
 // so world items held back leave room for others.
 const digestCandidates = 400
 
+// quotaWindow: the BRICS quota counts the items digests showed in this
+// time, so small hourly updates can use what earlier digests left.
+const quotaWindow = 24 * time.Hour
+
 // Poll fetches all sources, scores new items and sends urgent pings.
 func (a *App) Poll(ctx context.Context) error {
 	now := a.Now()
@@ -569,7 +573,21 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 	if err != nil {
 		return err
 	}
-	items, held := a.bricsQuota(items, digestMaxItems)
+	var sentBRICS, sentWorld int
+	if a.quota() {
+		srcs, err := a.Store.DigestSources(ctx, recap, now.Add(-quotaWindow))
+		if err != nil {
+			return err
+		}
+		for src, n := range srcs {
+			if a.BRICS[src] {
+				sentBRICS += n
+			} else if a.World[src] {
+				sentWorld += n
+			}
+		}
+	}
+	items, held := a.bricsQuota(items, digestMaxItems, sentBRICS, sentWorld)
 	if held > 0 {
 		slog.Info("digest: BRICS quota holds back world items, they stay pending", "held", held, "brics_share", a.BRICSShare)
 	}
@@ -653,10 +671,12 @@ func (a *App) quota() bool { return a.BRICSShare > 0 && len(a.World) > 0 }
 
 // bricsQuota returns at most limit of items, in their order (best first),
 // such that world items are at most 100-BRICSShare percent of the BRICS
-// and world items returned: the lowest-ranked world items are left out. It
-// also returns how many world items it left out for the quota (not for the
-// limit). Other sources are not part of the quota.
-func (a *App) bricsQuota(items []store.Item, limit int) ([]store.Item, int) {
+// and world items returned, counted together with sentBRICS and sentWorld
+// (the items earlier digests in quotaWindow showed): the lowest-ranked
+// world items are left out. It also returns how many world items it left
+// out for the quota (not for the limit). Other sources are not part of the
+// quota.
+func (a *App) bricsQuota(items []store.Item, limit, sentBRICS, sentWorld int) ([]store.Item, int) {
 	if !a.quota() {
 		return items[:min(limit, len(items))], 0
 	}
@@ -683,8 +703,10 @@ func (a *App) bricsQuota(items []store.Item, limit int) ([]store.Item, int) {
 			}
 			out = append(out, it)
 		}
-		maxWorld := brics * (100 - a.BRICSShare) / a.BRICSShare
-		if world <= maxWorld {
+		// world == 0 ends it even if earlier digests are over the quota (BRICS
+		// items aged out of the window before world items did).
+		maxWorld := (sentBRICS+brics)*(100-a.BRICSShare)/a.BRICSShare - sentWorld
+		if world <= maxWorld || world == 0 {
 			return out, held
 		}
 		allowed = world - 1
