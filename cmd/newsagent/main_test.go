@@ -108,3 +108,24 @@ func TestUsage(t *testing.T) {
 		}
 	}
 }
+
+// check validates the config and secrets and does nothing else.
+func TestCheck(t *testing.T) {
+	cfg, db := setup(t, true)
+	if err := run([]string{"-config", cfg, "check"}, getenv, "http://127.0.0.1:1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Fatalf("database opened: %v", err)
+	}
+	if err := run([]string{"-config", cfg, "check"}, func(string) string { return "" }, "http://127.0.0.1:1", nil); err == nil || !strings.Contains(err.Error(), "TELEGRAM_BOT_TOKEN") {
+		t.Errorf("missing secrets: err=%v", err)
+	}
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(bad, []byte(`{"feeds":[{"name":"a","url":"https://a"} {"name":"b"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"-config", bad, "check"}, getenv, "http://127.0.0.1:1", nil); err == nil || !strings.Contains(err.Error(), "parse config") {
+		t.Errorf("broken JSON: err=%v", err)
+	}
+}
