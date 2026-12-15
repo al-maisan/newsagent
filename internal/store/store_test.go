@@ -347,8 +347,11 @@ func TestMigrateAddsPriority(t *testing.T) {
 	}
 	old = strings.Replace(old, "canon_url      TEXT    NOT NULL DEFAULT '',\n", "", 1)
 	old = strings.Replace(old, "dup_of         INTEGER,\n", "", 1)
+	old = strings.Replace(old, "digest_repeat  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
+	old = strings.Replace(old, "hourly_repeat  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") || strings.Contains(old, "ping_checks") ||
-		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") || strings.Contains(old, "canon_url") || strings.Contains(old, "dup_of") {
+		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") || strings.Contains(old, "canon_url") || strings.Contains(old, "dup_of") ||
+		strings.Contains(old, "_repeat") {
 		t.Fatal("test setup: a migrated column was not found in schema")
 	}
 	if _, err := db.Exec(old); err != nil {
@@ -366,6 +369,9 @@ func TestMigrateAddsPriority(t *testing.T) {
 	}
 	if err := s.MarkDigestSent(context.Background(), Hourly, []int64{1}, time.Now()); err != nil {
 		t.Fatalf("hourly column after migration: %v", err)
+	}
+	if _, err := s.DigestSources(context.Background(), false, time.Unix(0, 0)); err != nil {
+		t.Fatalf("repeat columns after migration: %v", err)
 	}
 	un, err := s.Unscored(context.Background(), time.Unix(0, 0), 1)
 	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != PriorityDigest {
@@ -1569,5 +1575,22 @@ func TestDigestSources(t *testing.T) {
 	}
 	if got, err := s.DigestSources(ctx, true, since); err != nil || len(got) != 1 || got["a"] != 2 {
 		t.Fatalf("recap, dailies only: %v %v", got, err)
+	}
+	// Repeats count as done but not as shown, per kind: "pending b" is a
+	// repeat in an hourly, then shown in a (recap) daily.
+	if err := s.MarkDigest(ctx, Hourly, nil, []int64{un[4].ID}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.DigestSources(ctx, false, since); got["b"] != 1 {
+		t.Fatalf("hourly repeat counted: %v", got)
+	}
+	if d, _ := s.PendingDigest(ctx, false, 0, since, 10, 10); len(d) != 0 {
+		t.Fatalf("repeat still pending: %+v", d)
+	}
+	if err := s.MarkDigest(ctx, Daily, []int64{un[4].ID}, []int64{un[0].ID}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.DigestSources(ctx, true, since); got["a"] != 1 || got["b"] != 1 {
+		t.Fatalf("recap after daily repeat of a and show of b: %v", got)
 	}
 }

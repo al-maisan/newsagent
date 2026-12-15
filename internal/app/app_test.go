@@ -1796,10 +1796,13 @@ func TestDigestBRICSQuota(t *testing.T) {
 	}
 }
 
-func TestHourlyBRICSQuotaUsesWindow(t *testing.T) {
-	m := &fakeModel{scores: map[string]int{}}
+// bricsApp returns an app with the BRICS quota for the feeds "tass" (ids
+// starting with B) and "bbc" (W), add to queue items scoring 7 for the next
+// poll and run to poll and send a digest, returning the message sent last.
+func bricsApp(t *testing.T) (a *App, m *fakeModel, sent *[]string, add func(...string), run func(store.DigestKind) string) {
+	m = &fakeModel{scores: map[string]int{}}
 	var in []store.Item
-	add := func(ids ...string) {
+	add = func(ids ...string) {
 		for _, id := range ids {
 			it := item(id, id)
 			it.Source = map[byte]string{'W': "bbc", 'B': "tass"}[id[0]]
@@ -1807,10 +1810,10 @@ func TestHourlyBRICSQuotaUsesWindow(t *testing.T) {
 			in = append(in, it)
 		}
 	}
-	a, sent := newApp(t, m, nil)
+	a, sent = newApp(t, m, nil)
 	a.Sources[0].Fetch = func(context.Context) ([]store.Item, func(context.Context) error, error) { return in, nil, nil }
 	a.BRICS, a.World, a.BRICSShare = map[string]bool{"tass": true}, map[string]bool{"bbc": true}, 70
-	run := func(kind store.DigestKind) string {
+	run = func(kind store.DigestKind) string {
 		t.Helper()
 		if err := a.Poll(context.Background()); err != nil {
 			t.Fatal(err)
@@ -1820,6 +1823,11 @@ func TestHourlyBRICSQuotaUsesWindow(t *testing.T) {
 		}
 		return (*sent)[len(*sent)-1]
 	}
+	return a, m, sent, add, run
+}
+
+func TestHourlyBRICSQuotaUsesWindow(t *testing.T) {
+	a, _, sent, add, run := bricsApp(t)
 	add("B1", "B2", "B3", "B4", "B5", "B6")
 	run(store.Daily)
 	// 1 BRICS item alone allows no world item, but with the 6 the daily
@@ -1835,5 +1843,25 @@ func TestHourlyBRICSQuotaUsesWindow(t *testing.T) {
 	n := len(*sent)
 	if msg := run(store.Hourly); len(*sent) != n+1 || strings.Contains(msg, "https://e.com/W2") {
 		t.Fatalf("W2 sent with 1 BRICS item in the window: %q", *sent)
+	}
+}
+
+func TestBRICSQuotaSkipsRepeats(t *testing.T) {
+	a, m, _, add, run := bricsApp(t)
+	add("B1", "B2", "B3", "B4", "B5", "B6")
+	// The model leaves out 5 BRICS items as repeats: only B6 was shown.
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := a.Store.PendingDigest(context.Background(), false, 0, now.Add(-time.Hour), 10, 10)
+	for _, it := range pending[:5] {
+		m.skipped = append(m.skipped, it.ID)
+	}
+	run(store.Daily)
+	m.skipped = nil
+	// 2 BRICS items shown allow no world item; with the repeats, 7 would.
+	add("B7", "W1")
+	if msg := run(store.Hourly); strings.Contains(msg, "https://e.com/W1") {
+		t.Fatalf("repeats counted as shown BRICS items: %q", msg)
 	}
 }

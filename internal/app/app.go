@@ -629,7 +629,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 	if len(ids) == 0 {
 		if len(repeats) > 0 {
 			slog.Info("digest: only repeats of earlier digests, nothing sent", "repeats", len(repeats))
-			return a.Store.MarkDigestSent(ctx, kind, repeats, now)
+			return a.Store.MarkDigest(ctx, kind, nil, repeats, now)
 		}
 		return fmt.Errorf("digest: model output references none of the %d items", len(items))
 	}
@@ -660,7 +660,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 		ids = delivered(ids, spans, parts, sent)
 	}
 	shown := len(ids)
-	if err := a.Store.MarkDigestSent(ctx, kind, append(ids, repeats...), now); err != nil {
+	if err := a.Store.MarkDigest(ctx, kind, ids, repeats, now); err != nil {
 		return errors.Join(append(errs, fmt.Errorf("mark digest: %w", err))...)
 	}
 	slog.Info("digest sent", "items", shown, "repeats", len(repeats), "sections", len(sections))
