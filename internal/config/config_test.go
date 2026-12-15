@@ -283,3 +283,29 @@ func TestLoadFeedback(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRegions(t *testing.T) {
+	feeds := func(r1, r2 string) string {
+		return `[{"name":"a","url":"https://a.example/rss","region":"` + r1 + `"},{"name":"b","url":"https://b.example/rss","region":"` + r2 + `"}]`
+	}
+	cases := []struct{ feeds, digest, want string }{
+		{feeds("brics", "world"), `{}`, ""},
+		{feeds("", ""), `{}`, ""},
+		{feeds("brics", ""), `{"brics_share":100}`, ""},
+		{feeds("brics", "world"), `{"brics_share":1}`, ""},
+		{feeds("BRICS", "world"), `{}`, "region must be"},
+		{feeds("west", ""), `{}`, "region must be"},
+		{feeds("world", ""), `{}`, "needs at least one"},
+		{feeds("brics", "world"), `{"brics_share":0}`, "brics_share must be 1..100"},
+		{feeds("brics", "world"), `{"brics_share":101}`, "brics_share must be 1..100"},
+	}
+	for _, tc := range cases {
+		c, err := Load(write(t, `{"feeds":`+tc.feeds+`,"digest":`+tc.digest+`,"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s %s: got %v, want %q", tc.feeds, tc.digest, err, tc.want)
+		}
+		if err == nil && tc.digest == `{}` && c.Digest.BRICSShare != 70 {
+			t.Errorf("brics_share default: got %d, want 70", c.Digest.BRICSShare)
+		}
+	}
+}

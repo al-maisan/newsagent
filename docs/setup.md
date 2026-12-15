@@ -147,6 +147,34 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 - Switching `TELEGRAM_BOT_TOKEN` to another bot: message ids count per bot chat, so the new bot's messages can get ids newsagent recorded for the old one (kept 30 days), and votes on them would count for the old items. Turn feedback off first, or clear the recorded messages (your votes stay) with the units stopped (needs the `sqlite3` CLI): `sudo systemctl stop newsagent-poll.timer newsagent-digest.timer newsagent-hourly.timer newsagent-feedback.timer newsagent-poll.service newsagent-digest.service newsagent-hourly.service newsagent-feedback.service && sudo sqlite3 /var/lib/newsagent/newsagent.db 'DELETE FROM sent_lines; DELETE FROM sent_messages;'`, then switch the token and start the timers you use again (e.g. `sudo systemctl start newsagent-poll.timer newsagent-digest.timer newsagent-feedback.timer`).
 - A feedback run fails (and logs `feedback:`) if reading votes fails, e.g. on a `409 Conflict`; votes not yet stored are read again a minute later. A vote is never applied twice with a different result: updates are confirmed to Telegram only after their votes are stored, and reading the same update again gives the same result.
 
+## World news (optional)
+
+To add geopolitics and economy news with a BRICS bias, add these feeds to `feeds` (checked December 2026; Reuters, AP and AFP have no public feeds, and Xinhua's feeds stopped in 2018):
+
+```json
+{"name": "TASS", "url": "https://tass.com/rss/v2.xml", "region": "brics"},
+{"name": "Sputnik", "url": "https://sputnikglobe.com/export/rss2/archive/index.xml", "region": "brics"},
+{"name": "CGTN", "url": "https://www.cgtn.com/subscribe/rss/section/world.xml", "region": "brics"},
+{"name": "CGTN Business", "url": "https://www.cgtn.com/subscribe/rss/section/business.xml", "region": "brics"},
+{"name": "ET Economy", "url": "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms", "region": "brics"},
+{"name": "BS Economy", "url": "https://www.business-standard.com/rss/economy-102.rss", "region": "brics"},
+{"name": "Agência Brasil", "url": "https://agenciabrasil.ebc.com.br/en/rss/ultimasnoticias/feed.xml", "region": "brics"},
+{"name": "SAnews", "url": "https://www.sanews.gov.za/rss.xml", "region": "brics"},
+{"name": "IRNA", "url": "https://en.irna.ir/rss", "region": "brics"},
+{"name": "Antara", "url": "https://en.antaranews.com/rss/news.xml", "region": "brics"},
+{"name": "The National", "url": "https://www.thenationalnews.com/arc/outboundfeeds/rss/?outputType=xml", "region": "brics"},
+{"name": "Daily News Egypt", "url": "https://www.dailynewsegypt.com/feed/", "region": "brics"},
+{"name": "BBC World", "url": "https://feeds.bbci.co.uk/news/world/rss.xml", "region": "world"},
+{"name": "BBC Business", "url": "https://feeds.bbci.co.uk/news/business/rss.xml", "region": "world"},
+{"name": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml", "region": "world"},
+{"name": "DW", "url": "https://rss.dw.com/xml/rss-en-world", "region": "world"},
+{"name": "France 24", "url": "https://www.france24.com/en/rss", "region": "world"},
+{"name": "FT World", "url": "https://www.ft.com/world?format=rss", "region": "world"},
+{"name": "WSJ World", "url": "https://feeds.content.dowjones.io/public/rss/RSSWorldNews", "region": "world"}
+```
+
+Then add geopolitics and the economy to `llm.interests` (e.g. "geopolitics, international relations, macroeconomics, trade, central banks, energy markets"), or Claude scores these items low. `digest.brics_share` (default 70) sets the split. These feeds add a few hundred items a day, so scoring uses more of your plan; `filter.drop` can cut obvious noise.
+
 ## Operations
 
 - Logs: `journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -f`
@@ -161,7 +189,7 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 | `db_path` | `/var/lib/newsagent/newsagent.db` | SQLite database file |
 | `timezone` | `UTC` | zone for times shown in digests |
 | `max_age` | `48h` | ignore items published earlier than this; must be under 30 days (the retention) |
-| `feeds` | `[]` | RSS/Atom feeds: `{"name": …, "url": …}`; names unique and not `hn` or `x`, URLs `http(s)://`. Add `"private": true` for a feed on a LAN/tailnet hostname (only for hosts you control); feeds given by IP address work without it. Only that feed may reach its private host: redirects from other feeds to it are refused |
+| `feeds` | `[]` | RSS/Atom feeds: `{"name": …, "url": …}`; names unique and not `hn` or `x`, URLs `http(s)://`. Add `"private": true` for a feed on a LAN/tailnet hostname (only for hosts you control); feeds given by IP address work without it. Only that feed may reach its private host: redirects from other feeds to it are refused. Add `"region": "brics"` or `"region": "world"` to put a feed into the BRICS quota (see `digest.brics_share`); a `world` feed needs at least one `brics` feed |
 | `hn.enabled` | `false` | read Hacker News top stories |
 | `hn.top_n` | `30` | number of HN top stories to consider (1..500) |
 | `x.enabled` | `false` | read X (needs the four `X_*` secrets) |
@@ -188,6 +216,7 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 | `llm.score_batch` | `25` | items per scoring call, 5..50; X posts and other sources are scored in separate batches. Up to 200 items are scored per poll |
 | `filter.drop` | `[]` | words or phrases (any case, whole words, at most 200, 2..100 characters each) whose items are never sent to Claude; they are stored with score -1 and never ping or reach the digest. Never applies to mentions or to posts that always go into the digest |
 | `digest.each_item_once` | `true` | every item appears in one message only; `false`: the 08:00/18:00 digests also repeat what hourly updates showed since the previous daily |
+| `digest.brics_share` | `70` | 1..100: minimum percent of BRICS items among the items of `brics` and `world` feeds in each digest; world items over the rest stay pending. Only applies when a feed has `"region": "world"` (see [World news](#world-news-optional)) |
 | `thresholds.urgent` / `thresholds.digest` | `9` / `6` | minimum score for a ping / a digest line |
 | `thresholds.max_urgent_per_poll` | `3` | cap on pings per poll; items vetoed by the check before pinging don't count, but at most twice this many items are checked per poll |
 | `thresholds.never_ping` | `[]` | sources whose items reach the digest but never ping: `hn`, `x` (both X sources) or a feed name |

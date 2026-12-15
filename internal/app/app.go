@@ -82,6 +82,11 @@ type App struct {
 	// that scored below DigestScore is scored once more (see
 	// store.RescoreRising; 0: off).
 	RescoreHN, RescoreX int
+	// BRICS and World are the sources (feed names) of the digest's BRICS
+	// quota: BRICSShare is the minimum percent of BRICS items among the
+	// BRICS and world items of a digest (0 or no World sources: no quota).
+	BRICS, World map[string]bool
+	BRICSShare   int
 	// Feedback, if set, lets ReadFeedback read the reader's votes and adds
 	// vote buttons and line numbers to pings and digests (off by default;
 	// see Feedback).
@@ -111,6 +116,10 @@ const (
 	// is skipped if that is missing or too long as well.
 	maxURLBytes = 2048
 )
+
+// digestCandidates are the items read for a digest with the BRICS quota,
+// so world items held back leave room for others.
+const digestCandidates = 400
 
 // Poll fetches all sources, scores new items and sends urgent pings.
 func (a *App) Poll(ctx context.Context) error {
@@ -552,9 +561,17 @@ func (a *App) markUrgent(ctx context.Context, id int64, now time.Time, rejected 
 func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 	now := a.Now()
 	recap := kind == store.Daily && a.DailyRecap
-	items, err := a.Store.PendingDigest(ctx, recap, a.DigestScore, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
+	limit := digestMaxItems
+	if a.quota() {
+		limit = digestCandidates
+	}
+	items, err := a.Store.PendingDigest(ctx, recap, a.DigestScore, now.Add(-digestWindow), limit, digestMaxAlways)
 	if err != nil {
 		return err
+	}
+	items, held := a.bricsQuota(items, digestMaxItems)
+	if held > 0 {
+		slog.Info("digest: BRICS quota holds back world items, they stay pending", "held", held, "brics_share", a.BRICSShare)
 	}
 	if n := countPriority(items, store.PriorityDigest); n == digestMaxAlways {
 		// More may be waiting; they go into later digests or age out after digestWindow.
@@ -630,6 +647,48 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
 	}
 	slog.Info("digest sent", "items", shown, "repeats", len(repeats), "sections", len(sections))
 	return errors.Join(errs...)
+}
+
+func (a *App) quota() bool { return a.BRICSShare > 0 && len(a.World) > 0 }
+
+// bricsQuota returns at most limit of items, in their order (best first),
+// such that world items are at most 100-BRICSShare percent of the BRICS
+// and world items returned: the lowest-ranked world items are left out. It
+// also returns how many world items it left out for the quota (not for the
+// limit). Other sources are not part of the quota.
+func (a *App) bricsQuota(items []store.Item, limit int) ([]store.Item, int) {
+	if !a.quota() {
+		return items[:min(limit, len(items))], 0
+	}
+	// Leaving out world items frees room for BRICS items, which allow more
+	// world items: lower the allowance one by one until the result meets
+	// the quota, so the most world items that fit are kept. It shrinks on
+	// every round, so this ends (at 0 world items at the latest).
+	allowed := len(items)
+	for {
+		var out []store.Item
+		brics, world, held := 0, 0, 0
+		for _, it := range items {
+			if len(out) == limit {
+				break
+			}
+			switch {
+			case a.World[it.Source] && world == allowed:
+				held++
+				continue
+			case a.World[it.Source]:
+				world++
+			case a.BRICS[it.Source]:
+				brics++
+			}
+			out = append(out, it)
+		}
+		maxWorld := brics * (100 - a.BRICSShare) / a.BRICSShare
+		if world <= maxWorld {
+			return out, held
+		}
+		allowed = world - 1
+	}
 }
 
 func countPriority(items []store.Item, p string) int {

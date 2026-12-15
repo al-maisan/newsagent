@@ -149,6 +149,17 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		RescoreX:      cfg.Thresholds.RescoreXLikes,
 		Labels:        map[string]string{"hn": "HN", "x": "X"},
 		Feedback:      fb,
+		BRICSShare:    cfg.Digest.BRICSShare,
+		BRICS:         map[string]bool{},
+		World:         map[string]bool{},
+	}
+	for _, f := range cfg.Feeds {
+		switch f.Region {
+		case config.RegionBRICS:
+			a.BRICS[f.Name] = true
+		case config.RegionWorld:
+			a.World[f.Name] = true
+		}
 	}
 	if fb != nil {
 		a.Model.(*llm.Claude).Feedback = func(ctx context.Context) ([]string, []string, error) {
