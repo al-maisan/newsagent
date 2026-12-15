@@ -1701,3 +1701,93 @@ func TestPollSteeringAnchorCantHideStory(t *testing.T) {
 		t.Fatalf("want the real story pinged, got %q", *sent)
 	}
 }
+
+func TestBRICSQuota(t *testing.T) {
+	// src is a string of sources, best item first: b BRICS, w world, o other.
+	items := func(src string) []store.Item {
+		var out []store.Item
+		for i, c := range src {
+			out = append(out, store.Item{ID: int64(i + 1), Source: string(c)})
+		}
+		return out
+	}
+	srcs := func(items []store.Item) string {
+		var b strings.Builder
+		for _, it := range items {
+			b.WriteString(it.Source)
+		}
+		return b.String()
+	}
+	a := &App{BRICS: map[string]bool{"b": true}, World: map[string]bool{"w": true}, BRICSShare: 70}
+	cases := []struct {
+		src, want string
+		limit     int
+		held      int
+	}{
+		{"wwwwwbbbbbbb", "wwwbbbbbbb", 20, 2},    // 7 BRICS allow 3 world
+		{"bbbbbbbwwwww", "bbbbbbbwww", 20, 2},    // order kept, worst world left out
+		{"wowwo", "oo", 20, 3},                   // no BRICS: no world
+		{"obwwbo", "obbo", 20, 2},                // 2 BRICS allow 2*30/70 = 0 world
+		{"wwwwwbbbbbbbbbb", "wwbbbbbbbb", 10, 3}, // the limit cuts BRICS: fewer world
+		{"bbbbbbbbbb", "bbbbb", 5, 0},            // limit only
+	}
+	for _, tc := range cases {
+		got, held := a.bricsQuota(items(tc.src), tc.limit)
+		if srcs(got) != tc.want || held != tc.held {
+			t.Errorf("%s limit %d: got %s held %d, want %s held %d", tc.src, tc.limit, srcs(got), held, tc.want, tc.held)
+		}
+		w, b := strings.Count(srcs(got), "w"), strings.Count(srcs(got), "b")
+		if w*a.BRICSShare > b*(100-a.BRICSShare) {
+			t.Errorf("%s: %d world vs %d BRICS breaks the quota", tc.src, w, b)
+		}
+	}
+	// No quota: only the limit applies.
+	if got, held := (&App{BRICS: a.BRICS, BRICSShare: 70}).bricsQuota(items("wwwbo"), 4); srcs(got) != "wwwb" || held != 0 {
+		t.Errorf("no world sources: got %s held %d", srcs(got), held)
+	}
+}
+
+func TestDigestBRICSQuota(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"W1": 9, "W2": 8, "B1": 7, "B2": 7, "B3": 7}}
+	var in []store.Item
+	add := func(ids ...string) {
+		for _, id := range ids {
+			it := item(id, id)
+			it.Source = map[byte]string{'W': "bbc", 'B': "tass"}[id[0]]
+			m.scores[id] = max(m.scores[id], 7)
+			in = append(in, it)
+		}
+	}
+	add("W1", "W2", "B1", "B2", "B3")
+	a, sent := newApp(t, m, nil)
+	a.Sources[0].Fetch = func(context.Context) ([]store.Item, func(context.Context) error, error) { return in, nil, nil }
+	a.UrgentScore = 11 // no pings
+	a.BRICS, a.World, a.BRICSShare = map[string]bool{"tass": true}, map[string]bool{"bbc": true}, 70
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	// 3 BRICS items allow 1 world item: the better one.
+	msg := (*sent)[0]
+	for _, id := range []string{"W1", "B1", "B2", "B3"} {
+		if !strings.Contains(msg, "https://e.com/"+id) {
+			t.Errorf("digest lacks %s: %q", id, msg)
+		}
+	}
+	if strings.Contains(msg, "https://e.com/W2") {
+		t.Fatalf("W2 is over the quota: %q", msg)
+	}
+	// W2 stays pending: it goes out once enough BRICS items are there.
+	add("B4", "B5", "B6")
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(context.Background(), store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 2 || !strings.Contains((*sent)[1], "https://e.com/W2") {
+		t.Fatalf("W2 not sent with 3 new BRICS items: %q", *sent)
+	}
+}

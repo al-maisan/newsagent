@@ -68,7 +68,8 @@
     "drop": []
   },
   "digest": {
-    "each_item_once": true
+    "each_item_once": true,
+    "brics_share": 70
   },
   "thresholds": {
     "urgent": 9,

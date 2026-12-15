@@ -78,6 +78,7 @@ Twice a day, the items scoring 6 or higher are grouped into short themed section
 - **Each item once:** by default each item appears in one message only. A daily digest carries what no hourly update showed yet, and vice versa. Set `digest.each_item_once` to `false` to make the dailies recap the day's hourly updates.
 - **No repeats:** each digest is told what went out in the last 24 hours and leaves out items that only repeat those stories.
 - Items the digest leaves out stay pending for the next digest (within 36 hours).
+- **BRICS quota:** feeds can carry a region, `"brics"` or `"world"`. Then at least `digest.brics_share` percent (default 70) of the regional items in each digest come from BRICS feeds: world items over the rest (the lowest-scored first) stay pending, and go out once enough BRICS items are there or age out after 36 hours. With no BRICS items, no world item reaches the digest. Feeds without a region, HN and X are not counted. Pings are not affected. The quota counts the items given to Claude; an item it leaves out can shift the split a little.
 
 ## X
 

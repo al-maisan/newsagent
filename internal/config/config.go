@@ -43,7 +43,16 @@ type Feed struct {
 	// address (LAN, tailnet). Its DNS is then trusted: only set it for
 	// hosts you control.
 	Private bool `json:"private"`
+	// Region puts the feed into the digest's BRICS quota: RegionBRICS or
+	// RegionWorld; "" (default): not part of it.
+	Region string `json:"region"`
 }
+
+// Feed regions for the digest's BRICS quota (see digest.brics_share).
+const (
+	RegionBRICS = "brics"
+	RegionWorld = "world"
+)
 
 // PrivateHost returns the host this feed may reach on a private address, or
 // "": the host of a feed marked private, or an IP literal (no DNS, so nothing
@@ -112,6 +121,11 @@ type Config struct {
 		// EachItemOnce: every item appears in one message only. Off, the
 		// daily digests also repeat what hourly updates showed.
 		EachItemOnce bool `json:"each_item_once"`
+		// BRICSShare is the minimum percent of BRICS items among the
+		// regional items (feeds with a region) of each digest: world items
+		// over the rest stay pending. Applies only if a feed is in the
+		// world region.
+		BRICSShare int `json:"brics_share"`
 	} `json:"digest"`
 	Thresholds struct {
 		Urgent        int `json:"urgent"`
@@ -203,6 +217,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	c.LLM.DigestEffort = "medium"
 	c.LLM.ScoreBatch = 25
 	c.Digest.EachItemOnce = true
+	c.Digest.BRICSShare = 70
 	c.Thresholds.Urgent = 9
 	c.Thresholds.Digest = 6
 	c.Thresholds.MaxUrgentPoll = 3
@@ -243,11 +258,18 @@ func (c *Config) validate() error {
 		check(c.HN.TopN > 0 && c.HN.TopN <= 500, "hn.top_n must be 1..500")
 	}
 	names := map[string]bool{"hn": true, "x": true}
+	regions := map[string]int{}
 	for _, f := range c.Feeds {
 		check(f.Name != "" && !names[f.Name], fmt.Sprintf("feed name %q is empty or not unique", f.Name))
 		check(strings.HasPrefix(f.URL, "https://") || strings.HasPrefix(f.URL, "http://"), fmt.Sprintf("feed %q: url must be http(s)", f.Name))
+		check(f.Region == "" || f.Region == RegionBRICS || f.Region == RegionWorld,
+			fmt.Sprintf("feed %q: region must be %q, %q or empty", f.Name, RegionBRICS, RegionWorld))
 		names[f.Name] = true
+		regions[f.Region]++
 	}
+	check(c.Digest.BRICSShare >= 1 && c.Digest.BRICSShare <= 100, "digest.brics_share must be 1..100")
+	// Without BRICS items the quota would hold back every world item.
+	check(regions[RegionWorld] == 0 || regions[RegionBRICS] > 0, `feeds: a "world" region needs at least one "brics" feed`)
 	if c.X.Enabled {
 		check(c.X.MaxPerPoll >= 5 && c.X.MaxPerPoll <= 100, "x.max_posts_per_poll must be 5..100")
 		check(c.X.MaxPerDay >= c.X.MaxPerPoll, "x.max_posts_per_day must be >= x.max_posts_per_poll")
