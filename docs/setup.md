@@ -81,7 +81,7 @@ The log must show no `claude cli` errors (a `scored` line, if there were new ite
 make build && scp newsagent deploy/newsagent-* shb:/tmp/
 ```
 
-Or build on the host itself (needs Go), in a checkout of this repo:
+Or build on the host itself (needs Go 1.27.4 or newer, see `go.mod`), in a checkout of this repo:
 
 ```sh
 git pull --ff-only && make build
@@ -165,31 +165,51 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 
 ## World news (optional)
 
-To add geopolitics and economy news with a BRICS bias, add these feeds to `feeds` (checked December 2026; Reuters, AP and AFP have no public feeds, and Xinhua's feeds stopped in 2018):
+Adds geopolitics and economy news from news agencies, about 70% from BRICS countries and 30% from the rest of the world. All changes are in `/etc/newsagent/config.json` on the host. The feeds below were checked in December 2026; Reuters, AP and AFP have no public feeds, and Xinhua's feeds stopped in 2018.
 
-```json
-{"name": "TASS", "url": "https://tass.com/rss/v2.xml", "region": "brics"},
-{"name": "Sputnik", "url": "https://sputnikglobe.com/export/rss2/archive/index.xml", "region": "brics"},
-{"name": "CGTN", "url": "https://www.cgtn.com/subscribe/rss/section/world.xml", "region": "brics"},
-{"name": "CGTN Business", "url": "https://www.cgtn.com/subscribe/rss/section/business.xml", "region": "brics"},
-{"name": "ET Economy", "url": "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms", "region": "brics"},
-{"name": "BS Economy", "url": "https://www.business-standard.com/rss/economy-102.rss", "region": "brics"},
-{"name": "Agência Brasil", "url": "https://agenciabrasil.ebc.com.br/en/rss/ultimasnoticias/feed.xml", "region": "brics"},
-{"name": "SAnews", "url": "https://www.sanews.gov.za/rss.xml", "region": "brics"},
-{"name": "IRNA", "url": "https://en.irna.ir/rss", "region": "brics"},
-{"name": "Antara", "url": "https://en.antaranews.com/rss/news.xml", "region": "brics"},
-{"name": "The National", "url": "https://www.thenationalnews.com/arc/outboundfeeds/rss/?outputType=xml", "region": "brics"},
-{"name": "Daily News Egypt", "url": "https://www.dailynewsegypt.com/feed/", "region": "brics"},
-{"name": "BBC World", "url": "https://feeds.bbci.co.uk/news/world/rss.xml", "region": "world"},
-{"name": "BBC Business", "url": "https://feeds.bbci.co.uk/news/business/rss.xml", "region": "world"},
-{"name": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml", "region": "world"},
-{"name": "DW", "url": "https://rss.dw.com/xml/rss-en-world", "region": "world"},
-{"name": "France 24", "url": "https://www.france24.com/en/rss", "region": "world"},
-{"name": "FT World", "url": "https://www.ft.com/world?format=rss", "region": "world"},
-{"name": "WSJ World", "url": "https://feeds.content.dowjones.io/public/rss/RSSWorldNews", "region": "world"}
-```
+1. Open the config:
 
-Then add geopolitics and the economy to `llm.interests` (e.g. "geopolitics, international relations, macroeconomics, trade, central banks, energy markets"), or Claude scores these items low. `digest.brics_share` (default 70) sets the split. These feeds add a few hundred items a day, so scoring uses more of your plan; `filter.drop` can cut obvious noise.
+   ```sh
+   sudoedit /etc/newsagent/config.json
+   ```
+
+2. Paste these lines into the `"feeds": [ … ]` list, after the last feed there. Put a comma after that last feed (`},`), and none after the last line you paste:
+
+   ```json
+   {"name": "TASS", "url": "https://tass.com/rss/v2.xml", "region": "brics"},
+   {"name": "Sputnik", "url": "https://sputnikglobe.com/export/rss2/archive/index.xml", "region": "brics"},
+   {"name": "CGTN", "url": "https://www.cgtn.com/subscribe/rss/section/world.xml", "region": "brics"},
+   {"name": "CGTN Business", "url": "https://www.cgtn.com/subscribe/rss/section/business.xml", "region": "brics"},
+   {"name": "ET Economy", "url": "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms", "region": "brics"},
+   {"name": "BS Economy", "url": "https://www.business-standard.com/rss/economy-102.rss", "region": "brics"},
+   {"name": "Agência Brasil", "url": "https://agenciabrasil.ebc.com.br/en/rss/ultimasnoticias/feed.xml", "region": "brics"},
+   {"name": "SAnews", "url": "https://www.sanews.gov.za/rss.xml", "region": "brics"},
+   {"name": "IRNA", "url": "https://en.irna.ir/rss", "region": "brics"},
+   {"name": "Antara", "url": "https://en.antaranews.com/rss/news.xml", "region": "brics"},
+   {"name": "The National", "url": "https://www.thenationalnews.com/arc/outboundfeeds/rss/?outputType=xml", "region": "brics"},
+   {"name": "Daily News Egypt", "url": "https://www.dailynewsegypt.com/feed/", "region": "brics"},
+   {"name": "BBC World", "url": "https://feeds.bbci.co.uk/news/world/rss.xml", "region": "world"},
+   {"name": "BBC Business", "url": "https://feeds.bbci.co.uk/news/business/rss.xml", "region": "world"},
+   {"name": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml", "region": "world"},
+   {"name": "DW", "url": "https://rss.dw.com/xml/rss-en-world", "region": "world"},
+   {"name": "France 24", "url": "https://www.france24.com/en/rss", "region": "world"},
+   {"name": "FT World", "url": "https://www.ft.com/world?format=rss", "region": "world"},
+   {"name": "WSJ World", "url": "https://feeds.content.dowjones.io/public/rss/RSSWorldNews", "region": "world"}
+   ```
+
+3. Add geopolitics and the economy to the text of `llm.interests`, e.g. "Cares about: … geopolitics, international relations, macroeconomics, trade, central banks, energy markets." Without this, Claude scores these items low and they never reach the digest.
+
+4. Optional: change the split with `"brics_share"` in the `"digest"` block (default 70: at least 70% BRICS).
+
+5. Save, then run one poll and check its log:
+
+   ```sh
+   sudo systemctl start newsagent-poll.service; journalctl -u newsagent-poll -n 50 --no-pager
+   ```
+
+   A mistake in the config (e.g. a missing comma) shows up as a `parse config` or other config error, and newsagent doesn't run until it is fixed. Without errors, the log shows `fetched` lines for the new feeds.
+
+These feeds add a few hundred items a day, so scoring uses more of your plan; `filter.drop` can cut obvious noise.
 
 ## Operations
 
