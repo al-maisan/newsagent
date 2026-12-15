@@ -347,8 +347,11 @@ func TestMigrateAddsPriority(t *testing.T) {
 	}
 	old = strings.Replace(old, "canon_url      TEXT    NOT NULL DEFAULT '',\n", "", 1)
 	old = strings.Replace(old, "dup_of         INTEGER,\n", "", 1)
+	old = strings.Replace(old, "digest_repeat  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
+	old = strings.Replace(old, "hourly_repeat  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") || strings.Contains(old, "ping_checks") ||
-		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") || strings.Contains(old, "canon_url") || strings.Contains(old, "dup_of") {
+		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") || strings.Contains(old, "canon_url") || strings.Contains(old, "dup_of") ||
+		strings.Contains(old, "_repeat") {
 		t.Fatal("test setup: a migrated column was not found in schema")
 	}
 	if _, err := db.Exec(old); err != nil {
@@ -366,6 +369,9 @@ func TestMigrateAddsPriority(t *testing.T) {
 	}
 	if err := s.MarkDigestSent(context.Background(), Hourly, []int64{1}, time.Now()); err != nil {
 		t.Fatalf("hourly column after migration: %v", err)
+	}
+	if _, err := s.DigestSources(context.Background(), false, time.Unix(0, 0)); err != nil {
+		t.Fatalf("repeat columns after migration: %v", err)
 	}
 	un, err := s.Unscored(context.Background(), time.Unix(0, 0), 1)
 	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != PriorityDigest {
@@ -1540,5 +1546,58 @@ func TestConcurrentProcesses(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestDigestSources(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)
+	s.Insert(ctx, []Item{
+		{Source: "a", ExtID: "1", Title: "daily a", URL: "https://e/1"},
+		{Source: "a", ExtID: "2", Title: "hourly a", URL: "https://e/2"},
+		{Source: "b", ExtID: "3", Title: "hourly b", URL: "https://e/3"},
+		{Source: "b", ExtID: "4", Title: "old b", URL: "https://e/4"},
+		{Source: "b", ExtID: "5", Title: "pending b", URL: "https://e/5"},
+	}, now)
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 10)
+	s.MarkDigestSent(ctx, Daily, []int64{un[0].ID}, now)
+	s.MarkDigestSent(ctx, Hourly, []int64{un[1].ID, un[2].ID}, now)
+	s.MarkDigestSent(ctx, Daily, []int64{un[1].ID}, now) // recap: shown twice, counted once
+	s.MarkDigestSent(ctx, Daily, []int64{un[3].ID}, now.Add(-48*time.Hour))
+	since := now.Add(-24 * time.Hour)
+	if got, err := s.DigestSources(ctx, false, since); err != nil || len(got) != 2 || got["a"] != 2 || got["b"] != 1 {
+		t.Fatalf("both kinds: %v %v", got, err)
+	}
+	if got, err := s.DigestSources(ctx, true, since); err != nil || len(got) != 1 || got["a"] != 2 {
+		t.Fatalf("recap, dailies only: %v %v", got, err)
+	}
+	// Repeats count as done but not as shown, per kind: "pending b" is a
+	// repeat in an hourly, then shown in a (recap) daily.
+	if err := s.MarkDigest(ctx, Hourly, nil, []int64{un[4].ID}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.DigestSources(ctx, false, since); got["b"] != 1 {
+		t.Fatalf("hourly repeat counted: %v", got)
+	}
+	if d, _ := s.PendingDigest(ctx, false, 0, since, 10, 10); len(d) != 0 {
+		t.Fatalf("repeat still pending: %+v", d)
+	}
+	if err := s.MarkDigest(ctx, Daily, []int64{un[4].ID}, []int64{un[0].ID}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.DigestSources(ctx, true, since); got["a"] != 1 || got["b"] != 1 {
+		t.Fatalf("recap after daily repeat of a and show of b: %v", got)
+	}
+	// An item both shown and a repeat was shown.
+	if err := s.MarkDigest(ctx, Daily, []int64{un[0].ID}, []int64{un[0].ID}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.DigestSources(ctx, true, since); got["a"] != 2 {
+		t.Fatalf("shown and repeat not counted as shown: %v", got)
 	}
 }

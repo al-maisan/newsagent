@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS items (
 	ping_checks    INTEGER NOT NULL DEFAULT 0,
 	digest_sent_at INTEGER,
 	hourly_sent_at INTEGER,
+	digest_repeat  INTEGER NOT NULL DEFAULT 0,
+	hourly_repeat  INTEGER NOT NULL DEFAULT 0,
 	priority       TEXT    NOT NULL DEFAULT '',
 	mention        INTEGER NOT NULL DEFAULT 0,
 	points         INTEGER,
@@ -203,6 +205,8 @@ func migrate(db *sql.DB) error {
 		{"items", "canon_url", "TEXT NOT NULL DEFAULT ''"},
 		{"items", "dup_of", "INTEGER"},
 		{"items", "steering", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "digest_repeat", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "hourly_repeat", "INTEGER NOT NULL DEFAULT 0"},
 		{"sent_messages", "parts", "INTEGER"},
 		{"sent_messages", "digest_id", "INTEGER"},
 		{"sent_lines", "digest_id", "INTEGER"},
@@ -701,20 +705,57 @@ func (s *Store) RecentDigestTitles(ctx context.Context, recap bool, since time.T
 	return out, rows.Err()
 }
 
+// DigestSources returns how many items digests showed after since, per
+// source, counting the digests RecentDigestTitles counts: both kinds, or
+// with recap set only daily digests. Items left out as repeats don't count.
+func (s *Store) DigestSources(ctx context.Context, recap bool, since time.Time) (map[string]int, error) {
+	daily, hourly := "(digest_sent_at > ? AND digest_repeat = 0)", "(hourly_sent_at > ? AND hourly_repeat = 0)"
+	cond, args := daily+" OR "+hourly, []any{since.Unix(), since.Unix()}
+	if recap {
+		cond, args = daily, args[:1]
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT source, COUNT(*) FROM items WHERE `+cond+` GROUP BY source`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var src string
+		var n int
+		if err := rows.Scan(&src, &n); err != nil {
+			return nil, err
+		}
+		out[src] = n
+	}
+	return out, rows.Err()
+}
+
 // MarkDigestSent records that items went out in a digest of the given kind.
 func (s *Store) MarkDigestSent(ctx context.Context, kind DigestKind, ids []int64, now time.Time) error {
-	col := "digest_sent_at"
+	return s.MarkDigest(ctx, kind, ids, nil, now)
+}
+
+// MarkDigest records, in one transaction, the items a digest of the given
+// kind showed and the ones it left out as repeats of earlier digests. Both
+// count as done for that kind; only shown items count for DigestSources.
+// An item in both lists was shown.
+func (s *Store) MarkDigest(ctx context.Context, kind DigestKind, shown, repeats []int64, now time.Time) error {
+	col, rep := "digest_sent_at", "digest_repeat"
 	if kind == Hourly {
-		col = "hourly_sent_at"
+		col, rep = "hourly_sent_at", "hourly_repeat"
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `UPDATE items SET `+col+` = ? WHERE id = ?`, now.Unix(), id); err != nil {
-			return err
+	// Shown items last, so they win.
+	for i, ids := range [][]int64{repeats, shown} {
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `UPDATE items SET `+col+` = ?, `+rep+` = ? WHERE id = ?`, now.Unix(), 1-i, id); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
