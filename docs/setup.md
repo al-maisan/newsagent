@@ -165,7 +165,7 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 
 ## World news (optional)
 
-Adds geopolitics and economy news from news agencies, about 70% from BRICS countries and 30% from the rest of the world. All changes are in `/etc/newsagent/config.json` on the host. The feeds below were checked in December 2026; Reuters, AP and AFP have no public feeds, and Xinhua's feeds stopped in 2018.
+Adds geopolitics and economy news from news agencies: at least 70% from BRICS countries, at most 30% from the rest of the world. All changes are in `/etc/newsagent/config.json` on the host. The feeds below were checked in December 2026; Reuters, AP and AFP have no public feeds, and Xinhua's feeds stopped in 2018.
 
 1. Open the config:
 
