@@ -1724,12 +1724,13 @@ func TestBRICSQuota(t *testing.T) {
 		limit     int
 		held      int
 	}{
-		{"wwwwwbbbbbbb", "wwwbbbbbbb", 20, 2},    // 7 BRICS allow 3 world
-		{"bbbbbbbwwwww", "bbbbbbbwww", 20, 2},    // order kept, worst world left out
-		{"wowwo", "oo", 20, 3},                   // no BRICS: no world
-		{"obwwbo", "obbo", 20, 2},                // 2 BRICS allow 2*30/70 = 0 world
-		{"wwwwwbbbbbbbbbb", "wwbbbbbbbb", 10, 3}, // the limit cuts BRICS: fewer world
-		{"bbbbbbbbbb", "bbbbb", 5, 0},            // limit only
+		{"wwwwwbbbbbbb", "wwwbbbbbbb", 20, 2},         // 7 BRICS allow 3 world
+		{"bbbbbbbwwwww", "bbbbbbbwww", 20, 2},         // order kept, worst world left out
+		{"wowwo", "oo", 20, 3},                        // no BRICS: no world
+		{"obwwbo", "obbo", 20, 2},                     // 2 BRICS allow 2*30/70 = 0 world
+		{"wwwwwbbbbbbbbbb", "wwwbbbbbbb", 10, 2},      // the limit cuts BRICS: 7 BRICS allow 3 world
+		{"wwwwwwwwwwbbbbbbbbbb", "wwwbbbbbbb", 10, 7}, // the most world items that fit
+		{"bbbbbbbbbb", "bbbbb", 5, 0},                 // limit only
 	}
 	for _, tc := range cases {
 		got, held := a.bricsQuota(items(tc.src), tc.limit)

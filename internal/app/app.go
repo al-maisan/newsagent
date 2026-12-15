@@ -661,8 +661,9 @@ func (a *App) bricsQuota(items []store.Item, limit int) ([]store.Item, int) {
 		return items[:min(limit, len(items))], 0
 	}
 	// Leaving out world items frees room for BRICS items, which allow more
-	// world items: lower the allowance until the result meets the quota.
-	// It shrinks on every round, so this ends.
+	// world items: lower the allowance one by one until the result meets
+	// the quota, so the most world items that fit are kept. It shrinks on
+	// every round, so this ends (at 0 world items at the latest).
 	allowed := len(items)
 	for {
 		var out []store.Item
@@ -686,7 +687,7 @@ func (a *App) bricsQuota(items []store.Item, limit int) ([]store.Item, int) {
 		if world <= maxWorld {
 			return out, held
 		}
-		allowed = maxWorld
+		allowed = world - 1
 	}
 }
 
