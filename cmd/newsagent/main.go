@@ -1,7 +1,7 @@
 // Command newsagent watches tech news sources and your X timeline and keeps
 // you up to date via Telegram.
 //
-// Usage: newsagent [-config path] poll|digest|hourly|feedback
+// Usage: newsagent [-config path] poll|digest|hourly|feedback|check
 package main
 
 import (
