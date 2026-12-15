@@ -81,12 +81,24 @@ The log must show no `claude cli` errors (a `scored` line, if there were new ite
 make build && scp newsagent deploy/newsagent-* shb:/tmp/
 ```
 
+Or build on the host itself (needs Go), in a checkout of this repo:
+
+```sh
+git pull --ff-only && make build
+```
+
 ## 4. Install (on the host)
 
 Install the binary and the systemd units (also to upgrade: run only this command, then the next run of each timer uses the new version):
 
 ```sh
 sudo install -m 0755 /tmp/newsagent /usr/local/bin/ && sudo install -m 0644 /tmp/newsagent-*.service /tmp/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
+```
+
+If you built on the host, run this instead, in the checkout:
+
+```sh
+sudo install -m 0755 newsagent /usr/local/bin/ && sudo install -m 0644 deploy/newsagent-*.service deploy/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
 ```
 
 The rest of this step is for the first install only: it would overwrite a live `secrets.env` and `config.json`. Create the empty secrets file and open it in your editor:
