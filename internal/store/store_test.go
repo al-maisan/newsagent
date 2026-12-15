@@ -1593,4 +1593,11 @@ func TestDigestSources(t *testing.T) {
 	if got, _ := s.DigestSources(ctx, true, since); got["a"] != 1 || got["b"] != 1 {
 		t.Fatalf("recap after daily repeat of a and show of b: %v", got)
 	}
+	// An item both shown and a repeat was shown.
+	if err := s.MarkDigest(ctx, Daily, []int64{un[0].ID}, []int64{un[0].ID}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.DigestSources(ctx, true, since); got["a"] != 2 {
+		t.Fatalf("shown and repeat not counted as shown: %v", got)
+	}
 }

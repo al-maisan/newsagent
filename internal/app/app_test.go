@@ -1857,8 +1857,9 @@ func TestBRICSQuotaSkipsRepeats(t *testing.T) {
 	for _, it := range pending[:5] {
 		m.skipped = append(m.skipped, it.ID)
 	}
+	m.sections = []llm.Section{{Heading: "News", Entries: []llm.Entry{{Text: "B6", ItemIDs: []int64{pending[5].ID}}}}}
 	run(store.Daily)
-	m.skipped = nil
+	m.skipped, m.sections = nil, nil
 	// 2 BRICS items shown allow no world item; with the repeats, 7 would.
 	add("B7", "W1")
 	if msg := run(store.Hourly); strings.Contains(msg, "https://e.com/W1") {

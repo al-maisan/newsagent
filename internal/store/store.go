@@ -739,6 +739,7 @@ func (s *Store) MarkDigestSent(ctx context.Context, kind DigestKind, ids []int64
 // MarkDigest records, in one transaction, the items a digest of the given
 // kind showed and the ones it left out as repeats of earlier digests. Both
 // count as done for that kind; only shown items count for DigestSources.
+// An item in both lists was shown.
 func (s *Store) MarkDigest(ctx context.Context, kind DigestKind, shown, repeats []int64, now time.Time) error {
 	col, rep := "digest_sent_at", "digest_repeat"
 	if kind == Hourly {
@@ -749,9 +750,10 @@ func (s *Store) MarkDigest(ctx context.Context, kind DigestKind, shown, repeats 
 		return err
 	}
 	defer tx.Rollback()
-	for i, ids := range [][]int64{shown, repeats} {
+	// Shown items last, so they win.
+	for i, ids := range [][]int64{repeats, shown} {
 		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `UPDATE items SET `+col+` = ?, `+rep+` = ? WHERE id = ?`, now.Unix(), i, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE items SET `+col+` = ?, `+rep+` = ? WHERE id = ?`, now.Unix(), 1-i, id); err != nil {
 				return err
 			}
 		}
