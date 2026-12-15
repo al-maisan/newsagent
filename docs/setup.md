@@ -89,7 +89,7 @@ Install the binary and the systemd units (also to upgrade: run only this command
 sudo install -m 0755 /tmp/newsagent /usr/local/bin/ && sudo install -m 0644 /tmp/newsagent-*.service /tmp/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
 ```
 
-First install only: create the empty secrets file and open it in your editor. Don't run this on a host that has secrets already: it empties `secrets.env`.
+The rest of this step is for the first install only: it would overwrite a live `secrets.env` and `config.json`. Create the empty secrets file and open it in your editor:
 
 ```sh
 sudo install -d -m 0755 /etc/newsagent && sudo install -m 0600 /dev/null /etc/newsagent/secrets.env && sudoedit /etc/newsagent/secrets.env
