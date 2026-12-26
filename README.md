@@ -5,7 +5,7 @@
 
 Reads tech news and X for you, has Claude rate every item against your interests, and sends what matters to Telegram. For one person who wants to stay up to date without scrolling feeds.
 
-You describe what you care about in plain words. newsagent then fetches Hacker News, RSS/Atom feeds and X every 15 minutes, lets Claude score each item 0–10, and only messages you about the ones that score high enough. It is one static Go binary with a SQLite file, run by systemd timers.
+You describe what you care about in plain words. newsagent then fetches Hacker News, RSS/Atom feeds and X every 15 minutes, lets Claude score each item 0–10, and only messages you about the ones that score high enough. It is one Go binary with a SQLite file, run by systemd timers.
 
 - ⚡ **Urgent pings:** a story you must know about now, right away.
 - 📰 **Digests:** the notable rest, twice a day in short themed sections (optional hourly updates in between).
@@ -17,7 +17,7 @@ It runs on a Linux host with systemd and uses your Claude subscription through t
 
 ## Demo
 
-One poll and one digest, start to end. This is real output of newsagent's poll and digest code from a local test run: a sample feed served on localhost, a small script in place of the Claude CLI (it returns fixed scores), and a fake Telegram server that prints what it receives. No real service was called. The lines between `--- Telegram sendMessage ---` and `---` are the message texts the fake Telegram server got (Telegram shows the HTML as bold text and links).
+One poll and one digest, start to end. **This comes from a test harness with fakes, not from the `newsagent` binary, so you can't repeat it with the binary:** the binary always talks to `api.telegram.org`. The harness called `run()`, the same function `main` calls, with a fake Telegram address, and printed the `$ newsagent …` lines itself. The fakes: a sample feed served on localhost, a small script in place of the Claude CLI (it returns fixed scores), and a fake Telegram server that prints what it receives. No real service was called. The log lines and message texts are real output of newsagent's poll and digest code. The lines between `--- Telegram sendMessage ---` and `---` are the message texts the fake Telegram server got (Telegram shows the HTML as bold text and links).
 
 ```console
 $ newsagent -config config.json poll
@@ -75,29 +75,59 @@ To run it for real you need three things: a Telegram bot, the Claude Code CLI wi
 
 ## Install
 
-newsagent is one binary plus the systemd units and example files in [`deploy/`](deploy). Pick one way to get the binary:
+newsagent is one binary plus the systemd units and example files in [`deploy/`](deploy). The units and example files are only in this repository, so every way starts in a checkout:
 
-| Way | How | Notes |
-|---|---|---|
-| Release binary | download `newsagent-<version>-linux-amd64` from the [releases page](https://github.com/al-maisan/newsagent/releases/latest) | Linux amd64 only; static binary; checksums are signed |
-| `go install` | `go install github.com/al-maisan/newsagent/cmd/newsagent@latest` | needs Go 1.27.4 or newer |
-| From source | `make build` in a checkout | writes `./newsagent`; needs Go 1.27.4 or newer |
+```sh
+git clone https://github.com/al-maisan/newsagent && cd newsagent
+```
 
-Check a downloaded release before you use it. Each release has a `SHA256SUMS` file and its signature `SHA256SUMS.asc`. Import the maintainer's public key once:
+**1. Get the binary as `./newsagent` in the checkout.** Pick one way:
+
+| Way | Notes |
+|---|---|
+| A. Release binary | Linux amd64 only; static binary; checksums are signed; no Go needed |
+| B. `go install` | needs Go 1.27.4 or newer; static with `CGO_ENABLED=0`, as below |
+| C. From source | needs Go 1.27.4 or newer; static binary |
+
+A. Release binary: download the three files of the [latest release](https://github.com/al-maisan/newsagent/releases/latest) (`newsagent-<version>-linux-amd64`, `SHA256SUMS`, `SHA256SUMS.asc`) into the checkout. Import the maintainer's public key once:
 
 ```sh
 curl -fsSL https://github.com/al-maisan.gpg | gpg --import
 ```
 
-Then, in the directory with the three downloaded files:
+Check the signature and the checksum:
 
 ```sh
 gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS
 ```
 
-`gpg` must print `Good signature` and the key `753B6ECF2B458FF3D19D568C1E0A288397AE739E`; `sha256sum` must print `OK`.
+`gpg` must print `Good signature`, and its `using RSA key` line must show `753B6ECF2B458FF3D19D568C1E0A288397AE739E` (the `Primary key fingerprint:` line shows the same, with spaces). It also prints `WARNING: This key is not certified with a trusted signature!`. That is expected with a freshly imported key: the fingerprint is what you check. `sha256sum` must print `OK`. Then give the file its name:
 
-Then install the binary and the systemd units on the host and create the config and secrets files: steps 4 and 5 of [docs/setup.md](docs/setup.md#4-install-on-the-host). The units and the example files are only in this repository (`deploy/`), so you need a checkout for them whichever way you got the binary.
+```sh
+install -m 0755 newsagent-v*-linux-amd64 newsagent
+```
+
+B. `go install` (without `CGO_ENABLED=0` the binary is dynamically linked and may not run on a host with an older C library):
+
+```sh
+GOBIN="$PWD" CGO_ENABLED=0 go install github.com/al-maisan/newsagent/cmd/newsagent@latest
+```
+
+C. From source:
+
+```sh
+make build
+```
+
+**2. Install the binary and the systemd units.** With the checkout on the host, run this in it (the "built on the host" command of [setup step 4](docs/setup.md#4-install-on-the-host)):
+
+```sh
+sudo install -m 0755 newsagent /usr/local/bin/ && sudo install -m 0644 deploy/newsagent-*.service deploy/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
+```
+
+If the checkout is on another machine, copy `newsagent` and `deploy/newsagent-*` to `/tmp/` on the host and use the first command of setup step 4 instead.
+
+**3. First install only:** create the secrets and config files (the rest of [setup step 4](docs/setup.md#4-install-on-the-host)), then do the first run and enable the timers ([step 5](docs/setup.md#5-first-run-and-enable)). The host also needs the Claude Code CLI ([step 2](docs/setup.md#2-install-the-claude-code-cli-on-the-host)).
 
 ## Usage
 
@@ -109,7 +139,7 @@ newsagent [-config path] poll|digest|hourly|feedback|check
 |---|---|---|
 | `poll` | fetch all sources, store new items, score them with Claude, send urgent pings | `newsagent-poll.timer`, every 15 minutes |
 | `digest` | group the notable items into a digest and send it | `newsagent-digest.timer`, 08:00 and 18:00 |
-| `hourly` | like `digest`, only what no message showed yet (optional) | `newsagent-hourly.timer`, 09:00–23:00 except 18:00 |
+| `hourly` | like `digest`, only what no digest or hourly update showed yet (optional) | `newsagent-hourly.timer`, 09:00–23:00 except 18:00 |
 | `feedback` | read your 👍/👎 votes from Telegram (optional; does nothing unless `telegram.feedback` is on) | `newsagent-feedback.timer`, every minute |
 | `check` | validate the config and the secrets, print `config OK` or the errors, and stop (no database, no network) | you |
 
@@ -187,10 +217,10 @@ Every key, with its default and limits: [config reference](docs/setup.md#config-
 | ⚡ Ping | right away | scores 9 or more, passes a second check, published in the last 12 hours; at most 3 per poll |
 | 💬 Mention | right away | a mention of you that scores 9 or more and comes from someone you follow |
 | 📰 Digest | 08:00 and 18:00 (Europe/Istanbul) | scores 6 or more, grouped into themes |
-| 🕐 Hourly update | 09:00–23:00, not 18:00 (optional) | like the digest, only what no message showed yet |
+| 🕐 Hourly update | 09:00–23:00, not 18:00 (optional) | like the digest, only what no digest or hourly update showed yet |
 | ⚠️ Alarm | while a problem lasts | repeated every 6 hours (the daily cap once per day) |
 
-By default each item appears in one digest or hourly update only; an item that was pinged is also listed in the next digest (see the [demo](#demo)). Every post of the accounts in `x.accounts` and `xsearch.always_digest` goes into the digest.
+By default each item appears in one digest or hourly update only. An item that was pinged is also listed in the next digest or hourly update, whichever runs first within 36 hours, unless Claude leaves it out as a repeat (see the [demo](#demo)). Every post of the accounts in `x.accounts` and `xsearch.always_digest` goes into the digest.
 
 ## How it works
 
@@ -204,14 +234,18 @@ every minute   newsagent feedback read your 👍/👎 votes (optional)
 ```mermaid
 flowchart LR
   S["Hacker News, RSS/Atom, X"] -->|"poll: fetch"| DB[("SQLite")]
-  DB -->|"poll: score 0 to 10"| C["Claude Code CLI"]
-  C --> DB
-  DB -->|"poll: score 9+, second check"| P["Ping"]
-  DB -->|"digest, hourly: score 6+"| D["Digest"]
+  DB <-->|"poll: score 0 to 10"| C["Claude Code CLI"]
+  DB -->|"poll: score 9+"| K["Second check"]
+  K <-->|"one item alone"| C
+  K -->|"passed"| P["Ping"]
+  DB -->|"digest, hourly: score 6+ and always-digest posts"| D["Digest"]
+  D <-->|"group into themes"| C
   P --> T["Telegram"]
   D --> T
   T -.->|"feedback: your votes"| DB
 ```
+
+Claude is called in three places: to score, for the second check before a ping, and to group a digest. Posts of the accounts in `x.accounts` and `xsearch.always_digest` go into the digest whatever their score.
 
 1. **Fetch:** new items from all sources go into SQLite. The same story from several sources is stored once.
 2. **Score:** Claude rates each item 0–10 against `llm.interests`, in small batches. It is told what each score leads to, and sees each item's source, author, link domain and age.
@@ -237,13 +271,19 @@ More: [Safety](docs/how-it-works.md#safety) and [Reliability](docs/how-it-works.
 
 ## Troubleshooting
 
-Run `check` first: it lists the config problems it finds. These are real messages:
+Run `check` first: it lists the config problems it finds. On the host, a bare `newsagent check` has no secrets in its environment and always reports both tokens as missing, so run it with the secrets file:
+
+```sh
+sudo systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent check
+```
+
+These are real messages:
 
 | Message | What to do |
 |---|---|
 | `read config: open /etc/newsagent/config.json: no such file or directory` | create the config, or pass `-config path` |
 | `parse config: json: unknown field "…"` | a key is misspelled or in the wrong block; compare with the [config reference](docs/setup.md#config-reference) |
-| `CLAUDE_CODE_OAUTH_TOKEN is missing (run: claude setup-token)` or `TELEGRAM_BOT_TOKEN is missing` | the secrets are not in the environment; under systemd they come from `/etc/newsagent/secrets.env` |
+| `CLAUDE_CODE_OAUTH_TOKEN is missing (run: claude setup-token)` or `TELEGRAM_BOT_TOKEN is missing` | the secrets are not in the environment (use the command above); under systemd they come from `/etc/newsagent/secrets.env` |
 | `x.accounts: "REPLACE_OR_REMOVE" is not a valid username (no @)` or `telegram.chat_id "REPLACE_WITH_CHAT_ID" must be a number or @channelname` | a placeholder of the example config is still there |
 | `claude cli` errors in the poll log | the Claude Code CLI is missing or its token ran out (it is valid for one year); see [setup step 2](docs/setup.md#2-install-the-claude-code-cli-on-the-host) and [Operations](docs/setup.md#operations) |
 
