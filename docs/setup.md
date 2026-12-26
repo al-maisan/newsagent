@@ -227,6 +227,7 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 - Renew `CLAUDE_CODE_OAUTH_TOKEN` yearly (`claude setup-token`). Until then, polls log `claude cli` errors.
+- Dependency updates: Dependabot PRs and the `deps` workflow (govulncheck, Go patch releases, Telegram alerts) follow [al-maisan/ci](https://github.com/al-maisan/ci#process). `.go-version` is the Go that release binaries are built with; bump it in a PR when `go-patch` fails.
 
 ## Config reference
 
