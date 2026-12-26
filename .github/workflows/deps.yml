@@ -10,12 +10,11 @@ on:
     - cron: "41 7 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   deps:
-    uses: al-maisan/ci/.github/workflows/go-deps.yml@9c30ca4e07e5a2907f0a287617ba4294794a7c4a # v1.0.0
+    uses: al-maisan/ci/.github/workflows/go-deps.yml@5bf518b2da1111f9d8eb97c69b8162c50527c5c9 # v1.1.0
     with:
       distro-images: '[]'
       heartbeat: ${{ github.event.schedule == '41 7 * * 1' }}

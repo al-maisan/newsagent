@@ -1,3 +1,5 @@
+# Build and test through al-maisan/ci (README there): `make ci`, then
+# actionlint and zizmor on .github.
 name: ci
 
 on:
@@ -5,21 +7,12 @@ on:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          # The Go that release binaries are built with.
-          go-version-file: .go-version
-      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - run: make vet
-      - run: make test
-      - run: make build
+  ci:
+    uses: al-maisan/ci/.github/workflows/go-ci.yml@5bf518b2da1111f9d8eb97c69b8162c50527c5c9 # v1.1.0
