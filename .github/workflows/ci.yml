@@ -1,0 +1,18 @@
+# Build and test through al-maisan/ci (README there): `make ci`, then
+# actionlint and zizmor on .github.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: al-maisan/ci/.github/workflows/go-ci.yml@612caf42fe97d6c780bbd92071dcb59d98b05bfc # v1.3.0
