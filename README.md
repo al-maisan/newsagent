@@ -17,10 +17,11 @@ It runs on a Linux host with systemd and uses your Claude subscription through t
 
 ## Demo
 
-One poll and one digest, start to end. **This comes from a test harness with fakes, not from the `newsagent` binary, so you can't repeat it with the binary:** the binary always talks to `api.telegram.org`. The harness called `run()`, the same function `main` calls, with a fake Telegram address, and printed the `$ newsagent …` lines itself. The fakes: a sample feed served on localhost, a small script in place of the Claude CLI (it returns fixed scores), and a fake Telegram server that prints what it receives. No real service was called. The log lines and message texts are real output of newsagent's poll and digest code. The lines between `--- Telegram sendMessage ---` and `---` are the message texts the fake Telegram server got (Telegram shows the HTML as bold text and links).
+One poll and one digest, start to end. **This comes from a test harness with fakes, not from the `newsagent` binary, so you can't repeat it with the binary:** the binary always talks to `api.telegram.org`. The harness called `run()`, the same function `main` calls, with a fake Telegram address; the harness is not in this repository. The fakes: a sample feed served on localhost, a small script in place of the Claude CLI (it returns fixed scores), and a fake Telegram server that prints what it receives. No real service was called. The log lines and message texts are real output of newsagent's poll and digest code. The lines between `--- Telegram sendMessage ---` and `---` are the message texts the fake Telegram server got (Telegram shows the HTML as bold text and links).
 
-```console
-$ newsagent -config config.json poll
+The `poll` run:
+
+```
 time=2026-12-26T14:35:18.281Z level=WARN msg="feed uses plain http: its content can be changed in transit" feed=Sample
 time=2026-12-26T14:35:18.283Z level=INFO msg=fetched source=Sample items=5 new=5
 time=2026-12-26T14:35:18.310Z level=INFO msg=scored items=5 scored=5
@@ -30,8 +31,11 @@ Critical OpenSSH bug allows login without a key; patch released.
 <a href="https://example.org/news/1">Sample</a>
 ---
 time=2026-12-26T14:35:18.335Z level=INFO msg="urgent sent" id=1 source=Sample score=9
+```
 
-$ newsagent -config config.json digest
+The `digest` run:
+
+```
 time=2026-12-26T14:35:18.349Z level=WARN msg="feed uses plain http: its content can be changed in transit" feed=Sample
 --- Telegram sendMessage ---
 📰 <b>News digest</b> · Sat 26 Dec 14:35
