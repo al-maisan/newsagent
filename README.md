@@ -101,19 +101,19 @@ Check the signature and the checksum:
 gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS
 ```
 
-`gpg` must print `Good signature`, and its `using RSA key` line must show `753B6ECF2B458FF3D19D568C1E0A288397AE739E` (the `Primary key fingerprint:` line shows the same, with spaces). It also prints `WARNING: This key is not certified with a trusted signature!`. That is expected with a freshly imported key: the fingerprint is what you check. `sha256sum` must print `OK`. Then give the file its name:
+`gpg` must print `Good signature`, and its `using RSA key` line must show `753B6ECF2B458FF3D19D568C1E0A288397AE739E` (the `Primary key fingerprint:` line shows the same, with spaces). It also prints `WARNING: This key is not certified with a trusted signature!`. That is expected with a freshly imported key: the fingerprint is what you check. `sha256sum` must print `OK`. Then switch the checkout to the same version, so the files in `deploy/` match the binary, and give the file its name (put your version in place of `v0.9.0`):
 
 ```sh
-install -m 0755 newsagent-v*-linux-amd64 newsagent
+VERSION=v0.9.0; git checkout "$VERSION" && install -m 0755 "newsagent-$VERSION-linux-amd64" newsagent
 ```
 
-B. `go install` (without `CGO_ENABLED=0` the binary is dynamically linked and may not run on a host with an older C library):
+B. `go install`, with the checkout switched to the same version (put the [latest release](https://github.com/al-maisan/newsagent/releases/latest)'s version in place of `v0.9.0`). Without `CGO_ENABLED=0` the binary is dynamically linked and may not run on a host with an older C library:
 
 ```sh
-GOBIN="$PWD" CGO_ENABLED=0 go install github.com/al-maisan/newsagent/cmd/newsagent@latest
+VERSION=v0.9.0; git checkout "$VERSION" && GOBIN="$PWD" CGO_ENABLED=0 go install "github.com/al-maisan/newsagent/cmd/newsagent@$VERSION"
 ```
 
-C. From source:
+C. From source. This builds what is checked out, so the binary and `deploy/` always match (`main` after a fresh clone; `git checkout v0.9.0` first for a release):
 
 ```sh
 make build
