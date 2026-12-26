@@ -15,4 +15,4 @@ concurrency:
 
 jobs:
   ci:
-    uses: al-maisan/ci/.github/workflows/go-ci.yml@7479095fb276e75ce302e634818369c07c88562c # v1.2.1
+    uses: al-maisan/ci/.github/workflows/go-ci.yml@612caf42fe97d6c780bbd92071dcb59d98b05bfc # v1.3.0
