@@ -119,10 +119,12 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		now = time.Now()
 	}
 	rep.Items = len(items)
+	titles := make(map[string]bool, len(items))
 	byID := make(map[int64]store.EvalItem, len(items))
 	var nonX, x []store.Item
 	for _, it := range items {
 		byID[it.ID] = it
+		titles[it.Item.Title] = true
 		item := it.Item
 		// Replay the age the item had when it was fetched/scored, not its
 		// age today (items in the database can be up to 30 days old).
@@ -146,12 +148,17 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		}
 	}
 
+	// Never pass evaluated items' own titles back as repeat context: the
+	// model could mark or skip an item as a repeat of itself.
+	reported := excludeTitles(opts.Reported, titles)
+	sent := excludeTitles(opts.Sent, titles)
+
 	scores := make(map[int64]store.Score, len(items))
 	for _, group := range [][]store.Item{nonX, x} {
 		for start := 0; start < len(group); start += batch {
 			chunk := group[start:min(start+batch, len(group))]
 			t := time.Now()
-			got, err := model.Score(ctx, chunk, opts.Reported)
+			got, err := model.Score(ctx, chunk, reported)
 			rep.ScoreCalls++
 			rep.ScoreTime += time.Since(t)
 			if err != nil {
@@ -294,7 +301,7 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 			itemList[i] = cands[i].Item
 		}
 		t := time.Now()
-		sections, skipped, err := model.Digest(ctx, itemList, opts.Sent)
+		sections, skipped, err := model.Digest(ctx, itemList, sent)
 		rep.DigestCalls++
 		rep.DigestTime += time.Since(t)
 		if err != nil {
@@ -323,6 +330,17 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		rep.Usage = *opts.Usage
 	}
 	return rep, nil
+}
+
+// excludeTitles removes titles that match an evaluated item.
+func excludeTitles(titles []string, skip map[string]bool) []string {
+	out := make([]string, 0, len(titles))
+	for _, t := range titles {
+		if !skip[t] {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // digestCandidate matches PendingDigest: priority "digest" items always count

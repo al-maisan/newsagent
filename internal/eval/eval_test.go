@@ -151,7 +151,7 @@ func TestRunReplayContextAndAge(t *testing.T) {
 	m := &fakeModel{scores: map[int64]store.Score{1: {ID: 1, Score: 7}}}
 	rep, err := Run(context.Background(), m, items, Options{
 		UrgentScore: 9, DigestScore: 6, Now: now,
-		Reported: []string{"pinged"}, Sent: []string{"digested"},
+		Reported: []string{"Old story", "pinged"}, Sent: []string{"Old story", "digested"},
 	})
 	if err != nil {
 		t.Fatal(err)

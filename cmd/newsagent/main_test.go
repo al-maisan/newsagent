@@ -178,15 +178,15 @@ func TestEvalCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(scoreIn), "reader_feedback") {
+	if strings.Contains(string(scoreIn), `"reader_feedback"`) {
 		t.Fatalf("eval leaked reader feedback into scoring:\n%s", scoreIn)
 	}
 	digestIn, err := os.ReadFile(filepath.Join(dir, "digest-in"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(digestIn), `"already_sent":[]`) || !strings.Contains(string(scoreIn), `"already_reported":["Important"]`) {
-		t.Fatalf("eval context not passed to model:\nscore: %s\ndigest: %s", scoreIn, digestIn)
+	if !strings.Contains(string(digestIn), `"already_sent":[]`) || !strings.Contains(string(scoreIn), `"already_reported":[]`) {
+		t.Fatalf("eval passed evaluated item titles as repeat context:\nscore: %s\ndigest: %s", scoreIn, digestIn)
 	}
 }
 
