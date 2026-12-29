@@ -225,6 +225,7 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 - Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -u newsagent-watchdog -f`
 - Status: `sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent status` (last successful runs including separate daily/hourly digest times, pending backlog, today's X and twitterapi.io reads, source failures, last error)
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
+- Evaluate scoring/digest changes offline: point `db_path` at a copy of `/var/lib/newsagent/newsagent.db` (or a fixture database) and run `newsagent eval`; it replays the newest 200 scored items with their original age and stored ping/digest context, without reader feedback, and prints feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages are sent). Use a fake CLI via `llm.claude_path` to run without a Claude plan (the test suite does this).
 - Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 
 ### Backup and restore

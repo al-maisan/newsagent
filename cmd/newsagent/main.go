@@ -1,7 +1,7 @@
 // Command newsagent watches tech news sources and your X timeline and keeps
 // you up to date via Telegram.
 //
-// Usage: newsagent [-config path] poll|digest|hourly|feedback|backup|watchdog|status|check
+// Usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check
 package main
 
 import (
@@ -23,6 +23,7 @@ import (
 
 	"github.com/al-maisan/newsagent/internal/app"
 	"github.com/al-maisan/newsagent/internal/config"
+	"github.com/al-maisan/newsagent/internal/eval"
 	"github.com/al-maisan/newsagent/internal/llm"
 	"github.com/al-maisan/newsagent/internal/sources"
 	"github.com/al-maisan/newsagent/internal/store"
@@ -68,8 +69,8 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	cmd := fs.Arg(0)
-	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "backup", "watchdog", "status", "check"}, cmd) {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|backup|watchdog|status|check")
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "backup", "eval", "watchdog", "status", "check"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check")
 	}
 	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
@@ -86,6 +87,9 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			return nil // no votes to read: no Telegram call, no database
 		}
 		timeout = feedbackTimeout
+	}
+	if cmd == "eval" {
+		timeout = 60 * time.Minute // offline replay can need several scoring batches
 	}
 	if cmd == "watchdog" {
 		timeout = watchdogTimeout
@@ -157,20 +161,21 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 	if err != nil {
 		return fmt.Errorf("filter.drop: %w", err)
 	}
+	claude := &llm.Claude{
+		Path:         cfg.LLM.ClaudePath,
+		HomeDir:      cfg.LLM.HomeDir,
+		OAuthToken:   cfg.Secrets.ClaudeOAuthToken,
+		Model:        cfg.LLM.Model,
+		ScoreEffort:  cfg.LLM.ScoreEffort,
+		DigestEffort: cfg.LLM.DigestEffort,
+		Interests:    cfg.LLM.Interests,
+		UrgentScore:  cfg.Thresholds.Urgent,
+		DigestScore:  cfg.Thresholds.Digest,
+		Examples:     cfg.LLM.Examples,
+	}
 	a := &app.App{
-		Store: st,
-		Model: &llm.Claude{
-			Path:         cfg.LLM.ClaudePath,
-			HomeDir:      cfg.LLM.HomeDir,
-			OAuthToken:   cfg.Secrets.ClaudeOAuthToken,
-			Model:        cfg.LLM.Model,
-			ScoreEffort:  cfg.LLM.ScoreEffort,
-			DigestEffort: cfg.LLM.DigestEffort,
-			Interests:    cfg.LLM.Interests,
-			UrgentScore:  cfg.Thresholds.Urgent,
-			DigestScore:  cfg.Thresholds.Digest,
-			Examples:     cfg.LLM.Examples,
-		},
+		Store:            st,
+		Model:            claude,
 		Send:             tg.Send,
 		Now:              time.Now,
 		Loc:              loc,
@@ -214,7 +219,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		}
 	}
 	if fb != nil {
-		a.Model.(*llm.Claude).Feedback = func(ctx context.Context) ([]string, []string, error) {
+		claude.Feedback = func(ctx context.Context) ([]string, []string, error) {
 			return st.Feedback(ctx, llm.MaxFeedbackTitles)
 		}
 	}
@@ -277,6 +282,42 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return a.Poll(ctx)
 	case "hourly":
 		return a.Digest(ctx, store.Hourly)
+	case "eval":
+		now := time.Now()
+		var usage eval.Usage
+		// Separate from production scoring: no reader_feedback (the eval
+		// items and votes are the labels being measured), fixed replay clock.
+		evalClaude := *claude
+		evalClaude.Feedback = nil
+		evalClaude.OnCall = usage.Record
+		evalClaude.Now = func() time.Time { return now }
+		items, err := st.EvalItems(ctx, 200)
+		if err != nil {
+			return fmt.Errorf("eval items: %w", err)
+		}
+		reported, err := a.ScoreReportedTitles(ctx, now)
+		if err != nil {
+			return fmt.Errorf("eval reported titles: %w", err)
+		}
+		sent, err := a.SentTitles(ctx, false, now)
+		if err != nil {
+			return fmt.Errorf("eval sent titles: %w", err)
+		}
+		rep, err := eval.Run(ctx, &evalClaude, items, eval.Options{
+			Batch:       cfg.LLM.ScoreBatch,
+			UrgentScore: cfg.Thresholds.Urgent,
+			DigestScore: cfg.Thresholds.Digest,
+			Bias:        cfg.Thresholds.Bias,
+			Reported:    reported,
+			Sent:        sent,
+			Now:         now,
+			Usage:       &usage,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Print(rep.String())
+		return nil
 	case "status":
 		out, err := a.Status(ctx)
 		if err != nil {

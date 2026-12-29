@@ -1,0 +1,8 @@
+[
+  {"id": 1, "source": "hn", "title": "Critical OpenSSH flaw patched", "url": "https://example.com/1", "text": "Patch available.", "score": 9, "duplicate": false, "steering": false, "urgent_sent": true, "digest_sent": false, "vote": 1},
+  {"id": 2, "source": "hn", "title": "Routine gadget review", "url": "https://example.com/2", "text": "A review.", "score": 3, "duplicate": false, "steering": false, "urgent_sent": false, "digest_sent": false, "vote": -1},
+  {"id": 3, "source": "x", "title": "GPT-6 released", "url": "https://x.com/a/status/3", "text": "Model launch.", "score": 7, "duplicate": false, "steering": false, "urgent_sent": false, "digest_sent": true, "vote": 0},
+  {"id": 4, "source": "x", "title": "GPT-6 is here: OpenAI's new model", "url": "https://x.com/b/status/4", "text": "Same launch.", "score": 8, "duplicate": true, "steering": false, "urgent_sent": false, "digest_sent": false, "vote": 0},
+  {"id": 5, "source": "feed", "title": "AP report on OpenSSH flaw", "url": "https://example.com/5", "text": "Wire copy.", "score": 9, "duplicate": true, "steering": false, "urgent_sent": false, "digest_sent": true, "vote": 0},
+  {"id": 6, "source": "feed", "title": "Linux kernel release", "url": "https://example.com/6", "text": "New release.", "score": 5, "duplicate": false, "steering": false, "urgent_sent": false, "digest_sent": true, "vote": 1}
+]

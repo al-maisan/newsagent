@@ -252,7 +252,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
 			return nil
 		}
-		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(now), now.Add(-reportedWindow), now.Add(-urgentWindow))
+		reported, err := a.ScoreReportedTitles(ctx, now)
 		if err != nil {
 			return err
 		}
@@ -428,6 +428,18 @@ func DropPattern(phrases []string) (*regexp.Regexp, error) {
 		alts[i] = strings.Join(words, `\s+`)
 	}
 	return regexp.Compile(`(?i)(?:^|[^\p{L}\p{N}_])(?:` + strings.Join(alts, "|") + `)(?:$|[^\p{L}\p{N}_])`)
+}
+
+// SentTitles returns the titles of recent digests Digest is told about as
+// already_sent at now; with recap set only earlier daily digests count.
+func (a *App) SentTitles(ctx context.Context, recap bool, now time.Time) ([]string, error) {
+	return a.Store.RecentDigestTitles(ctx, recap, now.Add(-sentWindow), maxSentTitles)
+}
+
+// ScoreReportedTitles returns the recent/pending ping titles Score is told
+// about as already_reported at now.
+func (a *App) ScoreReportedTitles(ctx context.Context, now time.Time) ([]string, error) {
+	return a.Store.UrgentTitles(ctx, a.pingRules(now), now.Add(-reportedWindow), now.Add(-urgentWindow))
 }
 
 func (a *App) pingRules(now time.Time) store.PingRules {
@@ -618,7 +630,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 		slog.Info("digest: nothing notable")
 		return nil
 	}
-	recent, err := a.Store.RecentDigestTitles(ctx, recap, now.Add(-sentWindow), maxSentTitles)
+	recent, err := a.SentTitles(ctx, recap, now)
 	if err != nil {
 		return err
 	}

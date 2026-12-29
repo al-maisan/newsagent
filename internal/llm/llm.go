@@ -42,6 +42,17 @@ type Claude struct {
 	// Feedback, if set, returns titles of items the reader liked and
 	// disliked, newest first; Score passes them to the model as a hint.
 	Feedback func(ctx context.Context) (liked, disliked []string, err error)
+	// OnCall, if set, is called after each CLI call that returned a result
+	// object, with the call's duration and the CLI's usage/cost report.
+	OnCall func(CallInfo)
+}
+
+// CallInfo describes one completed Claude CLI call.
+type CallInfo struct {
+	Duration     time.Duration
+	InputTokens  int
+	OutputTokens int
+	CostUSD      float64
 }
 
 // Example is a past item's title with the score the reader wanted for it;
@@ -566,6 +577,13 @@ type cliResult struct {
 	Result           string          `json:"result"`
 	APIErrorStatus   *int            `json:"api_error_status"`
 	StructuredOutput json.RawMessage `json:"structured_output"`
+	TotalCostUSD     float64         `json:"total_cost_usd"`
+	Usage            struct {
+		InputTokens              int `json:"input_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+	} `json:"usage"`
 }
 
 // call runs the CLI once; maxWait (if > 0) shortens the call's timeout.
@@ -609,6 +627,7 @@ func (c *Claude) call(ctx context.Context, system string, payload any, schema js
 	cmd.Stdin = bytes.NewReader(data)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	start := time.Now()
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
 		return &TransientError{Err: fmt.Errorf("claude cli: %w", ctx.Err())}
@@ -620,6 +639,14 @@ func (c *Claude) call(ctx context.Context, system string, payload any, schema js
 	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
 		// No result object: the CLI failed before talking to the model.
 		return &TransientError{Err: fmt.Errorf("claude cli: %v: %s", runErr, clip(strings.TrimSpace(stderr.String()), 300))}
+	}
+	if c.OnCall != nil {
+		c.OnCall(CallInfo{
+			Duration:     time.Since(start),
+			InputTokens:  res.Usage.InputTokens + res.Usage.CacheReadInputTokens + res.Usage.CacheCreationInputTokens,
+			OutputTokens: res.Usage.OutputTokens,
+			CostUSD:      res.TotalCostUSD,
+		})
 	}
 	if res.IsError || res.Subtype != "success" {
 		err := fmt.Errorf("claude cli: %s: %s", res.Subtype, clip(res.Result, 300))
