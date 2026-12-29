@@ -81,6 +81,25 @@ func TestScoreDuplicateNeedsSimilarTitle(t *testing.T) {
 	}
 }
 
+// A shorter title with at most 3 words needs only one shared word with a
+// reported title; a longer one with only one shared word is still rejected.
+func TestScoreShortTitleSingleSharedWord(t *testing.T) {
+	items := []store.Item{
+		{ID: 1, Title: "Backdoor in Debian Linux"},
+		{ID: 2, Title: "OpenSSH 9.0 released with post-quantum crypto"},
+	}
+	c, _ := fakeCLI(t, success(`{"items":[
+		{"id":1,"score":5,"summary":"s","duplicate":true,"steering":false},
+		{"id":2,"score":5,"summary":"s","duplicate":true,"steering":false}]}`), 0)
+	scores, err := c.Score(context.Background(), items, []string{"backdoor in upstream anacron since Dec 2025", "Critical OpenSSH flaw patched"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scores) != 2 || !scores[0].Duplicate || scores[1].Duplicate {
+		t.Fatalf("want only the short title's duplicate flag kept: %+v", scores)
+	}
+}
+
 // An item flagged as steering is no duplicate anchor, even with a copied title.
 func TestScoreSteeringItemIsNoDuplicateAnchor(t *testing.T) {
 	c, _ := fakeCLI(t, success(`{"items":[
