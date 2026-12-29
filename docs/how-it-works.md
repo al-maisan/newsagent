@@ -20,6 +20,7 @@ The details behind the [README](../README.md). Config keys are explained in the 
 | `newsagent digest` | `newsagent-digest.timer`, 08:00 and 18:00 Europe/Istanbul | group notable items that no digest showed yet into a digest → send |
 | `newsagent hourly` | `newsagent-hourly.timer` (optional), 09:00–23:00 Europe/Istanbul, not 18:00 | short update with notable items that were in no digest yet → send; nothing is sent if there is nothing new |
 | `newsagent feedback` | `newsagent-feedback.timer` (optional), every minute | read your votes and store them (only with `telegram.feedback`; otherwise it exits at once) |
+| `newsagent backup` | `newsagent-backup.timer` (optional), daily | write a timestamped SQLite backup to `backup_dir` (`VACUUM INTO`) |
 | `newsagent watchdog` | `newsagent-watchdog.timer`, every 15 minutes | check the stale poll/digest alarms without running a poll or digest, so a stopped timer still raises an alarm |
 | `newsagent status` | you | print last successful runs (poll, daily digest, hourly digest, feedback), pending backlogs, daily read spend, source health and last error |
 
@@ -136,6 +137,7 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 
 ## Reliability
 
+- **Database:** `newsagent` runs `PRAGMA quick_check` on open and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
 - **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
 - **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours), so one batch that keeps failing can't block newer items.
 - **Sending:** an item is marked as sent only after Telegram accepts it, so failed sends are retried on the next run.

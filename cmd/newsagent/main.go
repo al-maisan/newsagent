@@ -1,7 +1,7 @@
 // Command newsagent watches tech news sources and your X timeline and keeps
 // you up to date via Telegram.
 //
-// Usage: newsagent [-config path] poll|digest|hourly|feedback|check
+// Usage: newsagent [-config path] poll|digest|hourly|feedback|backup|watchdog|status|check
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -67,8 +68,8 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	cmd := fs.Arg(0)
-	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "watchdog", "status", "check"}, cmd) {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|watchdog|status|check")
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "backup", "watchdog", "status", "check"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|backup|watchdog|status|check")
 	}
 	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
@@ -94,7 +95,27 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 	ctx, cancel = context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	st, err := store.Open(cfg.DBPath)
+	if cmd == "backup" {
+		if err := os.MkdirAll(cfg.BackupDir, 0o700); err != nil {
+			return fmt.Errorf("backup dir: %w", err)
+		}
+		st, err := store.OpenContext(ctx, cfg.DBPath)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		dst := filepath.Join(cfg.BackupDir, "newsagent-backup-"+time.Now().UTC().Format("20060102-150405")+".db")
+		if _, err := os.Stat(dst); err == nil {
+			dst = strings.TrimSuffix(dst, ".db") + "-" + fmt.Sprint(time.Now().UnixNano()) + ".db"
+		}
+		if err := st.Backup(ctx, dst); err != nil {
+			return fmt.Errorf("backup: %w", err)
+		}
+		slog.Info("backup written", "path", dst)
+		return nil
+	}
+
+	st, err := store.OpenContext(ctx, cfg.DBPath)
 	if err != nil {
 		return err
 	}

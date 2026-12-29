@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -70,11 +71,12 @@ func (f Feed) PrivateHost() string {
 
 // Config is the newsagent configuration.
 type Config struct {
-	DBPath   string   `json:"db_path"`
-	MaxAge   Duration `json:"max_age"`  // ignore items published earlier than this
-	Timezone string   `json:"timezone"` // for times shown in messages
-	Feeds    []Feed   `json:"feeds"`
-	HN       struct {
+	DBPath    string   `json:"db_path"`
+	BackupDir string   `json:"backup_dir"` // where newsagent backup writes snapshots
+	MaxAge    Duration `json:"max_age"`    // ignore items published earlier than this
+	Timezone  string   `json:"timezone"`   // for times shown in messages
+	Feeds     []Feed   `json:"feeds"`
+	HN        struct {
 		Enabled bool `json:"enabled"`
 		TopN    int  `json:"top_n"`
 	} `json:"hn"`
@@ -243,6 +245,13 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	if err := dec.Decode(c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if c.BackupDir == "" {
+		abs, err := filepath.Abs(c.DBPath)
+		if err != nil {
+			return nil, fmt.Errorf("db_path: %w", err)
+		}
+		c.BackupDir = store.BackupDir(abs)
+	}
 	c.Secrets = Secrets{
 		ClaudeOAuthToken: getenv("CLAUDE_CODE_OAUTH_TOKEN"),
 		TelegramToken:    getenv("TELEGRAM_BOT_TOKEN"),
@@ -263,6 +272,17 @@ func (c *Config) validate() error {
 		}
 	}
 	check(c.DBPath != "", "db_path is empty")
+	check(filepath.IsAbs(c.BackupDir), "backup_dir must be an absolute path")
+	if c.DBPath != "" {
+		dbDir, err := filepath.Abs(filepath.Dir(c.DBPath))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("db_path: %w", err))
+		} else {
+			rel, err := filepath.Rel(dbDir, filepath.Clean(c.BackupDir))
+			check(err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)),
+				fmt.Sprintf("backup_dir must be inside the database directory %q", dbDir))
+		}
+	}
 	check(c.MaxAge > 0 && time.Duration(c.MaxAge) < store.Retention,
 		fmt.Sprintf("max_age must be > 0 and < %s (items are pruned after that)", store.Retention))
 	if _, err := time.LoadLocation(c.Timezone); err != nil {

@@ -222,10 +222,24 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 
 ## Operations
 
-- Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-watchdog -f`
+- Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -u newsagent-watchdog -f`
 - Status: `sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent status` (last successful runs including separate daily/hourly digest times, pending backlog, today's X and twitterapi.io reads, source failures, last error)
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
+
+### Backup and restore
+
+`newsagent backup` writes a timestamped consistent copy of the database to `backup_dir` (default `<directory of db_path>/backups`, resolved to an absolute path even when `db_path` is relative, i.e. `/var/lib/newsagent/backups` by default), mode 0600. The backup uses SQLite's `VACUUM INTO`, so it is safe while other units use the database, and runs a full `PRAGMA integrity_check` first. `backup_dir` must be inside the database directory because the systemd services run as a dynamic user that can only write there; a custom path outside it needs a systemd drop-in giving the service access. `newsagent-backup.timer` runs it daily at 03:30 Istanbul time; enable it with `sudo systemctl enable --now newsagent-backup.timer`. Old backups are not deleted automatically.
+
+Before a schema migration, `newsagent` also saves a snapshot next to the database named `newsagent.db.pre-migrate-<timestamp>-<random>` (mode 0600). Every open runs a fast `PRAGMA quick_check`; a failed integrity check stops startup before the database is touched or migrated. Schema setup and migration are serialized with a `.migrate.lock` file next to the database, so concurrent opens run them once.
+
+To restore a backup, stop all newsagent units, copy the backup file over the database path, remove stale `-wal` and `-shm` files, then start the timers again:
+
+```sh
+sudo systemctl stop newsagent-poll.timer newsagent-digest.timer newsagent-hourly.timer newsagent-feedback.timer newsagent-backup.timer newsagent-poll.service newsagent-digest.service newsagent-hourly.service newsagent-feedback.service newsagent-backup.service && sudo cp /var/lib/newsagent/backups/newsagent-backup-YYYYMMDD-HHMMSS.db /var/lib/newsagent/newsagent.db && sudo rm -f /var/lib/newsagent/newsagent.db-wal /var/lib/newsagent/newsagent.db-shm && sudo systemctl start newsagent-poll.timer newsagent-digest.timer newsagent-feedback.timer newsagent-backup.timer
+```
+
+Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feedback.timer` if feedback is off. Run `sudo sqlite3 /var/lib/newsagent/newsagent.db 'PRAGMA integrity_check;'` first if you want to check the copy; newsagent checks it on startup anyway.
 - Renew `CLAUDE_CODE_OAUTH_TOKEN` yearly (`claude setup-token`). Until then, polls log `claude cli` errors.
 - Dependency updates: Dependabot PRs and the `deps` workflow (govulncheck, Go patch releases; failures in the daily Telegram digest) follow [al-maisan/ci](https://github.com/al-maisan/ci#process). `.go-version` is the Go that CI and the checks use (build releases with the same version: `make build` uses the Go on the machine); bump it in a PR when `go-patch` fails.
 
@@ -234,6 +248,7 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 | Key | Default | Meaning |
 |---|---|---|
 | `db_path` | `/var/lib/newsagent/newsagent.db` | SQLite database file |
+| `backup_dir` | `<dir of db_path>/backups` (resolved to an absolute path) | directory where `newsagent backup` writes timestamped copies; must be absolute and inside the database directory (the default `/var/lib/newsagent` is the services' `StateDirectory`) |
 | `timezone` | `UTC` | zone for times shown in digests |
 | `max_age` | `48h` | ignore items published earlier than this; must be under 30 days (the retention) |
 | `feeds` | `[]` | RSS/Atom feeds: `{"name": …, "url": …}`; names unique and not `hn` or `x`, URLs `http(s)://`. Add `"private": true` for a feed on a LAN/tailnet hostname (only for hosts you control); feeds given by IP address work without it. Only that feed may reach its private host: redirects from other feeds to it are refused. Add `"region": "brics"` or `"region": "world"` to put a feed into the BRICS quota (see `digest.brics_share`); a `world` feed needs at least one `brics` feed |

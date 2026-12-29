@@ -1,5 +1,6 @@
 {
   "db_path": "/var/lib/newsagent/newsagent.db",
+  "backup_dir": "/var/lib/newsagent/backups",
   "timezone": "Europe/Istanbul",
   "max_age": "48h",
   "hn": {
