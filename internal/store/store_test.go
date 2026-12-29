@@ -77,6 +77,58 @@ func TestStore(t *testing.T) {
 	}
 }
 
+func TestEvalItems(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Insert(ctx, []Item{
+		{Source: "a", ExtID: "1", Title: "one", URL: "https://e/1", Published: now.Add(-time.Hour)},
+		{Source: "a", ExtID: "2", Title: "two", URL: "https://e/2"},
+		{Source: "a", ExtID: "3", Title: "filtered", URL: "https://e/3"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 10)
+	if err := s.SaveScores(ctx, []int64{un[0].ID, un[1].ID}, []Score{
+		{ID: un[0].ID, Score: 9, Summary: "good"},
+		{ID: un[1].ID, Score: 7, Duplicate: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUrgentSent(ctx, un[0].ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDigest(ctx, Daily, []int64{un[1].ID}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordMessage(ctx, Sent{MessageID: 5, Items: []int64{un[0].ID}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 5, Value: 1, At: now}}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE items SET score = -1 WHERE ext_id = '3'`); err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.EvalItems(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != un[0].ID || items[1].ID != un[1].ID {
+		t.Fatalf("eval items: %+v", items)
+	}
+	if items[0].Score != 9 || !items[0].UrgentSent || items[0].DigestSent || items[0].Vote != 1 || items[0].Summary != "good" {
+		t.Fatalf("first eval item: %+v", items[0])
+	}
+	if items[1].Score != 7 || !items[1].Duplicate || items[1].UrgentSent || !items[1].DigestSent || items[1].Vote != 0 {
+		t.Fatalf("second eval item: %+v", items[1])
+	}
+}
+
 func TestUrgentTitlesWindows(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "t.db"))

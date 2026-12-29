@@ -224,6 +224,7 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 
 - Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -f`
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
+- Evaluate scoring/digest changes offline: point `db_path` at a copy of `/var/lib/newsagent/newsagent.db` (or a fixture database) and run `newsagent eval`; it replays the newest 200 scored items and prints feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages are sent). Use a fake CLI via `llm.claude_path` to run without a Claude plan (the test suite does this).
 - Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 - Renew `CLAUDE_CODE_OAUTH_TOKEN` yearly (`claude setup-token`). Until then, polls log `claude cli` errors.
 - Dependency updates: Dependabot PRs and the `deps` workflow (govulncheck, Go patch releases; failures in the daily Telegram digest) follow [al-maisan/ci](https://github.com/al-maisan/ci#process). `.go-version` is the Go that CI and the checks use (build releases with the same version: `make build` uses the Go on the machine); bump it in a PR when `go-patch` fails.

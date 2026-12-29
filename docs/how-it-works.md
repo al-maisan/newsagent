@@ -4,6 +4,7 @@ The details behind the [README](../README.md). Config keys are explained in the 
 
 - [Runs](#runs)
 - [Scoring](#scoring)
+- [Eval](#eval)
 - [Urgent pings](#urgent-pings)
 - [Digests](#digests)
 - [X](#x)
@@ -20,6 +21,7 @@ The details behind the [README](../README.md). Config keys are explained in the 
 | `newsagent digest` | `newsagent-digest.timer`, 08:00 and 18:00 Europe/Istanbul | group notable items that no digest showed yet into a digest → send |
 | `newsagent hourly` | `newsagent-hourly.timer` (optional), 09:00–23:00 Europe/Istanbul, not 18:00 | short update with notable items that were in no digest yet → send; nothing is sent if there is nothing new |
 | `newsagent feedback` | `newsagent-feedback.timer` (optional), every minute | read your votes and store them (only with `telegram.feedback`; otherwise it exits at once) |
+| `newsagent eval` | you | replay up to 200 stored items through Score/Digest offline and print agreement, overlap, duplicate and cost metrics |
 
 A poll runs for at most 14 minutes, a feedback run for at most 45 seconds. Runs may overlap: they share the SQLite database, and each write waits (up to 10 s) for the other's write to finish.
 
@@ -70,6 +72,17 @@ Items scoring 9 or higher are sent right away, at most 3 per poll, with repeats 
 **Never pinged** (they can still reach the digest):
 - items from sources in `thresholds.never_ping`;
 - old news: items published more than 12 hours ago (`thresholds.max_ping_age`). X reposts count from when the original was posted, items without a publish date from when they were fetched.
+
+## Eval
+
+`newsagent eval` replays the newest 200 scored items from `db_path` through the current model and thresholds, without sending Telegram messages or changing stored scores. It prints:
+- agreement with liked/disliked feedback (old vs new, plus average scores);
+- ping and digest threshold overlap;
+- duplicate flags missed or newly raised compared with stored scores;
+- a digest rerun and its overlap with items already in stored digests;
+- Claude call count, latency, token counts and the CLI's cost estimate (`total_cost_usd`).
+
+Point `db_path` at a backup or fixture database to run it offline. The repository has a small fixture at `internal/eval/testdata/fixture.json`; the tests and the `cmd/newsagent` test run the command with a fake Claude CLI (`llm.claude_path`) so it can run in CI.
 
 ## Digests
 

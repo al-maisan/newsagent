@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -105,6 +106,66 @@ func TestUsage(t *testing.T) {
 	for _, args := range [][]string{{"-config", cfg}, {"-config", cfg, "votes"}, {"-config", cfg, "poll", "feedback"}} {
 		if err := run(args, getenv, "http://127.0.0.1:1", nil); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%q: err=%v", args, err)
+		}
+	}
+}
+
+func TestEvalCommand(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "n.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := st.Insert(context.Background(), []store.Item{
+		{Source: "hn", ExtID: "1", Title: "Important", URL: "https://e.com/1"},
+		{Source: "hn", ExtID: "2", Title: "Minor", URL: "https://e.com/2"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ := st.Unscored(context.Background(), now.Add(-time.Hour), 10)
+	if err := st.SaveScores(context.Background(), []int64{un[0].ID, un[1].ID}, []store.Score{
+		{ID: un[0].ID, Score: 9}, {ID: un[1].ID, Score: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	scoreOut := `{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"items":[{"id":1,"score":8,"summary":"s","duplicate":false,"steering":false},{"id":2,"score":3,"summary":"s","duplicate":false,"steering":false}]},"usage":{"input_tokens":100,"output_tokens":20},"total_cost_usd":0.005}`
+	digestOut := `{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"sections":[{"heading":"Tech","entries":[{"text":"Line","item_ids":[1]}]}],"skipped_ids":[]},"usage":{"input_tokens":50,"output_tokens":10},"total_cost_usd":0.002}`
+	if err := os.WriteFile(filepath.Join(dir, "score"), []byte(scoreOut), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "digest"), []byte(digestOut), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nd=" + dir + "\ncat > \"$d/stdin\"\nif grep -q '\"already_sent\"' \"$d/stdin\"; then cat \"$d/digest\"; else cat \"$d/score\"; fi\n"
+	bin := filepath.Join(dir, "claude")
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "c.json")
+	c := fmt.Sprintf(`{"db_path":%q,"llm":{"claude_path":%q,"home_dir":%q,"interests":"tech"},"telegram":{"chat_id":"%d"}}`, db, bin, dir, reader)
+	if err := os.WriteFile(cfg, []byte(c), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	runErr := run([]string{"-config", cfg, "eval"}, getenv, "http://127.0.0.1:1", nil)
+	w.Close()
+	os.Stdout = old
+	out, _ := io.ReadAll(r)
+	r.Close()
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+	for _, want := range []string{"eval: 2 items, 2 scored", "claude calls: 2", "cost estimate $0.0070", "digest rerun: 1 candidates"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("eval output lacks %q:\n%s", want, out)
 		}
 	}
 }

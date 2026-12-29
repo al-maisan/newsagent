@@ -1077,6 +1077,62 @@ func (s *Store) Feedback(ctx context.Context, limit int) (liked, disliked []stri
 	return liked, disliked, nil
 }
 
+// EvalItem is a stored item with its flags and feedback vote, for the
+// offline eval harness.
+type EvalItem struct {
+	Item
+	Duplicate  bool
+	Steering   bool
+	UrgentSent bool
+	DigestSent bool
+	Vote       int // 1 liked, -1 disliked, 0 none
+}
+
+// EvalItems returns up to limit scored items (newest first in the database,
+// returned in id order), with their stored duplicate/steering flags, sent
+// markers and feedback votes. Items filter.drop marked are left out.
+func (s *Store) EvalItems(ctx context.Context, limit int) ([]EvalItem, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT i.id, i.source, i.ext_id, i.title, i.url, i.discuss_url, i.author, i.text,
+		i.published_at, COALESCE(i.score, 0), i.summary, i.priority, i.mention, i.points IS NOT NULL,
+		COALESCE(i.points, 0), COALESCE(i.comments, 0), COALESCE(i.reposts, 0),
+		i.duplicate, i.steering, (i.urgent_sent_at IS NOT NULL AND i.urgent_rejected = 0),
+		(i.digest_sent_at IS NOT NULL OR i.hourly_sent_at IS NOT NULL), COALESCE(f.vote, 0)
+		FROM items i LEFT JOIN feedback f ON f.item_id = i.id
+		WHERE i.score >= 0 ORDER BY i.id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EvalItem
+	for rows.Next() {
+		var ev EvalItem
+		var pub int64
+		var mention, dup, steering, urgent, digest, vote int
+		if err := rows.Scan(&ev.ID, &ev.Source, &ev.ExtID, &ev.Title, &ev.URL, &ev.DiscussURL, &ev.Author, &ev.Text,
+			&pub, &ev.Score, &ev.Summary, &ev.Priority, &mention, &ev.Metrics,
+			&ev.Points, &ev.Comments, &ev.Reposts, &dup, &steering, &urgent, &digest, &vote); err != nil {
+			return nil, err
+		}
+		ev.Mention = mention != 0
+		ev.Duplicate = dup != 0
+		ev.Steering = steering != 0
+		ev.UrgentSent = urgent != 0
+		ev.DigestSent = digest != 0
+		ev.Vote = vote
+		if pub > 0 {
+			ev.Published = time.Unix(pub, 0).UTC()
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
 // Get returns the value for key, or "" if unset.
 func (s *Store) Get(ctx context.Context, key string) (string, error) {
 	var v string

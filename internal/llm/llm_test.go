@@ -48,6 +48,18 @@ func read(t *testing.T, path string) string {
 
 // A duplicate flag counts only if the title is similar to an earlier item
 // or (not for mentions) to an already reported title.
+func TestCallReportsUsage(t *testing.T) {
+	c, _ := fakeCLI(t, `{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"items":[{"id":1,"score":5,"summary":"s","duplicate":false,"steering":false}]},"usage":{"input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":2,"output_tokens":3},"total_cost_usd":0.012}`, 0)
+	var got []CallInfo
+	c.OnCall = func(ci CallInfo) { got = append(got, ci) }
+	if _, err := c.Score(context.Background(), []store.Item{{ID: 1, Title: "x"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].InputTokens != 17 || got[0].OutputTokens != 3 || got[0].CostUSD != 0.012 {
+		t.Fatalf("call info: %+v", got)
+	}
+}
+
 func TestScoreDuplicateNeedsSimilarTitle(t *testing.T) {
 	items := []store.Item{
 		{ID: 1, Title: "OpenAI releases GPT-6 with longer context"},
