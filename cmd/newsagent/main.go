@@ -61,8 +61,8 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	cmd := fs.Arg(0)
-	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "check"}, cmd) {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|check")
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "status", "check"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|status|check")
 	}
 	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
@@ -135,28 +135,51 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			DigestScore:  cfg.Thresholds.Digest,
 			Examples:     cfg.LLM.Examples,
 		},
-		Send:          tg.Send,
-		Now:           time.Now,
-		Loc:           loc,
-		MaxAge:        time.Duration(cfg.MaxAge),
-		UrgentScore:   cfg.Thresholds.Urgent,
-		DigestScore:   cfg.Thresholds.Digest,
-		MaxUrgentPoll: cfg.Thresholds.MaxUrgentPoll,
-		ScoreBudget:   llm.DefaultTimeout + scoreMargin + checkBudget,
-		CheckBudget:   checkBudget,
-		ScoreBatch:    cfg.LLM.ScoreBatch,
-		Drop:          drop,
-		DailyRecap:    !cfg.Digest.EachItemOnce,
-		NeverPing:     cfg.Thresholds.NeverPing,
-		Bias:          cfg.Thresholds.Bias,
-		MaxPingAge:    time.Duration(cfg.Thresholds.MaxPingAge),
-		RescoreHN:     cfg.Thresholds.RescoreHNPoints,
-		RescoreX:      cfg.Thresholds.RescoreXLikes,
-		Labels:        map[string]string{"hn": "HN", "x": "X"},
-		Feedback:      fb,
-		BRICSShare:    cfg.Digest.BRICSShare,
-		BRICS:         map[string]bool{},
-		World:         map[string]bool{},
+		Send:             tg.Send,
+		Now:              time.Now,
+		Loc:              loc,
+		MaxAge:           time.Duration(cfg.MaxAge),
+		UrgentScore:      cfg.Thresholds.Urgent,
+		DigestScore:      cfg.Thresholds.Digest,
+		MaxUrgentPoll:    cfg.Thresholds.MaxUrgentPoll,
+		ScoreBudget:      llm.DefaultTimeout + scoreMargin + checkBudget,
+		CheckBudget:      checkBudget,
+		ScoreBatch:       cfg.LLM.ScoreBatch,
+		Drop:             drop,
+		DailyRecap:       !cfg.Digest.EachItemOnce,
+		NeverPing:        cfg.Thresholds.NeverPing,
+		Bias:             cfg.Thresholds.Bias,
+		MaxPingAge:       time.Duration(cfg.Thresholds.MaxPingAge),
+		RescoreHN:        cfg.Thresholds.RescoreHNPoints,
+		RescoreX:         cfg.Thresholds.RescoreXLikes,
+		Labels:           map[string]string{"hn": "HN", "x": "X"},
+		Feedback:         fb,
+		BRICSShare:       cfg.Digest.BRICSShare,
+		BRICS:            map[string]bool{},
+		World:            map[string]bool{},
+		PollAfter:        time.Duration(cfg.Alarms.PollAfter),
+		DigestAfter:      time.Duration(cfg.Alarms.DigestAfter),
+		SourceFailures:   cfg.Alarms.SourceFailures,
+		XMaxPerDay:       cfg.X.MaxPerDay,
+		XSearchMaxPerDay: cfg.XSearch.MaxPerDay,
+	}
+	if cfg.Alarms.HeartbeatURL != "" {
+		url := cfg.Alarms.HeartbeatURL
+		a.Heartbeat = func(ctx context.Context) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := hc.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return fmt.Errorf("heartbeat URL answered %d", resp.StatusCode)
+			}
+			return nil
+		}
 	}
 	for _, f := range cfg.Feeds {
 		switch f.Region {
@@ -230,6 +253,13 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return a.Poll(ctx)
 	case "hourly":
 		return a.Digest(ctx, store.Hourly)
+	case "status":
+		out, err := a.Status(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Print(out)
+		return nil
 	}
 	return a.Digest(ctx, store.Daily)
 }

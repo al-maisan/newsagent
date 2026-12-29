@@ -91,6 +91,16 @@ type App struct {
 	// vote buttons and line numbers to pings and digests (off by default;
 	// see Feedback).
 	Feedback *Feedback
+	// PollAfter and DigestAfter alarm when no poll / digest succeeded for
+	// this long (0: off). SourceFailures alarms when a source's fetch fails
+	// this many times in a row (0: off).
+	PollAfter, DigestAfter time.Duration
+	SourceFailures         int
+	// Heartbeat, if set, is called after every successful poll or digest for
+	// external host-down monitoring.
+	Heartbeat func(ctx context.Context) error
+	// Daily read caps for newsagent status display (0: omitted).
+	XMaxPerDay, XSearchMaxPerDay int
 }
 
 const (
@@ -127,8 +137,9 @@ const digestCandidates = 400
 const quotaWindow = 24 * time.Hour
 
 // Poll fetches all sources, scores new items and sends urgent pings.
-func (a *App) Poll(ctx context.Context) error {
+func (a *App) Poll(ctx context.Context) (err error) {
 	now := a.Now()
+	defer func() { a.finishRun(ctx, "poll", err) }()
 	var errs []error
 	failed := 0
 	for _, src := range a.Sources {
@@ -136,8 +147,10 @@ func (a *App) Poll(ctx context.Context) error {
 		if err != nil {
 			failed++
 			slog.Warn("fetch failed", "source", src.Name, "err", err)
+			a.noteSource(ctx, src.Name, now, err)
 			continue
 		}
+		a.noteSource(ctx, src.Name, now, nil)
 		fresh := items[:0]
 		skipped, replaced, dropped := 0, 0, 0
 		for _, it := range items {
@@ -563,8 +576,9 @@ func (a *App) markUrgent(ctx context.Context, id int64, now time.Time, rejected 
 // (parts already delivered may repeat). Items the model left out stay
 // pending for the next digest. A part Telegram rejects is skipped: resending
 // it would fail again.
-func (a *App) Digest(ctx context.Context, kind store.DigestKind) error {
+func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	now := a.Now()
+	defer func() { a.finishRun(ctx, "digest", err) }()
 	recap := kind == store.Daily && a.DailyRecap
 	limit := digestMaxItems
 	if a.quota() {

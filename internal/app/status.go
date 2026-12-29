@@ -1,0 +1,310 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	newssources "github.com/al-maisan/newsagent/internal/sources"
+)
+
+const (
+	kvLastPoll        = "status:last_poll"
+	kvLastDigest      = "status:last_digest"
+	kvLastFeedback    = "status:last_feedback"
+	kvLastError       = "status:last_error"
+	kvPollFailing     = "status:poll_failing_since"
+	kvDigestFailing   = "status:digest_failing_since"
+	kvSourceStatus    = "status:source:"
+	AlarmPoll         = "poll_stale"
+	AlarmDigest       = "digest_stale"
+	AlarmSourcePrefix = "source:"
+	alarmRepeat       = 6 * time.Hour
+	statusTimeout     = 30 * time.Second
+)
+
+type runError struct {
+	At    int64  `json:"at"`
+	Run   string `json:"run"`
+	Error string `json:"error"`
+}
+
+type sourceStatus struct {
+	Failures    int    `json:"failures"`
+	LastError   string `json:"last_error,omitempty"`
+	LastErrorAt int64  `json:"last_error_at,omitempty"`
+	LastOK      int64  `json:"last_ok,omitempty"`
+}
+
+// finishRun records a poll, digest or feedback run's outcome in kv and
+// checks the stale-run alarms. It uses a fresh context so a timed-out run
+// can still record its error and alarm.
+func (a *App) finishRun(ctx context.Context, run string, err error) {
+	now := a.Now()
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
+	defer cancel()
+	if run == "feedback" {
+		if err == nil {
+			if serr := a.Store.Set(wctx, kvLastFeedback, strconv.FormatInt(now.Unix(), 10)); serr != nil {
+				slog.Warn("status: save feedback success", "err", serr)
+			}
+		} else {
+			a.recordError(wctx, run, now, err)
+		}
+		return
+	}
+	if err == nil {
+		switch run {
+		case "poll":
+			a.markRunSuccess(wctx, kvLastPoll, kvPollFailing, AlarmPoll, now)
+		case "digest":
+			a.markRunSuccess(wctx, kvLastDigest, kvDigestFailing, AlarmDigest, now)
+		}
+	} else {
+		a.recordError(wctx, run, now, err)
+		if run == "poll" {
+			a.setFailingSince(wctx, kvPollFailing, now)
+		} else if run == "digest" {
+			a.setFailingSince(wctx, kvDigestFailing, now)
+		}
+	}
+	a.checkStale(wctx, now)
+}
+
+func (a *App) markRunSuccess(ctx context.Context, lastKey, failKey, alarmKey string, now time.Time) {
+	if err := a.Store.Set(ctx, lastKey, strconv.FormatInt(now.Unix(), 10)); err != nil {
+		slog.Warn("status: save success", "key", lastKey, "err", err)
+	}
+	if failKey != "" {
+		if err := a.Store.Set(ctx, failKey, ""); err != nil {
+			slog.Warn("status: clear failing since", "key", failKey, "err", err)
+		}
+	}
+	if alarmKey != "" {
+		a.Clear(ctx, alarmKey)
+	}
+	if a.Heartbeat != nil {
+		if err := a.Heartbeat(ctx); err != nil {
+			slog.Warn("heartbeat failed", "err", err)
+		}
+	}
+}
+
+func (a *App) setFailingSince(ctx context.Context, key string, now time.Time) {
+	v, err := a.Store.Get(ctx, key)
+	if err != nil {
+		slog.Warn("status: read failing since", "key", key, "err", err)
+		return
+	}
+	if v != "" {
+		return
+	}
+	if err := a.Store.Set(ctx, key, strconv.FormatInt(now.Unix(), 10)); err != nil {
+		slog.Warn("status: save failing since", "key", key, "err", err)
+	}
+}
+
+func (a *App) recordError(ctx context.Context, run string, now time.Time, err error) {
+	b, merr := json.Marshal(runError{At: now.Unix(), Run: run, Error: clip(err.Error(), 300)})
+	if merr != nil {
+		return
+	}
+	if serr := a.Store.Set(ctx, kvLastError, string(b)); serr != nil {
+		slog.Warn("status: save last error", "err", serr)
+	}
+}
+
+// noteSource saves a source's consecutive fetch-failure count and raises or
+// clears its alarm.
+func (a *App) noteSource(ctx context.Context, name string, now time.Time, fetchErr error) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
+	defer cancel()
+	key := kvSourceStatus + name
+	st := sourceStatus{}
+	if raw, err := a.Store.Get(wctx, key); err == nil && raw != "" {
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			st = sourceStatus{}
+		}
+	}
+	if fetchErr == nil {
+		hadFailures := st.Failures > 0
+		st.Failures, st.LastError, st.LastErrorAt = 0, "", 0
+		st.LastOK = now.Unix()
+		if b, err := json.Marshal(st); err == nil {
+			if err := a.Store.Set(wctx, key, string(b)); err != nil {
+				slog.Warn("status: save source", "source", name, "err", err)
+			}
+		}
+		if hadFailures {
+			a.Clear(wctx, AlarmSourcePrefix+name)
+		}
+		return
+	}
+	st.Failures++
+	st.LastError = clip(fetchErr.Error(), 300)
+	st.LastErrorAt = now.Unix()
+	if b, err := json.Marshal(st); err == nil {
+		if err := a.Store.Set(wctx, key, string(b)); err != nil {
+			slog.Warn("status: save source", "source", name, "err", err)
+		}
+	}
+	if a.SourceFailures > 0 && st.Failures >= a.SourceFailures {
+		a.Raise(wctx, AlarmSourcePrefix+name, "Source keeps failing: "+name,
+			fmt.Sprintf("Fetch failed %d times in a row: %s", st.Failures, st.LastError), alarmRepeat)
+	}
+}
+
+// checkStale raises the poll and digest stale alarms when their last success
+// is too old, or when they have never succeeded and failures have lasted
+// long enough. It stores the first-failure time for that case.
+func (a *App) checkStale(ctx context.Context, now time.Time) {
+	a.checkStaleRun(ctx, now, kvLastPoll, kvPollFailing, AlarmPoll, a.PollAfter, "poll")
+	a.checkStaleRun(ctx, now, kvLastDigest, kvDigestFailing, AlarmDigest, a.DigestAfter, "digest")
+}
+
+func (a *App) checkStaleRun(ctx context.Context, now time.Time, lastKey, failKey, alarmKey string, after time.Duration, run string) {
+	if after <= 0 {
+		return
+	}
+	last, err := a.Store.Get(ctx, lastKey)
+	if err != nil {
+		slog.Warn("status: read last success", "key", lastKey, "err", err)
+		return
+	}
+	var since time.Time
+	var sinceStr string
+	if last != "" {
+		ts, perr := strconv.ParseInt(last, 10, 64)
+		if perr != nil {
+			return
+		}
+		since = time.Unix(ts, 0)
+		if now.Sub(since) < after {
+			return
+		}
+		sinceStr = "last success " + formatWhen(ts, now, time.UTC)
+	} else {
+		failing, err := a.Store.Get(ctx, failKey)
+		if err != nil {
+			slog.Warn("status: read failing since", "key", failKey, "err", err)
+			return
+		}
+		if failing == "" {
+			if err := a.Store.Set(ctx, failKey, strconv.FormatInt(now.Unix(), 10)); err != nil {
+				slog.Warn("status: save failing since", "key", failKey, "err", err)
+			}
+			return
+		}
+		ts, perr := strconv.ParseInt(failing, 10, 64)
+		if perr != nil {
+			return
+		}
+		since = time.Unix(ts, 0)
+		if now.Sub(since) < after {
+			return
+		}
+		sinceStr = "failing since " + formatWhen(ts, now, time.UTC)
+	}
+	detail := fmt.Sprintf("No successful %s for %s (%s). Check the timer and the journal.", run, now.Sub(since).Round(time.Minute), sinceStr)
+	title := "No successful poll"
+	if run == "digest" {
+		title = "No successful digest"
+	}
+	a.Raise(ctx, alarmKey, title, detail, alarmRepeat)
+}
+
+func formatWhen(ts int64, now time.Time, loc *time.Location) string {
+	if ts == 0 {
+		return "never"
+	}
+	t := time.Unix(ts, 0)
+	age := now.Sub(t)
+	if age < 0 {
+		age = 0
+	}
+	return t.In(loc).Format("2006-01-02 15:04 MST") + " (" + age.Round(time.Minute).String() + " ago)"
+}
+
+func parseUnix(s string) int64 {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// Status returns a human-readable summary of the last runs, backlog, daily
+// read spend, source health and the last error.
+func (a *App) Status(ctx context.Context) (string, error) {
+	now := a.Now()
+	loc := a.Loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	get := func(key string) string {
+		v, err := a.Store.Get(ctx, key)
+		if err != nil {
+			slog.Warn("status: read", "key", key, "err", err)
+			return ""
+		}
+		return v
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "last successful poll:     %s\n", formatWhen(parseUnix(get(kvLastPoll)), now, loc))
+	fmt.Fprintf(&b, "last successful digest:   %s\n", formatWhen(parseUnix(get(kvLastDigest)), now, loc))
+	fmt.Fprintf(&b, "last successful feedback: %s\n", formatWhen(parseUnix(get(kvLastFeedback)), now, loc))
+	counts, err := a.Store.Counts(ctx, a.pingRules(now), a.DigestScore, now)
+	if err != nil {
+		return "", fmt.Errorf("status counts: %w", err)
+	}
+	fmt.Fprintf(&b, "pending:                  %d unscored, %d pings, %d digest items (%d stored)\n",
+		counts.Unscored, counts.PendingPings, counts.PendingDigests, counts.Items)
+	xReads := parseUnix(get(newssources.XReadsKey(now)))
+	xsReads := parseUnix(get(newssources.XSearchReadsKey(now)))
+	fmt.Fprintf(&b, "reads today (UTC):        x %d", xReads)
+	if a.XMaxPerDay > 0 {
+		fmt.Fprintf(&b, "/%d", a.XMaxPerDay)
+	}
+	fmt.Fprintf(&b, ", twitterapi.io %d", xsReads)
+	if a.XSearchMaxPerDay > 0 {
+		fmt.Fprintf(&b, "/%d", a.XSearchMaxPerDay)
+	}
+	b.WriteByte('\n')
+
+	ok, failing := 0, 0
+	var sourceLines []string
+	for _, src := range a.Sources {
+		var st sourceStatus
+		if raw := get(kvSourceStatus + src.Name); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &st); err != nil {
+				st = sourceStatus{}
+			}
+		}
+		if st.Failures > 0 {
+			failing++
+			sourceLines = append(sourceLines, fmt.Sprintf("  %s: %d failures in a row, last error %s: %s",
+				src.Name, st.Failures, formatWhen(st.LastErrorAt, now, loc), st.LastError))
+		} else {
+			ok++
+		}
+	}
+	fmt.Fprintf(&b, "sources:                  %d ok, %d failing\n", ok, failing)
+	for _, line := range sourceLines {
+		b.WriteString(line + "\n")
+	}
+	if raw := get(kvLastError); raw == "" {
+		b.WriteString("last error:               none\n")
+	} else {
+		var re runError
+		if err := json.Unmarshal([]byte(raw), &re); err != nil {
+			fmt.Fprintf(&b, "last error:               %s\n", raw)
+		} else {
+			fmt.Fprintf(&b, "last error:               %s %s: %s\n", formatWhen(re.At, now, loc), re.Run, re.Error)
+		}
+	}
+	return b.String(), nil
+}

@@ -136,7 +136,7 @@ If the checkout is on another machine, copy `newsagent` and `deploy/newsagent-*`
 ## Usage
 
 ```
-newsagent [-config path] poll|digest|hourly|feedback|check
+newsagent [-config path] poll|digest|hourly|feedback|status|check
 ```
 
 | Command | What it does | Run by |
@@ -145,6 +145,7 @@ newsagent [-config path] poll|digest|hourly|feedback|check
 | `digest` | group the notable items into a digest and send it | `newsagent-digest.timer`, 08:00 and 18:00 |
 | `hourly` | like `digest`, only what no digest or hourly update showed yet (optional) | `newsagent-hourly.timer`, 09:00–23:00 except 18:00 |
 | `feedback` | read your 👍/👎 votes from Telegram (optional; does nothing unless `telegram.feedback` is on) | `newsagent-feedback.timer`, every minute |
+| `status` | print last successful runs, pending backlogs, today's X and twitterapi.io reads, source health and last error | you |
 | `check` | validate the config and the secrets, print `config OK` or the errors, and stop (no database, no network) | you |
 
 - `-config` is the only flag. Default: `/etc/newsagent/config.json`.

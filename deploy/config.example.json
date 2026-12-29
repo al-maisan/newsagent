@@ -84,5 +84,11 @@
   "telegram": {
     "chat_id": "REPLACE_WITH_CHAT_ID",
     "feedback": false
+  },
+  "alarms": {
+    "poll_after": "1h",
+    "digest_after": "26h",
+    "source_failures": 3,
+    "heartbeat_url": ""
   }
 }

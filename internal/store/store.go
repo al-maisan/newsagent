@@ -731,6 +731,40 @@ func (s *Store) DigestSources(ctx context.Context, recap bool, since time.Time) 
 	return out, rows.Err()
 }
 
+// Counts is the current backlog shown by newsagent status.
+type Counts struct {
+	Items          int
+	Unscored       int
+	PendingPings   int
+	PendingDigests int
+}
+
+// Counts returns the backlog counts: all stored items, unscored items still
+// in the 48-hour scoring window, pending urgent pings in the 24-hour ping
+// window, and items waiting for a digest in the 36-hour digest window.
+func (s *Store) Counts(ctx context.Context, r PingRules, digestMin int, now time.Time) (Counts, error) {
+	var c Counts
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&c.Items); err != nil {
+		return c, err
+	}
+	args := unscoredArgs(now.Add(-48 * time.Hour))
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE `+unscored, args...).Scan(&c.Unscored); err != nil {
+		return c, err
+	}
+	cond, pargs := r.where()
+	pargs = append(pargs, now.Add(-24*time.Hour).Unix())
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE `+cond+` AND urgent_sent_at IS NULL AND fetched_at > ?`, pargs...).Scan(&c.PendingPings); err != nil {
+		return c, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items
+		WHERE (priority = 'digest' OR (score >= ? AND duplicate = 0 AND steering = 0))
+		AND digest_sent_at IS NULL AND hourly_sent_at IS NULL AND fetched_at > ?`,
+		digestMin, now.Add(-36*time.Hour).Unix()).Scan(&c.PendingDigests); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
 // MarkDigestSent records that items went out in a digest of the given kind.
 func (s *Store) MarkDigestSent(ctx context.Context, kind DigestKind, ids []int64, now time.Time) error {
 	return s.MarkDigest(ctx, kind, ids, nil, now)

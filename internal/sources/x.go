@@ -121,6 +121,9 @@ type xTimeline struct {
 	} `json:"meta"`
 }
 
+// XReadsKey returns the kv key holding the X reads for t's UTC day.
+func XReadsKey(t time.Time) string { return kvXReads + t.UTC().Format("2006-01-02") }
+
 // budget tracks the posts read today; it is saved after every request.
 type budget struct {
 	kv        KV

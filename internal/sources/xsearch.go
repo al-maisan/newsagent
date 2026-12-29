@@ -53,6 +53,9 @@ const (
 	xsMaxPages   = 5           // per query and poll (20 tweets each)
 )
 
+// XSearchReadsKey returns the kv key holding the twitterapi.io reads for t's UTC day.
+func XSearchReadsKey(t time.Time) string { return kvXSReads + t.UTC().Format("2006-01-02") }
+
 type xsPost struct {
 	ID           string `json:"id"`
 	Text         string `json:"text"`
