@@ -102,11 +102,12 @@ const countedReaction = "👌"
 // ids may jump after a week without updates, so a stored offset could skip
 // new ones. Button clicks are answered only after their page's votes are
 // stored.
-func (a *App) ReadFeedback(ctx context.Context) error {
+func (a *App) ReadFeedback(ctx context.Context) (err error) {
 	f := a.Feedback
 	if f == nil {
 		return nil
 	}
+	defer func() { a.finishRun(ctx, "feedback", err) }()
 	var offset int64
 	counts := map[store.VoteResult]int{}
 	clicks := clickStats{}

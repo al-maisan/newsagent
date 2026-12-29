@@ -1,16 +1,18 @@
 // Command newsagent watches tech news sources and your X timeline and keeps
 // you up to date via Telegram.
 //
-// Usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|check
+// Usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check
 package main
 
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -46,6 +48,10 @@ const (
 // in the next run.
 const feedbackTimeout = 45 * time.Second
 
+// watchdogTimeout bounds one watchdog run: it only checks run status and may
+// send up to two Telegram alarms.
+const watchdogTimeout = 2 * time.Minute
+
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if err := run(os.Args[1:], os.Getenv, telegram.BaseURL, nil); err != nil {
@@ -63,8 +69,8 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	cmd := fs.Arg(0)
-	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "backup", "eval", "check"}, cmd) {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|check")
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "backup", "eval", "watchdog", "status", "check"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check")
 	}
 	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
@@ -84,6 +90,9 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 	}
 	if cmd == "eval" {
 		timeout = 60 * time.Minute // offline replay can need several scoring batches
+	}
+	if cmd == "watchdog" {
+		timeout = watchdogTimeout
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -128,6 +137,12 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		a := &app.App{Store: st, Now: time.Now, Feedback: fb}
 		return a.ReadFeedback(ctx)
 	}
+	if cmd == "watchdog" {
+		// Independent of poll/digest timers: detects when they stop running.
+		a := &app.App{Store: st, Send: tg.Send, Now: time.Now,
+			PollAfter: time.Duration(cfg.Alarms.PollAfter), DigestAfter: time.Duration(cfg.Alarms.DigestAfter)}
+		return a.Watchdog(ctx)
+	}
 	// Replies are not in the account feeds when excluded, so they get no
 	// digest priority there either.
 	if cfg.X.Enabled && !cfg.X.ExcludeReplies {
@@ -159,30 +174,41 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		Examples:     cfg.LLM.Examples,
 	}
 	a := &app.App{
-		Store:         st,
-		Model:         claude,
-		Send:          tg.Send,
-		Now:           time.Now,
-		Loc:           loc,
-		MaxAge:        time.Duration(cfg.MaxAge),
-		UrgentScore:   cfg.Thresholds.Urgent,
-		DigestScore:   cfg.Thresholds.Digest,
-		MaxUrgentPoll: cfg.Thresholds.MaxUrgentPoll,
-		ScoreBudget:   llm.DefaultTimeout + scoreMargin + checkBudget,
-		CheckBudget:   checkBudget,
-		ScoreBatch:    cfg.LLM.ScoreBatch,
-		Drop:          drop,
-		DailyRecap:    !cfg.Digest.EachItemOnce,
-		NeverPing:     cfg.Thresholds.NeverPing,
-		Bias:          cfg.Thresholds.Bias,
-		MaxPingAge:    time.Duration(cfg.Thresholds.MaxPingAge),
-		RescoreHN:     cfg.Thresholds.RescoreHNPoints,
-		RescoreX:      cfg.Thresholds.RescoreXLikes,
-		Labels:        map[string]string{"hn": "HN", "x": "X"},
-		Feedback:      fb,
-		BRICSShare:    cfg.Digest.BRICSShare,
-		BRICS:         map[string]bool{},
-		World:         map[string]bool{},
+		Store:            st,
+		Model:            claude,
+		Send:             tg.Send,
+		Now:              time.Now,
+		Loc:              loc,
+		MaxAge:           time.Duration(cfg.MaxAge),
+		UrgentScore:      cfg.Thresholds.Urgent,
+		DigestScore:      cfg.Thresholds.Digest,
+		MaxUrgentPoll:    cfg.Thresholds.MaxUrgentPoll,
+		ScoreBudget:      llm.DefaultTimeout + scoreMargin + checkBudget,
+		CheckBudget:      checkBudget,
+		ScoreBatch:       cfg.LLM.ScoreBatch,
+		Drop:             drop,
+		DailyRecap:       !cfg.Digest.EachItemOnce,
+		NeverPing:        cfg.Thresholds.NeverPing,
+		Bias:             cfg.Thresholds.Bias,
+		MaxPingAge:       time.Duration(cfg.Thresholds.MaxPingAge),
+		RescoreHN:        cfg.Thresholds.RescoreHNPoints,
+		RescoreX:         cfg.Thresholds.RescoreXLikes,
+		Labels:           map[string]string{"hn": "HN", "x": "X"},
+		Feedback:         fb,
+		BRICSShare:       cfg.Digest.BRICSShare,
+		BRICS:            map[string]bool{},
+		World:            map[string]bool{},
+		PollAfter:        time.Duration(cfg.Alarms.PollAfter),
+		DigestAfter:      time.Duration(cfg.Alarms.DigestAfter),
+		SourceFailures:   cfg.Alarms.SourceFailures,
+		XMaxPerDay:       cfg.X.MaxPerDay,
+		XSearchMaxPerDay: cfg.XSearch.MaxPerDay,
+	}
+	if cfg.Alarms.HeartbeatURL != "" {
+		url := cfg.Alarms.HeartbeatURL
+		a.Heartbeat = func(ctx context.Context) error {
+			return heartbeat(ctx, hc, url)
+		}
 	}
 	for _, f := range cfg.Feeds {
 		switch f.Region {
@@ -292,8 +318,37 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		}
 		fmt.Print(rep.String())
 		return nil
+	case "status":
+		out, err := a.Status(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Print(out)
+		return nil
 	}
 	return a.Digest(ctx, store.Daily)
+}
+
+// heartbeat requests a heartbeat URL without putting the URL (which often
+// contains a secret token) into the returned error.
+func heartbeat(ctx context.Context, client *http.Client, rawURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return errors.New("heartbeat: build request failed")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return fmt.Errorf("heartbeat: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("heartbeat: URL answered %d", resp.StatusCode)
+	}
+	return nil
 }
 
 type fetchFunc = func(context.Context) ([]store.Item, func(context.Context) error, error)

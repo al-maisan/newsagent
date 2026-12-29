@@ -49,7 +49,8 @@ func TestLoadDefaults(t *testing.T) {
 		t.Fatalf("max_ping_age 6h: %v %+v", err, c3)
 	}
 	if c.LLM.Model != "claude-opus-5-5" || c.HN.TopN != 30 || time.Duration(c.MaxAge) != 48*time.Hour || c.Thresholds.Urgent != 9 ||
-		time.Duration(c.Thresholds.MaxPingAge) != 12*time.Hour || c.BackupDir != "/var/lib/newsagent/backups" {
+		time.Duration(c.Thresholds.MaxPingAge) != 12*time.Hour || c.BackupDir != "/var/lib/newsagent/backups" ||
+		time.Duration(c.Alarms.PollAfter) != time.Hour || time.Duration(c.Alarms.DigestAfter) != 26*time.Hour || c.Alarms.SourceFailures != 3 {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
 	c5, err := Load(write(t, `{"db_path":"rel/data/news.db","llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
@@ -64,27 +65,32 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadErrors(t *testing.T) {
 	cases := map[string]string{
-		"unknown field":   `{"bogus":1,"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"x secrets":       `{"x":{"enabled":true},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"feed scheme":     `{"feeds":[{"name":"a","url":"file:///etc/passwd"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"duplicate feed":  `{"feeds":[{"name":"hn","url":"https://a"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"bad effort":      `{"llm":{"interests":"x","score_effort":"huge"},"telegram":{"chat_id":"1"}}`,
-		"no chat":         `{"llm":{"interests":"x"}}`,
-		"chat template":   `{"llm":{"interests":"x"},"telegram":{"chat_id":"REPLACE_WITH_CHAT_ID"}}`,
-		"bad duration":    `{"max_age":"soon","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"max_age long":    `{"max_age":"720h","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"bad timezone":    `{"timezone":"Mars/Base","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"max_ping_age 0":  `{"thresholds":{"max_ping_age":"0s"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"max_ping_age <0": `{"thresholds":{"max_ping_age":"-1h"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"score_batch":     `{"llm":{"interests":"x","score_batch":51},"telegram":{"chat_id":"1"}}`,
-		"drop short":      `{"filter":{"drop":["a"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"drop space":      `{"filter":{"drop":[" ad "]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"drop no word":    `{"filter":{"drop":["--"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"drop twice":      `{"filter":{"drop":["Promo code","promo  CODE"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"drop control":    `{"filter":{"drop":["a\u0000b"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"drop too many":   `{"filter":{"drop":[` + strings.Repeat(`"ab",`, maxDrop) + `"cd"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"backup outside":  `{"db_path":"/var/lib/newsagent/newsagent.db","backup_dir":"/var/backups/newsagent","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
-		"backup relative": `{"db_path":"/var/lib/newsagent/newsagent.db","backup_dir":"backups","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"unknown field":    `{"bogus":1,"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"x secrets":        `{"x":{"enabled":true},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"feed scheme":      `{"feeds":[{"name":"a","url":"file:///etc/passwd"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"duplicate feed":   `{"feeds":[{"name":"hn","url":"https://a"}],"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"bad effort":       `{"llm":{"interests":"x","score_effort":"huge"},"telegram":{"chat_id":"1"}}`,
+		"no chat":          `{"llm":{"interests":"x"}}`,
+		"chat template":    `{"llm":{"interests":"x"},"telegram":{"chat_id":"REPLACE_WITH_CHAT_ID"}}`,
+		"bad duration":     `{"max_age":"soon","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"max_age long":     `{"max_age":"720h","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"bad timezone":     `{"timezone":"Mars/Base","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"max_ping_age 0":   `{"thresholds":{"max_ping_age":"0s"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"max_ping_age <0":  `{"thresholds":{"max_ping_age":"-1h"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"score_batch":      `{"llm":{"interests":"x","score_batch":51},"telegram":{"chat_id":"1"}}`,
+		"drop short":       `{"filter":{"drop":["a"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop space":       `{"filter":{"drop":[" ad "]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop no word":     `{"filter":{"drop":["--"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop twice":       `{"filter":{"drop":["Promo code","promo  CODE"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop control":     `{"filter":{"drop":["a\u0000b"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"drop too many":    `{"filter":{"drop":[` + strings.Repeat(`"ab",`, maxDrop) + `"cd"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"backup outside":   `{"db_path":"/var/lib/newsagent/newsagent.db","backup_dir":"/var/backups/newsagent","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"backup relative":  `{"db_path":"/var/lib/newsagent/newsagent.db","backup_dir":"backups","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"poll_after <0":    `{"alarms":{"poll_after":"-1h"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"digest_after <0":  `{"alarms":{"digest_after":"-1h"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"source_failures":  `{"alarms":{"source_failures":-1},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"heartbeat scheme": `{"alarms":{"heartbeat_url":"ftp://example.com/hb"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"heartbeat host":   `{"alarms":{"heartbeat_url":"https:///hb"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 	}
 	for name, cfg := range cases {
 		if _, err := Load(write(t, cfg), env(baseEnv)); err == nil {

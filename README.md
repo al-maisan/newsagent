@@ -136,7 +136,7 @@ If the checkout is on another machine, copy `newsagent` and `deploy/newsagent-*`
 ## Usage
 
 ```
-newsagent [-config path] poll|digest|hourly|feedback|backup|eval|check
+newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check
 ```
 
 | Command | What it does | Run by |
@@ -147,6 +147,8 @@ newsagent [-config path] poll|digest|hourly|feedback|backup|eval|check
 | `feedback` | read your 👍/👎 votes from Telegram (optional; does nothing unless `telegram.feedback` is on) | `newsagent-feedback.timer`, every minute |
 | `backup` | write a timestamped consistent copy of the SQLite database to `backup_dir` (optional) | `newsagent-backup.timer`, daily 03:30 |
 | `eval` | replay the newest 200 scored items from the database through Score/Digest offline and print feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages sent) | you |
+| `watchdog` | check stale poll/digest alarms without running a poll or digest (detects dead timers) | `newsagent-watchdog.timer`, every 15 minutes |
+| `status` | print last successful runs (poll, daily digest, hourly digest, feedback), pending backlogs, today's X and twitterapi.io reads, source health and last error | you |
 | `check` | validate the config and the secrets, print `config OK` or the errors, and stop (no database, no network) | you |
 
 - `-config` is the only flag. Default: `/etc/newsagent/config.json`.
@@ -162,7 +164,7 @@ sudo systemctl start newsagent-digest.service
 Follow the logs:
 
 ```sh
-sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -f
+sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -u newsagent-watchdog -f
 ```
 
 ## Configuration
