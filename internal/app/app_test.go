@@ -382,6 +382,41 @@ func TestPollLaterBatchSeesPendingUrgent(t *testing.T) {
 	}
 }
 
+func TestPollReportsPingsFromLastWeek(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"First": 10, "Second": 10, "Third": 10}}
+	clock := now
+	a, _ := newApp(t, m, nil)
+	a.Now = func() time.Time { return clock }
+	fetch := func(it store.Item) {
+		it.Published = clock.Add(-time.Hour)
+		a.Sources = []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+			return []store.Item{it}, nil, nil
+		}}}
+	}
+	fetch(item("1", "First"))
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Three days later the old ping is still reported to the model.
+	clock = now.Add(3 * 24 * time.Hour)
+	fetch(item("2", "Second"))
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r := m.reported[len(m.reported)-1]; len(r) != 1 || r[0] != "First" {
+		t.Fatalf("ping from 3 days ago not reported: %q", r)
+	}
+	// Eight days after the first ping, only the second is still reported.
+	clock = now.Add(8 * 24 * time.Hour)
+	fetch(item("3", "Third"))
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r := m.reported[len(m.reported)-1]; len(r) != 1 || r[0] != "Second" {
+		t.Fatalf("pings reported outside 7 days: %q", r)
+	}
+}
+
 func TestHourlyThenDaily(t *testing.T) {
 	m := &fakeModel{scores: map[string]int{"A": 7}}
 	a, sent := newApp(t, m, []store.Item{item("1", "A")})

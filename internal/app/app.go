@@ -98,6 +98,7 @@ const (
 	maxScoreItems   = 200 // per poll, in batches of ScoreBatch; deadline checks may stop earlier
 	scoreWindow     = 48 * time.Hour
 	urgentWindow    = 24 * time.Hour
+	reportedWindow  = 7 * 24 * time.Hour // pinged titles the scoring model is told about
 	digestWindow    = 36 * time.Hour
 	digestMaxItems  = 80
 	digestMaxAlways = 30             // always-digest items per digest; the rest is for news
@@ -238,7 +239,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
 			return nil
 		}
-		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(now), now.Add(-urgentWindow))
+		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(now), now.Add(-reportedWindow), now.Add(-urgentWindow))
 		if err != nil {
 			return err
 		}
