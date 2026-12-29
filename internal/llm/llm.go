@@ -247,10 +247,14 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 }
 
 // Thresholds for a plausible duplicate: the two titles share at least
-// dupMinShared words, and at least 1/dupShareOf of the shorter title's words.
+// dupMinShared words and at least 1/dupShareOf of the shorter title's words.
+// A shorter title with at most dupShortWords words needs only one shared word:
+// "Backdoor in Debian Linux" and "backdoor in upstream anacron since Dec 2025"
+// share only "backdoor".
 const (
-	dupMinShared = 2
-	dupShareOf   = 2
+	dupMinShared  = 2
+	dupShareOf    = 2
+	dupShortWords = 3
 )
 
 // dupCheck backs the model's duplicate flags with a title comparison. One
@@ -309,7 +313,11 @@ func similar(a, b map[string]bool) bool {
 			shared++
 		}
 	}
-	return shared >= dupMinShared && dupShareOf*shared >= min(len(a), len(b))
+	n := min(len(a), len(b))
+	if shared == 1 && n <= dupShortWords {
+		return true
+	}
+	return shared >= dupMinShared && dupShareOf*shared >= n
 }
 
 // stopWords are frequent title words that say nothing about the story.

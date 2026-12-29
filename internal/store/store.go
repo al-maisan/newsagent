@@ -597,14 +597,14 @@ func (s *Store) PendingUrgent(ctx context.Context, r PingRules, since time.Time,
 		ORDER BY mention DESC, score DESC, id LIMIT ?`, append(args, since.Unix(), limit)...)
 }
 
-// UrgentTitles returns titles of items pinged after since and of items
-// PendingUrgent would still send, so the model can flag repeats of the same
-// story even before the first one went out.
-func (s *Store) UrgentTitles(ctx context.Context, r PingRules, since time.Time) ([]string, error) {
+// UrgentTitles returns titles of items pinged after sentSince and of items
+// PendingUrgent would still send after pendingSince, so the model can flag
+// repeats of the same story even before the first one went out.
+func (s *Store) UrgentTitles(ctx context.Context, r PingRules, sentSince, pendingSince time.Time) ([]string, error) {
 	cond, args := r.where()
 	rows, err := s.db.QueryContext(ctx, `SELECT title FROM items
 		WHERE (urgent_sent_at > ? AND urgent_rejected = 0) OR (urgent_sent_at IS NULL AND fetched_at > ? AND `+cond+`)
-		ORDER BY urgent_sent_at IS NULL, urgent_sent_at, id`, append([]any{since.Unix(), since.Unix()}, args...)...)
+		ORDER BY urgent_sent_at IS NULL, urgent_sent_at, id`, append([]any{sentSince.Unix(), pendingSince.Unix()}, args...)...)
 	if err != nil {
 		return nil, err
 	}

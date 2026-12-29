@@ -44,7 +44,7 @@ func TestStore(t *testing.T) {
 	}
 
 	// Scored 9 but not sent yet: already counts as reported.
-	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
 		t.Fatalf("pending titles %v", titles)
 	}
 	urg, err := s.PendingUrgent(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), 5)
@@ -57,7 +57,7 @@ func TestStore(t *testing.T) {
 	if urg, _ = s.PendingUrgent(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), 5); len(urg) != 0 {
 		t.Fatalf("urgent not marked")
 	}
-	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "one" {
 		t.Fatalf("titles %v", titles)
 	}
 
@@ -74,6 +74,48 @@ func TestStore(t *testing.T) {
 
 	if n, err := s.Prune(ctx, now.Add(UndatedRetention+time.Second)); err != nil || n != 2 {
 		t.Fatalf("prune: %d %v", n, err)
+	}
+}
+
+func TestUrgentTitlesWindows(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	items := []Item{
+		{Source: "a", ExtID: "pending", Title: "old pending", URL: "https://e/pending"},
+		{Source: "a", ExtID: "pinged", Title: "old pinged", URL: "https://e/pinged"},
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	un, err := s.Unscored(ctx, now.Add(-time.Hour), 10)
+	if err != nil || len(un) != 2 {
+		t.Fatalf("unscored: %v %v", un, err)
+	}
+	if err := s.SaveScores(ctx, []int64{un[0].ID, un[1].ID}, []Score{
+		{ID: un[0].ID, Score: 10}, {ID: un[1].ID, Score: 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUrgentSent(ctx, un[1].ID, now.Add(-3*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE items SET fetched_at = ? WHERE id IN (?, ?)`, now.Add(-3*24*time.Hour).Unix(), un[0].ID, un[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	r := PingRules{MinScore: 9}
+	// The old pending item can't ping anymore (fetched 3 days ago), so the
+	// model must not be told about it; the pinged item still is.
+	if urg, _ := s.PendingUrgent(ctx, r, now.Add(-24*time.Hour), 10); len(urg) != 0 {
+		t.Fatalf("old pending item pings: %+v", urg)
+	}
+	titles, err := s.UrgentTitles(ctx, r, now.Add(-7*24*time.Hour), now.Add(-24*time.Hour))
+	if err != nil || strings.Join(titles, " ") != "old pinged" {
+		t.Fatalf("urgent titles: got %q (%v)", titles, err)
 	}
 }
 
@@ -150,7 +192,7 @@ func TestPendingUrgentNeedsScore(t *testing.T) {
 	if err != nil || len(urg) != 1 || urg[0].ExtID != "ok" {
 		t.Fatalf("want only the high-scoring non-duplicate, non-steering mention, got %+v (%v)", urg, err)
 	}
-	titles, err := s.UrgentTitles(ctx, PingRules{MinScore: 9, Follows: []string{"friend"}}, now.Add(-time.Hour))
+	titles, err := s.UrgentTitles(ctx, PingRules{MinScore: 9, Follows: []string{"friend"}}, now.Add(-time.Hour), now.Add(-time.Hour))
 	if err != nil || len(titles) != 1 || titles[0] != "ok" {
 		t.Fatalf("want only the high-scoring non-duplicate, non-steering title, got %q (%v)", titles, err)
 	}
@@ -208,7 +250,7 @@ func TestPingRulesMentions(t *testing.T) {
 	if want := "listed home acct news"; strings.Join(got, " ") != want {
 		t.Fatalf("pending urgent: got %q, want %q", got, want)
 	}
-	titles, err := s.UrgentTitles(ctx, r, since)
+	titles, err := s.UrgentTitles(ctx, r, since, since)
 	if err != nil || strings.Join(titles, " ") != "listed home acct news" {
 		t.Fatalf("urgent titles: got %q (%v)", titles, err)
 	}
@@ -258,7 +300,7 @@ func TestPingRulesNeverPingAndChecks(t *testing.T) {
 	if urg, err := s.PendingUrgent(ctx, r, since, 10); err != nil || len(urg) != 1 || urg[0].Source != "ars" {
 		t.Fatalf("never_ping sources pending: %+v (%v)", urg, err)
 	}
-	if titles, _ := s.UrgentTitles(ctx, r, since); strings.Join(titles, " ") != "ars" {
+	if titles, _ := s.UrgentTitles(ctx, r, since, since); strings.Join(titles, " ") != "ars" {
 		t.Fatalf("never_ping sources in urgent titles: %q", titles)
 	}
 	// A check that keeps failing leaves the item to the digest.
@@ -270,7 +312,7 @@ func TestPingRulesNeverPingAndChecks(t *testing.T) {
 	if urg, _ := s.PendingUrgent(ctx, r, since, 10); len(urg) != 0 {
 		t.Fatalf("item pending after %d failed checks: %+v", MaxPingChecks, urg)
 	}
-	if titles, _ := s.UrgentTitles(ctx, r, since); len(titles) != 0 {
+	if titles, _ := s.UrgentTitles(ctx, r, since, since); len(titles) != 0 {
 		t.Fatalf("given-up item in urgent titles: %q", titles)
 	}
 	if dig, _ := s.PendingDigest(ctx, false, 6, since, 10, 10); len(dig) != 3 {
@@ -322,7 +364,7 @@ func TestPingRulesNotBefore(t *testing.T) {
 	if strings.Join(got, " ") != "fresh undated-new" {
 		t.Fatalf("pending: %q", got)
 	}
-	if titles, _ := s.UrgentTitles(ctx, r, since); strings.Join(titles, " ") != "fresh undated-new" {
+	if titles, _ := s.UrgentTitles(ctx, r, since, since); strings.Join(titles, " ") != "fresh undated-new" {
 		t.Fatalf("old news in urgent titles: %q", titles)
 	}
 	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 10); len(urg) != 5 {
@@ -377,7 +419,7 @@ func TestMigrateAddsPriority(t *testing.T) {
 	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != PriorityDigest {
 		t.Fatalf("mention/priority columns after migration: %v %+v", err, un)
 	}
-	if _, err := s.UrgentTitles(context.Background(), PingRules{MinScore: 9}, time.Unix(0, 0)); err != nil {
+	if _, err := s.UrgentTitles(context.Background(), PingRules{MinScore: 9}, time.Unix(0, 0), time.Unix(0, 0)); err != nil {
 		t.Fatalf("urgent_rejected/ping_checks/rescored columns after migration: %v", err)
 	}
 	// The old row has no numbers; a later fetch fills them in.
@@ -577,7 +619,7 @@ func TestRejectedPingNotReported(t *testing.T) {
 	if err := s.MarkUrgentRejected(ctx, un[1].ID, now); err != nil {
 		t.Fatal(err)
 	}
-	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "sent" {
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), now.Add(-time.Hour)); len(titles) != 1 || titles[0] != "sent" {
 		t.Fatalf("rejected ping must not count as reported: %v", titles)
 	}
 	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, now.Add(-time.Hour), 5); len(urg) != 0 {
@@ -919,7 +961,7 @@ func TestRescoreRising(t *testing.T) {
 	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, t0.Add(-time.Hour), 10); len(urg) != 0 {
 		t.Fatalf("re-scored item must not ping: %+v", urg)
 	}
-	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, t0.Add(-time.Hour)); len(titles) != 0 {
+	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, t0.Add(-time.Hour), t0.Add(-time.Hour)); len(titles) != 0 {
 		t.Fatalf("re-scored item counted as pending ping: %v", titles)
 	}
 	got, _ := s.PendingDigest(ctx, false, 6, t0.Add(-time.Hour), 10, 10)
