@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -160,15 +161,142 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+	if err := checkIntegrity(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	need, err := needsMigration(ctx, db)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("check migrations: %w", err)
+	}
+	if need {
+		if err := snapshotBeforeMigrate(ctx, db, path); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return &Store{db: db}, nil
+}
+
+// checkIntegrity refuses to open a corrupt database, before schema setup or
+// migrations touch it.
+func checkIntegrity(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA integrity_check`)
+	if err != nil {
+		return fmt.Errorf("integrity check: %w", err)
+	}
+	defer rows.Close()
+	var msgs []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return fmt.Errorf("integrity check: %w", err)
+		}
+		msgs = append(msgs, s)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("integrity check: %w", err)
+	}
+	if len(msgs) == 1 && msgs[0] == "ok" {
+		return nil
+	}
+	return fmt.Errorf("database integrity check failed: %s", strings.Join(msgs[:min(len(msgs), 5)], "; "))
+}
+
+var migrationColumns = []struct{ table, name, def string }{
+	{"items", "priority", "TEXT NOT NULL DEFAULT ''"},
+	{"items", "mention", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "hourly_sent_at", "INTEGER"},
+	{"items", "score_retries", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "ping_checks", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "original_published_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "points", "INTEGER"},
+	{"items", "comments", "INTEGER"},
+	{"items", "reposts", "INTEGER"},
+	{"items", "scored_points", "INTEGER"},
+	{"items", "rescored", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "canon_url", "TEXT NOT NULL DEFAULT ''"},
+	{"items", "dup_of", "INTEGER"},
+	{"items", "steering", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "digest_repeat", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "hourly_repeat", "INTEGER NOT NULL DEFAULT 0"},
+	{"sent_messages", "parts", "INTEGER"},
+	{"sent_messages", "digest_id", "INTEGER"},
+	{"sent_lines", "digest_id", "INTEGER"},
+}
+
+var migrationIndexes = []string{
+	"items_canon ON items (canon_url)",
+	"items_dup ON items (dup_of)",
+	"sent_lines_digest ON sent_lines (digest_id, line)",
+}
+
+// needsMigration reports whether migrate will add a column or index or
+// convert old "ping" rows. It runs before the write transaction so a
+// snapshot can be taken outside it.
+func needsMigration(ctx context.Context, db *sql.DB) (bool, error) {
+	for _, c := range migrationColumns {
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.name).Scan(&n); err != nil {
+			return false, err
+		}
+		if n == 0 {
+			return true, nil
+		}
+	}
+	for _, ix := range migrationIndexes {
+		name, _, _ := strings.Cut(ix, " ")
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&n); err != nil {
+			return false, err
+		}
+		if n == 0 {
+			return true, nil
+		}
+	}
+	var old bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM items WHERE priority = 'ping')`).Scan(&old); err != nil {
+		return false, err
+	}
+	return old, nil
+}
+
+// snapshotBeforeMigrate saves a copy next to the database before migrate
+// changes its schema, so an interrupted or bad upgrade can be rolled back.
+func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string) error {
+	dst := path + ".pre-migrate-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	if err := vacuumInto(ctx, db, dst); err != nil {
+		return fmt.Errorf("pre-migration snapshot: %w", err)
+	}
+	slog.Info("pre-migration snapshot written", "path", dst)
+	return nil
+}
+
+// Backup writes a consistent online copy of the database to dst, which must
+// not exist yet. Other units may keep using the database while it runs.
+func (s *Store) Backup(ctx context.Context, dst string) error {
+	if _, err := os.Stat(dst); err == nil {
+		return fmt.Errorf("backup: %s already exists", dst)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("backup: %w", err)
+	}
+	return vacuumInto(ctx, s.db, dst)
+}
+
+func vacuumInto(ctx context.Context, db *sql.DB, dst string) error {
+	_, err := db.ExecContext(ctx, `VACUUM INTO '`+strings.ReplaceAll(dst, "'", "''")+`'`)
+	return err
 }
 
 // migrate adds columns that databases created by older versions lack.
@@ -189,28 +317,7 @@ func migrate(db *sql.DB) error {
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return err
 	}
-	for _, c := range []struct{ table, name, def string }{
-		{"items", "priority", "TEXT NOT NULL DEFAULT ''"},
-		{"items", "mention", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "hourly_sent_at", "INTEGER"},
-		{"items", "score_retries", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "urgent_rejected", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "ping_checks", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "original_published_at", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "points", "INTEGER"},
-		{"items", "comments", "INTEGER"},
-		{"items", "reposts", "INTEGER"},
-		{"items", "scored_points", "INTEGER"},
-		{"items", "rescored", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "canon_url", "TEXT NOT NULL DEFAULT ''"},
-		{"items", "dup_of", "INTEGER"},
-		{"items", "steering", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "digest_repeat", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "hourly_repeat", "INTEGER NOT NULL DEFAULT 0"},
-		{"sent_messages", "parts", "INTEGER"},
-		{"sent_messages", "digest_id", "INTEGER"},
-		{"sent_lines", "digest_id", "INTEGER"},
-	} {
+	for _, c := range migrationColumns {
 		var n int
 		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.name).Scan(&n)
 		if err == nil && n == 0 {
@@ -224,7 +331,7 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	for _, ix := range []string{`items_canon ON items (canon_url)`, `items_dup ON items (dup_of)`, `sent_lines_digest ON sent_lines (digest_id, line)`} {
+	for _, ix := range migrationIndexes {
 		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+ix); err != nil {
 			conn.ExecContext(ctx, `ROLLBACK`)
 			return err

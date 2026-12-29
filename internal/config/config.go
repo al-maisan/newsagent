@@ -70,11 +70,12 @@ func (f Feed) PrivateHost() string {
 
 // Config is the newsagent configuration.
 type Config struct {
-	DBPath   string   `json:"db_path"`
-	MaxAge   Duration `json:"max_age"`  // ignore items published earlier than this
-	Timezone string   `json:"timezone"` // for times shown in messages
-	Feeds    []Feed   `json:"feeds"`
-	HN       struct {
+	DBPath    string   `json:"db_path"`
+	BackupDir string   `json:"backup_dir"` // where newsagent backup writes snapshots
+	MaxAge    Duration `json:"max_age"`    // ignore items published earlier than this
+	Timezone  string   `json:"timezone"`   // for times shown in messages
+	Feeds     []Feed   `json:"feeds"`
+	HN        struct {
 		Enabled bool `json:"enabled"`
 		TopN    int  `json:"top_n"`
 	} `json:"hn"`
@@ -200,6 +201,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	}
 	c := &Config{}
 	c.DBPath = "/var/lib/newsagent/newsagent.db"
+	c.BackupDir = "/var/lib/newsagent/backups"
 	c.MaxAge = Duration(48 * time.Hour)
 	c.Timezone = "UTC"
 	c.HN.TopN = 30
@@ -249,6 +251,7 @@ func (c *Config) validate() error {
 		}
 	}
 	check(c.DBPath != "", "db_path is empty")
+	check(strings.HasPrefix(c.BackupDir, "/"), "backup_dir must be an absolute path")
 	check(c.MaxAge > 0 && time.Duration(c.MaxAge) < store.Retention,
 		fmt.Sprintf("max_age must be > 0 and < %s (items are pruned after that)", store.Retention))
 	if _, err := time.LoadLocation(c.Timezone); err != nil {

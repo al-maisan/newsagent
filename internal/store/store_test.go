@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -369,6 +370,96 @@ func TestPingRulesNotBefore(t *testing.T) {
 	}
 	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 10); len(urg) != 5 {
 		t.Fatalf("zero NotBefore must not limit: %+v", urg)
+	}
+}
+
+func TestBackup(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "newsagent.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "1", Title: "keep me", URL: "https://e/1"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dir, "backup.db")
+	if err := s.Backup(ctx, dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Backup(ctx, dst); err == nil {
+		t.Fatal("backup over an existing file must fail")
+	}
+	b, err := Open(dst)
+	if err != nil {
+		t.Fatalf("open backup: %v", err)
+	}
+	defer b.Close()
+	un, err := b.Unscored(ctx, now.Add(-time.Hour), 10)
+	if err != nil || len(un) != 1 || un[0].Title != "keep me" {
+		t.Fatalf("backup contents: %v %+v", err, un)
+	}
+}
+
+func TestIntegrityCheckRefusesCorruptDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.db")
+	if err := os.WriteFile(path, []byte("this is not a sqlite database, just garbage bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "integrity") {
+		t.Fatalf("corrupt db opened: %v", err)
+	}
+}
+
+func TestMigrateSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(schema, "mention        INTEGER NOT NULL DEFAULT 0,\n", "", 1)
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (source, ext_id, title, url, fetched_at) VALUES ('a', '1', 'old row', 'https://e', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snaps, err := filepath.Glob(path + ".pre-migrate-*")
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("pre-migration snapshots: %v %v", snaps, err)
+	}
+	bdb, err := sql.Open("sqlite", snaps[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bdb.Close()
+	var n int
+	if err := bdb.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'mention'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("snapshot was taken after migration: n=%d err=%v", n, err)
+	}
+	if err := bdb.QueryRow(`SELECT COUNT(*) FROM items WHERE title = 'old row'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("snapshot lost data: n=%d err=%v", n, err)
+	}
+	bdb.Close()
+	// Reopening a migrated database must not make another snapshot.
+	s.Close()
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.Close()
+	if snaps, _ := filepath.Glob(path + ".pre-migrate-*"); len(snaps) != 1 {
+		t.Fatalf("unexpected snapshot on second open: %v", snaps)
 	}
 }
 

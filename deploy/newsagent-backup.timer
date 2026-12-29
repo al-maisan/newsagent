@@ -1,0 +1,9 @@
+[Unit]
+Description=newsagent backup daily
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Europe/Istanbul
+Persistent=true
+
+[Install]
+WantedBy=timers.target
