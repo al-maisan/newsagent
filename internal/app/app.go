@@ -239,7 +239,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
 			return nil
 		}
-		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(now), now.Add(-reportedWindow))
+		reported, err := a.Store.UrgentTitles(ctx, a.pingRules(now), now.Add(-reportedWindow), now.Add(-urgentWindow))
 		if err != nil {
 			return err
 		}
