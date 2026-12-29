@@ -757,7 +757,7 @@ func (s *Store) Counts(ctx context.Context, r PingRules, digestMin int, now time
 		return c, err
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items
-		WHERE (priority = 'digest' OR (score >= ? AND duplicate = 0 AND steering = 0))
+		WHERE (priority = 'digest' OR (priority != 'digest' AND score >= ?))
 		AND digest_sent_at IS NULL AND hourly_sent_at IS NULL AND fetched_at > ?`,
 		digestMin, now.Add(-36*time.Hour).Unix()).Scan(&c.PendingDigests); err != nil {
 		return c, err

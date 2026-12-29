@@ -106,6 +106,18 @@ func TestCounts(t *testing.T) {
 	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, now); c.PendingPings != 0 {
 		t.Fatalf("ping not cleared: %+v", c)
 	}
+	// Steering and duplicate flags do not hide items from the digest backlog,
+	// matching PendingDigest (steering items can still reach the digest).
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "2", Title: "two", URL: "https://e/2"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ = s.Unscored(ctx, now.Add(-time.Hour), 10)
+	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 8, Steering: true, Duplicate: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, now); c.PendingPings != 0 || c.PendingDigests != 2 {
+		t.Fatalf("digest backlog with steering item: %+v", c)
+	}
 }
 
 func TestUrgentTitlesWindows(t *testing.T) {

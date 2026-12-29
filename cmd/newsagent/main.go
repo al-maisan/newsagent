@@ -7,10 +7,12 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -44,6 +46,10 @@ const (
 // in the next run.
 const feedbackTimeout = 45 * time.Second
 
+// watchdogTimeout bounds one watchdog run: it only checks run status and may
+// send up to two Telegram alarms.
+const watchdogTimeout = 2 * time.Minute
+
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if err := run(os.Args[1:], os.Getenv, telegram.BaseURL, nil); err != nil {
@@ -61,8 +67,8 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	cmd := fs.Arg(0)
-	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "status", "check"}, cmd) {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|status|check")
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "watchdog", "status", "check"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|watchdog|status|check")
 	}
 	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
@@ -79,6 +85,9 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			return nil // no votes to read: no Telegram call, no database
 		}
 		timeout = feedbackTimeout
+	}
+	if cmd == "watchdog" {
+		timeout = watchdogTimeout
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -102,6 +111,12 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		// Only votes: the only reader of the bot's updates.
 		a := &app.App{Store: st, Now: time.Now, Feedback: fb}
 		return a.ReadFeedback(ctx)
+	}
+	if cmd == "watchdog" {
+		// Independent of poll/digest timers: detects when they stop running.
+		a := &app.App{Store: st, Send: tg.Send, Now: time.Now,
+			PollAfter: time.Duration(cfg.Alarms.PollAfter), DigestAfter: time.Duration(cfg.Alarms.DigestAfter)}
+		return a.Watchdog(ctx)
 	}
 	// Replies are not in the account feeds when excluded, so they get no
 	// digest priority there either.
@@ -166,19 +181,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 	if cfg.Alarms.HeartbeatURL != "" {
 		url := cfg.Alarms.HeartbeatURL
 		a.Heartbeat = func(ctx context.Context) error {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-			if err != nil {
-				return err
-			}
-			resp, err := hc.Do(req)
-			if err != nil {
-				return err
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				return fmt.Errorf("heartbeat URL answered %d", resp.StatusCode)
-			}
-			return nil
+			return heartbeat(ctx, hc, url)
 		}
 	}
 	for _, f := range cfg.Feeds {
@@ -262,6 +265,28 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return nil
 	}
 	return a.Digest(ctx, store.Daily)
+}
+
+// heartbeat requests a heartbeat URL without putting the URL (which often
+// contains a secret token) into the returned error.
+func heartbeat(ctx context.Context, client *http.Client, rawURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return errors.New("heartbeat: build request failed")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return fmt.Errorf("heartbeat: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("heartbeat: URL answered %d", resp.StatusCode)
+	}
+	return nil
 }
 
 type fetchFunc = func(context.Context) ([]store.Item, func(context.Context) error, error)

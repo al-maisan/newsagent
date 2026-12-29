@@ -578,7 +578,11 @@ func (a *App) markUrgent(ctx context.Context, id int64, now time.Time, rejected 
 // it would fail again.
 func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	now := a.Now()
-	defer func() { a.finishRun(ctx, "digest", err) }()
+	run := "digest"
+	if kind == store.Hourly {
+		run = "hourly"
+	}
+	defer func() { a.finishRun(ctx, run, err) }()
 	recap := kind == store.Daily && a.DailyRecap
 	limit := digestMaxItems
 	if a.quota() {

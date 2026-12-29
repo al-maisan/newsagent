@@ -13,13 +13,14 @@ import (
 )
 
 const (
-	kvLastPoll        = "status:last_poll"
-	kvLastDigest      = "status:last_digest"
-	kvLastFeedback    = "status:last_feedback"
-	kvLastError       = "status:last_error"
-	kvPollFailing     = "status:poll_failing_since"
-	kvDigestFailing   = "status:digest_failing_since"
-	kvSourceStatus    = "status:source:"
+	kvLastPoll      = "status:last_poll"
+	kvLastDigest    = "status:last_digest"
+	kvLastHourly    = "status:last_hourly"
+	kvLastFeedback  = "status:last_feedback"
+	kvLastError     = "status:last_error"
+	kvPollFailing   = "status:poll_failing_since"
+	kvDigestFailing = "status:digest_failing_since"
+	kvSourceStatus  = "status:source:"
 	AlarmPoll         = "poll_stale"
 	AlarmDigest       = "digest_stale"
 	AlarmSourcePrefix = "source:"
@@ -63,6 +64,11 @@ func (a *App) finishRun(ctx context.Context, run string, err error) {
 			a.markRunSuccess(wctx, kvLastPoll, kvPollFailing, AlarmPoll, now)
 		case "digest":
 			a.markRunSuccess(wctx, kvLastDigest, kvDigestFailing, AlarmDigest, now)
+		case "hourly":
+			if serr := a.Store.Set(wctx, kvLastHourly, strconv.FormatInt(now.Unix(), 10)); serr != nil {
+				slog.Warn("status: save hourly success", "err", serr)
+			}
+			a.heartbeat(wctx)
 		}
 	} else {
 		a.recordError(wctx, run, now, err)
@@ -73,6 +79,26 @@ func (a *App) finishRun(ctx context.Context, run string, err error) {
 		}
 	}
 	a.checkStale(wctx, now)
+}
+
+func (a *App) heartbeat(ctx context.Context) {
+	if a.Heartbeat == nil {
+		return
+	}
+	if err := a.Heartbeat(ctx); err != nil {
+		slog.Warn("heartbeat failed", "err", err)
+	}
+}
+
+// Watchdog checks the stale-run alarms without running a poll or digest, so
+// a periodic timer can still detect that the poll or daily digest timer has
+// stopped. It sends no heartbeat.
+func (a *App) Watchdog(ctx context.Context) error {
+	now := a.Now()
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
+	defer cancel()
+	a.checkStale(wctx, now)
+	return nil
 }
 
 func (a *App) markRunSuccess(ctx context.Context, lastKey, failKey, alarmKey string, now time.Time) {
@@ -87,11 +113,7 @@ func (a *App) markRunSuccess(ctx context.Context, lastKey, failKey, alarmKey str
 	if alarmKey != "" {
 		a.Clear(ctx, alarmKey)
 	}
-	if a.Heartbeat != nil {
-		if err := a.Heartbeat(ctx); err != nil {
-			slog.Warn("heartbeat failed", "err", err)
-		}
-	}
+	a.heartbeat(ctx)
 }
 
 func (a *App) setFailingSince(ctx context.Context, key string, now time.Time) {
@@ -256,6 +278,7 @@ func (a *App) Status(ctx context.Context) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "last successful poll:     %s\n", formatWhen(parseUnix(get(kvLastPoll)), now, loc))
 	fmt.Fprintf(&b, "last successful digest:   %s\n", formatWhen(parseUnix(get(kvLastDigest)), now, loc))
+	fmt.Fprintf(&b, "last successful hourly:   %s\n", formatWhen(parseUnix(get(kvLastHourly)), now, loc))
 	fmt.Fprintf(&b, "last successful feedback: %s\n", formatWhen(parseUnix(get(kvLastFeedback)), now, loc))
 	counts, err := a.Store.Counts(ctx, a.pingRules(now), a.DigestScore, now)
 	if err != nil {

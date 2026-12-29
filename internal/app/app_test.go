@@ -503,6 +503,49 @@ func TestSourceFailureAlarm(t *testing.T) {
 	}
 }
 
+func TestWatchdogAlarmsDeadPollTimer(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.PollAfter = time.Hour
+	if err := a.Store.Set(ctx, kvLastPoll, fmt.Sprint(now.Add(-2*time.Hour).Unix())); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Watchdog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "No successful poll") {
+		t.Fatalf("watchdog alarm: %q", *sent)
+	}
+}
+
+func TestHourlyDigestDoesNotMaskStaleDaily(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.DigestAfter = 26 * time.Hour
+	old := now.Add(-27 * time.Hour).Unix()
+	if err := a.Store.Set(ctx, kvLastDigest, fmt.Sprint(old)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(ctx, store.Hourly); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := a.Store.Get(ctx, kvLastHourly); v == "" {
+		t.Fatal("hourly success not recorded")
+	}
+	if v, _ := a.Store.Get(ctx, kvLastDigest); v != fmt.Sprint(old) {
+		t.Fatalf("hourly digest overwrote daily timestamp: %q", v)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "No successful digest") {
+		t.Fatalf("want stale daily alarm after hourly run, got %q", *sent)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := a.Store.Get(ctx, kvAlarm+AlarmDigest); v != "" {
+		t.Fatalf("daily digest did not clear alarm: %q", v)
+	}
+}
+
 func TestPollReportsPingsFromLastWeek(t *testing.T) {
 	m := &fakeModel{scores: map[string]int{"First": 10, "Second": 10, "Third": 10}}
 	clock := now

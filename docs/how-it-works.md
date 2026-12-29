@@ -20,9 +20,10 @@ The details behind the [README](../README.md). Config keys are explained in the 
 | `newsagent digest` | `newsagent-digest.timer`, 08:00 and 18:00 Europe/Istanbul | group notable items that no digest showed yet into a digest → send |
 | `newsagent hourly` | `newsagent-hourly.timer` (optional), 09:00–23:00 Europe/Istanbul, not 18:00 | short update with notable items that were in no digest yet → send; nothing is sent if there is nothing new |
 | `newsagent feedback` | `newsagent-feedback.timer` (optional), every minute | read your votes and store them (only with `telegram.feedback`; otherwise it exits at once) |
-| `newsagent status` | you | print last successful runs, pending backlogs, daily read spend, source health and last error |
+| `newsagent watchdog` | `newsagent-watchdog.timer`, every 15 minutes | check the stale poll/digest alarms without running a poll or digest, so a stopped timer still raises an alarm |
+| `newsagent status` | you | print last successful runs (poll, daily digest, hourly digest, feedback), pending backlogs, daily read spend, source health and last error |
 
-A poll runs for at most 14 minutes, a feedback run for at most 45 seconds. Runs may overlap: they share the SQLite database, and each write waits (up to 10 s) for the other's write to finish.
+A poll runs for at most 14 minutes, a feedback run for at most 45 seconds, a watchdog run for at most 2 minutes. Runs may overlap: they share the SQLite database, and each write waits (up to 10 s) for the other's write to finish.
 
 ## Scoring
 
@@ -111,12 +112,12 @@ A ⚠️ Telegram message when something stops newsagent:
 - X credits used up (402);
 - X access denied (401, or 403 on your own endpoints);
 - a daily read cap reached (`x.max_posts_per_day` or `xsearch.max_posts_per_day`);
-- no poll succeeded for `alarms.poll_after` (default `1h`) or no digest for `alarms.digest_after` (default `26h`);
+- no poll succeeded for `alarms.poll_after` (default `1h`) or no daily digest succeeded for `alarms.digest_after` (default `26h`); hourly updates keep their own timestamp and don't hide a broken daily digest;
 - a source's fetch failed `alarms.source_failures` times in a row (default `3`).
 
 While a problem lasts the alarm is repeated every 6 hours (the daily cap once per day). It ends when things work again. Set an alarm's duration or count to `0` to turn it off.
 
-**Run status.** Each poll, digest and feedback run records its last success, last error and source failures in the database. `newsagent status` shows those, the pending scoring/ping/digest backlog, and today's X and twitterapi.io read counts. If `alarms.heartbeat_url` is set, newsagent sends a GET request there after every successful poll or digest, for an external host-down monitor. The URL is fetched through the same network checks as feeds (public addresses only).
+**Run status.** Each poll, daily digest, hourly digest and feedback run records its last success, last error and source failures in the database. `newsagent status` shows those, the pending scoring/ping/digest backlog, and today's X and twitterapi.io read counts. If `alarms.heartbeat_url` is set, newsagent sends a GET request there after every successful poll or digest, for an external host-down monitor. The URL is fetched through the same network checks as feeds (public addresses only). `newsagent watchdog` runs every 15 minutes to check the stale-run alarms, so a stopped poll or daily digest timer is detected even when no poll or digest runs; it sends no heartbeat.
 
 ## Safety
 
