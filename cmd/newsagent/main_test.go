@@ -190,6 +190,42 @@ func TestEvalCommand(t *testing.T) {
 	}
 }
 
+func TestBackupCommand(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "n.db")
+	backups := filepath.Join(dir, "backups")
+	cfg := filepath.Join(dir, "c.json")
+	c := fmt.Sprintf(`{"db_path":%q,"backup_dir":%q,"llm":{"interests":"tech"},"telegram":{"chat_id":"%d"}}`, db, backups, reader)
+	if err := os.WriteFile(cfg, []byte(c), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := st.Insert(context.Background(), []store.Item{{Source: "hn", ExtID: "1", Title: "Backed up", URL: "https://e.com/1"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if err := run([]string{"-config", cfg, "backup"}, getenv, "http://127.0.0.1:1", nil); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(backups)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("backups: %v %v", entries, err)
+	}
+	b, err := store.Open(filepath.Join(backups, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	un, err := b.Unscored(context.Background(), now.Add(-time.Hour), 10)
+	if err != nil || len(un) != 1 || un[0].Title != "Backed up" {
+		t.Fatalf("backup contents: %v %+v", err, un)
+	}
+}
+
 // check validates the config and secrets and does nothing else.
 func TestCheck(t *testing.T) {
 	cfg, db := setup(t, true)

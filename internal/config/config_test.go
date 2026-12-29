@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/al-maisan/newsagent/internal/store"
 )
 
 func write(t *testing.T, s string) string {
@@ -47,8 +49,16 @@ func TestLoadDefaults(t *testing.T) {
 		t.Fatalf("max_ping_age 6h: %v %+v", err, c3)
 	}
 	if c.LLM.Model != "claude-opus-5-5" || c.HN.TopN != 30 || time.Duration(c.MaxAge) != 48*time.Hour || c.Thresholds.Urgent != 9 ||
-		time.Duration(c.Thresholds.MaxPingAge) != 12*time.Hour {
+		time.Duration(c.Thresholds.MaxPingAge) != 12*time.Hour || c.BackupDir != "/var/lib/newsagent/backups" {
 		t.Fatalf("defaults not applied: %+v", c)
+	}
+	c5, err := Load(write(t, `{"db_path":"rel/data/news.db","llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+	if err != nil {
+		t.Fatalf("relative db_path: %v", err)
+	}
+	abs, _ := filepath.Abs("rel/data/news.db")
+	if want := store.BackupDir(abs); c5.BackupDir != want {
+		t.Fatalf("relative db_path backup_dir=%q, want %q", c5.BackupDir, want)
 	}
 }
 
@@ -73,6 +83,8 @@ func TestLoadErrors(t *testing.T) {
 		"drop twice":      `{"filter":{"drop":["Promo code","promo  CODE"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"drop control":    `{"filter":{"drop":["a\u0000b"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"drop too many":   `{"filter":{"drop":[` + strings.Repeat(`"ab",`, maxDrop) + `"cd"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"backup outside":  `{"db_path":"/var/lib/newsagent/newsagent.db","backup_dir":"/var/backups/newsagent","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"backup relative": `{"db_path":"/var/lib/newsagent/newsagent.db","backup_dir":"backups","llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 	}
 	for name, cfg := range cases {
 		if _, err := Load(write(t, cfg), env(baseEnv)); err == nil {
