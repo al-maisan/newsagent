@@ -75,7 +75,7 @@ Items scoring 9 or higher are sent right away, at most 3 per poll, with repeats 
 
 ## Eval
 
-`newsagent eval` replays the newest 200 scored items from `db_path` through the current model and thresholds, without sending Telegram messages or changing stored scores. It prints:
+`newsagent eval` replays the newest 200 scored items from `db_path` through the current model and thresholds, without sending Telegram messages or changing stored scores. It uses a separate model call without reader feedback (the stored votes are the labels being scored), passes the stored recent ping titles and digest titles as `already_reported` / `already_sent`, and replays each item with the age it had when it was fetched instead of its age today. Digest candidates follow `PendingDigest`: priority `"digest"` items first (up to 30), then all other items scoring at least `thresholds.digest` regardless of duplicate or steering flags. It prints:
 - agreement with liked/disliked feedback (old vs new, plus average scores);
 - ping and digest threshold overlap;
 - duplicate flags missed or newly raised compared with stored scores;

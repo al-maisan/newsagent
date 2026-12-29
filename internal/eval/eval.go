@@ -39,12 +39,19 @@ func (u *Usage) Record(ci llm.CallInfo) {
 
 // Options configures one eval run.
 type Options struct {
-	Batch       int // items per scoring call (0: 25)
-	UrgentScore int
-	DigestScore int
-	DigestMax   int // most digest candidates to pass to Digest (0: 80)
-	Bias        map[string]int
-	Usage       *Usage
+	Batch           int // items per scoring call (0: 25)
+	UrgentScore     int
+	DigestScore     int
+	DigestMax       int // most digest candidates to pass to Digest (0: 80)
+	DigestMaxAlways int // most priority "digest" items first (0: 30)
+	Bias            map[string]int
+	// Reported and Sent are the stored ping/digest titles passed to the
+	// model as already_reported/already_sent, matching production context.
+	Reported []string
+	Sent     []string
+	// Now is the reference time for replaying item ages; zero means time.Now.
+	Now   time.Time
+	Usage *Usage
 }
 
 // Report is the result of comparing a replay with the stored database.
@@ -103,15 +110,33 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 	if digestMax <= 0 {
 		digestMax = 80
 	}
+	digestMaxAlways := opts.DigestMaxAlways
+	if digestMaxAlways <= 0 {
+		digestMaxAlways = 30
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
 	rep.Items = len(items)
 	byID := make(map[int64]store.EvalItem, len(items))
 	var nonX, x []store.Item
 	for _, it := range items {
 		byID[it.ID] = it
-		if it.Item.Source == "x" {
-			x = append(x, it.Item)
+		item := it.Item
+		// Replay the age the item had when it was fetched/scored, not its
+		// age today (items in the database can be up to 30 days old).
+		if !it.FetchedAt.IsZero() && !item.Published.IsZero() {
+			age := it.FetchedAt.Sub(item.Published)
+			if age < 0 {
+				age = 0
+			}
+			item.Published = now.Add(-age)
+		}
+		if item.Source == "x" {
+			x = append(x, item)
 		} else {
-			nonX = append(nonX, it.Item)
+			nonX = append(nonX, item)
 		}
 		if it.UrgentSent {
 			rep.StoredPings++
@@ -126,7 +151,7 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		for start := 0; start < len(group); start += batch {
 			chunk := group[start:min(start+batch, len(group))]
 			t := time.Now()
-			got, err := model.Score(ctx, chunk, nil)
+			got, err := model.Score(ctx, chunk, opts.Reported)
 			rep.ScoreCalls++
 			rep.ScoreTime += time.Since(t)
 			if err != nil {
@@ -154,8 +179,8 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		oldScore, newScore := it.Item.Score, sc.Score
 		oldPing := oldScore >= opts.UrgentScore && !it.Duplicate && !it.Steering
 		newPing := newScore >= opts.UrgentScore && !sc.Duplicate && !sc.Steering
-		oldDigest := oldScore >= opts.DigestScore && !it.Duplicate && !it.Steering
-		newDigest := newScore >= opts.DigestScore && !sc.Duplicate && !sc.Steering
+		oldDigest := digestCandidate(it.Item, oldScore, opts.DigestScore)
+		newDigest := digestCandidate(it.Item, newScore, opts.DigestScore)
 		if oldPing {
 			rep.OldPings++
 		}
@@ -190,8 +215,8 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 			continue
 		}
 		rep.FeedbackVotes++
-		oldSurfaced := oldScore >= opts.DigestScore && !it.Duplicate && !it.Steering
-		newSurfaced := newScore >= opts.DigestScore && !sc.Duplicate && !sc.Steering
+		oldSurfaced := digestCandidate(it.Item, oldScore, opts.DigestScore)
+		newSurfaced := digestCandidate(it.Item, newScore, opts.DigestScore)
 		if it.Vote > 0 {
 			rep.Liked++
 			oldLikedSum += float64(oldScore)
@@ -227,26 +252,39 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		rep.NewDislikedAvg = newDislikedSum / float64(rep.Disliked)
 	}
 
-	var cands []store.EvalItem
+	var priority, rest []store.EvalItem
 	for _, it := range items {
 		sc, ok := scores[it.ID]
 		if !ok {
 			continue
 		}
-		if it.Item.Priority == store.PriorityDigest || (sc.Score >= opts.DigestScore && !sc.Duplicate && !sc.Steering) {
-			cands = append(cands, it)
+		if it.Item.Priority == store.PriorityDigest {
+			priority = append(priority, it)
+		} else if sc.Score >= opts.DigestScore {
+			rest = append(rest, it)
 		}
 	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		si, sj := scores[cands[i].ID].Score, scores[cands[j].ID].Score
-		if si != sj {
-			return si > sj
-		}
-		return cands[i].ID < cands[j].ID
-	})
-	if len(cands) > digestMax {
-		cands = cands[:digestMax]
+	// PendingDigest order: priority "digest" items first (at most
+	// DigestMaxAlways), then all other items scoring at least DigestScore,
+	// each ordered by score descending, id ascending.
+	byScore := func(list []store.EvalItem) {
+		sort.SliceStable(list, func(i, j int) bool {
+			si, sj := scores[list[i].ID].Score, scores[list[j].ID].Score
+			if si != sj {
+				return si > sj
+			}
+			return list[i].ID < list[j].ID
+		})
 	}
+	byScore(priority)
+	byScore(rest)
+	if len(priority) > min(digestMaxAlways, digestMax) {
+		priority = priority[:min(digestMaxAlways, digestMax)]
+	}
+	if rem := digestMax - len(priority); len(rest) > rem {
+		rest = rest[:rem]
+	}
+	cands := append(priority, rest...)
 	rep.DigestCandidates = len(cands)
 	shown := map[int64]bool{}
 	if len(cands) > 0 {
@@ -256,7 +294,7 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 			itemList[i] = cands[i].Item
 		}
 		t := time.Now()
-		sections, skipped, err := model.Digest(ctx, itemList, nil)
+		sections, skipped, err := model.Digest(ctx, itemList, opts.Sent)
 		rep.DigestCalls++
 		rep.DigestTime += time.Since(t)
 		if err != nil {
@@ -285,6 +323,12 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		rep.Usage = *opts.Usage
 	}
 	return rep, nil
+}
+
+// digestCandidate matches PendingDigest: priority "digest" items always count
+// and all others count from DigestScore up, regardless of duplicate/steering.
+func digestCandidate(it store.Item, score, digestScore int) bool {
+	return it.Priority == store.PriorityDigest || score >= digestScore
 }
 
 // String formats a human-readable eval report.

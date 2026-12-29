@@ -1081,6 +1081,7 @@ func (s *Store) Feedback(ctx context.Context, limit int) (liked, disliked []stri
 // offline eval harness.
 type EvalItem struct {
 	Item
+	FetchedAt  time.Time
 	Duplicate  bool
 	Steering   bool
 	UrgentSent bool
@@ -1093,7 +1094,7 @@ type EvalItem struct {
 // markers and feedback votes. Items filter.drop marked are left out.
 func (s *Store) EvalItems(ctx context.Context, limit int) ([]EvalItem, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT i.id, i.source, i.ext_id, i.title, i.url, i.discuss_url, i.author, i.text,
-		i.published_at, COALESCE(i.score, 0), i.summary, i.priority, i.mention, i.points IS NOT NULL,
+		i.published_at, i.fetched_at, COALESCE(i.score, 0), i.summary, i.priority, i.mention, i.points IS NOT NULL,
 		COALESCE(i.points, 0), COALESCE(i.comments, 0), COALESCE(i.reposts, 0),
 		i.duplicate, i.steering, (i.urgent_sent_at IS NOT NULL AND i.urgent_rejected = 0),
 		(i.digest_sent_at IS NOT NULL OR i.hourly_sent_at IS NOT NULL), COALESCE(f.vote, 0)
@@ -1106,10 +1107,10 @@ func (s *Store) EvalItems(ctx context.Context, limit int) ([]EvalItem, error) {
 	var out []EvalItem
 	for rows.Next() {
 		var ev EvalItem
-		var pub int64
+		var pub, fetched int64
 		var mention, dup, steering, urgent, digest, vote int
 		if err := rows.Scan(&ev.ID, &ev.Source, &ev.ExtID, &ev.Title, &ev.URL, &ev.DiscussURL, &ev.Author, &ev.Text,
-			&pub, &ev.Score, &ev.Summary, &ev.Priority, &mention, &ev.Metrics,
+			&pub, &fetched, &ev.Score, &ev.Summary, &ev.Priority, &mention, &ev.Metrics,
 			&ev.Points, &ev.Comments, &ev.Reposts, &dup, &steering, &urgent, &digest, &vote); err != nil {
 			return nil, err
 		}
@@ -1121,6 +1122,9 @@ func (s *Store) EvalItems(ctx context.Context, limit int) ([]EvalItem, error) {
 		ev.Vote = vote
 		if pub > 0 {
 			ev.Published = time.Unix(pub, 0).UTC()
+		}
+		if fetched > 0 {
+			ev.FetchedAt = time.Unix(fetched, 0).UTC()
 		}
 		out = append(out, ev)
 	}

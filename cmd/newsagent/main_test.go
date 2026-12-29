@@ -130,6 +130,12 @@ func TestEvalCommand(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.RecordMessage(context.Background(), store.Sent{MessageID: 10, Items: []int64{un[0].ID}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ApplyVotes(context.Background(), []store.Vote{{MessageID: 10, Value: 1, At: now}}, 10); err != nil {
+		t.Fatal(err)
+	}
 	st.Close()
 	scoreOut := `{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"items":[{"id":1,"score":8,"summary":"s","duplicate":false,"steering":false},{"id":2,"score":3,"summary":"s","duplicate":false,"steering":false}]},"usage":{"input_tokens":100,"output_tokens":20},"total_cost_usd":0.005}`
 	digestOut := `{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"sections":[{"heading":"Tech","entries":[{"text":"Line","item_ids":[1]}]}],"skipped_ids":[]},"usage":{"input_tokens":50,"output_tokens":10},"total_cost_usd":0.002}`
@@ -139,13 +145,13 @@ func TestEvalCommand(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "digest"), []byte(digestOut), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nd=" + dir + "\ncat > \"$d/stdin\"\nif grep -q '\"already_sent\"' \"$d/stdin\"; then cat \"$d/digest\"; else cat \"$d/score\"; fi\n"
+	script := "#!/bin/sh\nd=" + dir + "\ncat > \"$d/stdin\"\nif grep -q '\"already_sent\"' \"$d/stdin\"; then cp \"$d/stdin\" \"$d/digest-in\"; cat \"$d/digest\"; else cp \"$d/stdin\" \"$d/score-in\"; cat \"$d/score\"; fi\n"
 	bin := filepath.Join(dir, "claude")
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	cfg := filepath.Join(dir, "c.json")
-	c := fmt.Sprintf(`{"db_path":%q,"llm":{"claude_path":%q,"home_dir":%q,"interests":"tech"},"telegram":{"chat_id":"%d"}}`, db, bin, dir, reader)
+	c := fmt.Sprintf(`{"db_path":%q,"llm":{"claude_path":%q,"home_dir":%q,"interests":"tech"},"telegram":{"chat_id":"%d","feedback":true}}`, db, bin, dir, reader)
 	if err := os.WriteFile(cfg, []byte(c), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +173,20 @@ func TestEvalCommand(t *testing.T) {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("eval output lacks %q:\n%s", want, out)
 		}
+	}
+	scoreIn, err := os.ReadFile(filepath.Join(dir, "score-in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(scoreIn), "reader_feedback") {
+		t.Fatalf("eval leaked reader feedback into scoring:\n%s", scoreIn)
+	}
+	digestIn, err := os.ReadFile(filepath.Join(dir, "digest-in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(digestIn), `"already_sent":[]`) || !strings.Contains(string(scoreIn), `"already_reported":["Important"]`) {
+		t.Fatalf("eval context not passed to model:\nscore: %s\ndigest: %s", scoreIn, digestIn)
 	}
 }
 

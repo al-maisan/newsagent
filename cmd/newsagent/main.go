@@ -236,17 +236,34 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 	case "hourly":
 		return a.Digest(ctx, store.Hourly)
 	case "eval":
+		now := time.Now()
 		var usage eval.Usage
-		claude.OnCall = usage.Record
+		// Separate from production scoring: no reader_feedback (the eval
+		// items and votes are the labels being measured), fixed replay clock.
+		evalClaude := *claude
+		evalClaude.Feedback = nil
+		evalClaude.OnCall = usage.Record
+		evalClaude.Now = func() time.Time { return now }
 		items, err := st.EvalItems(ctx, 200)
 		if err != nil {
 			return fmt.Errorf("eval items: %w", err)
 		}
-		rep, err := eval.Run(ctx, claude, items, eval.Options{
+		reported, err := a.ScoreReportedTitles(ctx, now)
+		if err != nil {
+			return fmt.Errorf("eval reported titles: %w", err)
+		}
+		sent, err := a.SentTitles(ctx, false, now)
+		if err != nil {
+			return fmt.Errorf("eval sent titles: %w", err)
+		}
+		rep, err := eval.Run(ctx, &evalClaude, items, eval.Options{
 			Batch:       cfg.LLM.ScoreBatch,
 			UrgentScore: cfg.Thresholds.Urgent,
 			DigestScore: cfg.Thresholds.Digest,
 			Bias:        cfg.Thresholds.Bias,
+			Reported:    reported,
+			Sent:        sent,
+			Now:         now,
 			Usage:       &usage,
 		})
 		if err != nil {
