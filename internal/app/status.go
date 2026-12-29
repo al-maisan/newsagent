@@ -13,14 +13,14 @@ import (
 )
 
 const (
-	kvLastPoll      = "status:last_poll"
-	kvLastDigest    = "status:last_digest"
-	kvLastHourly    = "status:last_hourly"
-	kvLastFeedback  = "status:last_feedback"
-	kvLastError     = "status:last_error"
-	kvPollFailing   = "status:poll_failing_since"
-	kvDigestFailing = "status:digest_failing_since"
-	kvSourceStatus  = "status:source:"
+	kvLastPoll        = "status:last_poll"
+	kvLastDigest      = "status:last_digest"
+	kvLastHourly      = "status:last_hourly"
+	kvLastFeedback    = "status:last_feedback"
+	kvLastError       = "status:last_error"
+	kvPollFailing     = "status:poll_failing_since"
+	kvDigestFailing   = "status:digest_failing_since"
+	kvSourceStatus    = "status:source:"
 	AlarmPoll         = "poll_stale"
 	AlarmDigest       = "digest_stale"
 	AlarmSourcePrefix = "source:"
