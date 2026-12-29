@@ -382,6 +382,170 @@ func TestPollLaterBatchSeesPendingUrgent(t *testing.T) {
 	}
 }
 
+func TestPollStatusAndHeartbeat(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"Huge": 10}}
+	a, _ := newApp(t, m, []store.Item{item("1", "Huge")})
+	beats := 0
+	a.Heartbeat = func(context.Context) error { beats++; return nil }
+	ctx := context.Background()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if beats != 1 {
+		t.Fatalf("heartbeat calls after poll: %d", beats)
+	}
+	out, err := a.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "last successful poll:") || strings.Contains(out, "last successful poll:     never") {
+		t.Fatalf("status lacks poll success:\n%s", out)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if beats != 2 {
+		t.Fatalf("heartbeat calls after digest: %d", beats)
+	}
+	if v, _ := a.Store.Get(ctx, kvLastDigest); v == "" {
+		t.Fatal("digest success not recorded")
+	}
+}
+
+func TestStalePollAlarm(t *testing.T) {
+	ctx := context.Background()
+	clock := now
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.Now = func() time.Time { return clock }
+	a.PollAfter = time.Hour
+	a.Sources = []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		return nil, nil, errors.New("feed down")
+	}}}
+	if err := a.Poll(ctx); err == nil {
+		t.Fatal("want poll error")
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("alarm too early: %q", *sent)
+	}
+	clock = now.Add(time.Hour)
+	if err := a.Poll(ctx); err == nil {
+		t.Fatal("want poll error")
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "No successful poll") {
+		t.Fatalf("want stale poll alarm, got %q", *sent)
+	}
+	a.Sources = nil
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := a.Store.Get(ctx, kvAlarm+AlarmPoll); v != "" {
+		t.Fatalf("alarm not cleared: %q", v)
+	}
+	if v, _ := a.Store.Get(ctx, kvLastPoll); v == "" {
+		t.Fatal("poll success not recorded")
+	}
+}
+
+func TestStaleDigestAlarm(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.DigestAfter = 26 * time.Hour
+	if err := a.Store.Set(ctx, kvLastDigest, fmt.Sprint(now.Add(-27*time.Hour).Unix())); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "No successful digest") {
+		t.Fatalf("want stale digest alarm, got %q", *sent)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := a.Store.Get(ctx, kvAlarm+AlarmDigest); v != "" {
+		t.Fatalf("digest alarm not cleared: %q", v)
+	}
+}
+
+func TestSourceFailureAlarm(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.SourceFailures = 2
+	a.Sources = []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		return nil, nil, errors.New("403")
+	}}}
+	for range 2 {
+		if err := a.Poll(ctx); err == nil {
+			t.Fatal("want poll error")
+		}
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "Source keeps failing: feed") || !strings.Contains((*sent)[0], "2 times") {
+		t.Fatalf("want source alarm, got %q", *sent)
+	}
+	out, err := a.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "1 failing") || !strings.Contains(out, "feed: 2 failures") || !strings.Contains(out, "last error:") {
+		t.Fatalf("status lacks failure details:\n%s", out)
+	}
+	a.Sources = []Source{{Name: "feed", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		return []store.Item{item("1", "Fresh")}, nil, nil
+	}}}
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := a.Store.Get(ctx, kvAlarm+AlarmSourcePrefix+"feed"); v != "" {
+		t.Fatalf("source alarm not cleared: %q", v)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("unexpected alarm on recovery: %q", *sent)
+	}
+}
+
+func TestWatchdogAlarmsDeadPollTimer(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.PollAfter = time.Hour
+	if err := a.Store.Set(ctx, kvLastPoll, fmt.Sprint(now.Add(-2*time.Hour).Unix())); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Watchdog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "No successful poll") {
+		t.Fatalf("watchdog alarm: %q", *sent)
+	}
+}
+
+func TestHourlyDigestDoesNotMaskStaleDaily(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.DigestAfter = 26 * time.Hour
+	old := now.Add(-27 * time.Hour).Unix()
+	if err := a.Store.Set(ctx, kvLastDigest, fmt.Sprint(old)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(ctx, store.Hourly); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := a.Store.Get(ctx, kvLastHourly); v == "" {
+		t.Fatal("hourly success not recorded")
+	}
+	if v, _ := a.Store.Get(ctx, kvLastDigest); v != fmt.Sprint(old) {
+		t.Fatalf("hourly digest overwrote daily timestamp: %q", v)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "No successful digest") {
+		t.Fatalf("want stale daily alarm after hourly run, got %q", *sent)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := a.Store.Get(ctx, kvAlarm+AlarmDigest); v != "" {
+		t.Fatalf("daily digest did not clear alarm: %q", v)
+	}
+}
+
 func TestPollReportsPingsFromLastWeek(t *testing.T) {
 	m := &fakeModel{scores: map[string]int{"First": 10, "Second": 10, "Third": 10}}
 	clock := now

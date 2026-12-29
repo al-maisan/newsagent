@@ -78,6 +78,49 @@ func TestStore(t *testing.T) {
 	}
 }
 
+func TestCounts(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "1", Title: "one", URL: "https://e/1"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Counts(ctx, PingRules{MinScore: 9}, 6, now)
+	if err != nil || c.Items != 1 || c.Unscored != 1 || c.PendingPings != 0 || c.PendingDigests != 0 {
+		t.Fatalf("unscored counts: %+v %v", c, err)
+	}
+	un, _ := s.Unscored(ctx, now.Add(-time.Hour), 10)
+	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.Counts(ctx, PingRules{MinScore: 9}, 6, now)
+	if err != nil || c.Unscored != 0 || c.PendingPings != 1 || c.PendingDigests != 1 {
+		t.Fatalf("scored counts: %+v %v", c, err)
+	}
+	if err := s.MarkUrgentSent(ctx, un[0].ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, now); c.PendingPings != 0 {
+		t.Fatalf("ping not cleared: %+v", c)
+	}
+	// Steering and duplicate flags do not hide items from the digest backlog,
+	// matching PendingDigest (steering items can still reach the digest).
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "2", Title: "two", URL: "https://e/2"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	un, _ = s.Unscored(ctx, now.Add(-time.Hour), 10)
+	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 8, Steering: true, Duplicate: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, now); c.PendingPings != 0 || c.PendingDigests != 2 {
+		t.Fatalf("digest backlog with steering item: %+v", c)
+	}
+}
+
 func TestUrgentTitlesWindows(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "t.db"))

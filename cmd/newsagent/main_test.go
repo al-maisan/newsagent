@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -106,6 +107,26 @@ func TestUsage(t *testing.T) {
 		if err := run(args, getenv, "http://127.0.0.1:1", nil); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%q: err=%v", args, err)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHeartbeatRedactsURL(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})}
+	if err := heartbeat(context.Background(), client, "https://hc.example/ping/secret-token"); err == nil || strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("heartbeat error leaked URL token: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	if err := heartbeat(context.Background(), srv.Client(), srv.URL+"/secret-token"); err == nil || strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("heartbeat status error leaked URL token: %v", err)
 	}
 }
 

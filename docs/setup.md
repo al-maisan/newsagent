@@ -124,7 +124,7 @@ sudo systemctl start newsagent-poll.service; sudo journalctl -u newsagent-poll -
 ```
 
 ```sh
-sudo systemctl enable --now newsagent-poll.timer newsagent-digest.timer
+sudo systemctl enable --now newsagent-poll.timer newsagent-digest.timer newsagent-watchdog.timer
 ```
 
 Optional hourly mode (short updates 09:00–23:00). With `digest.each_item_once` (the default) each item still appears in one message only, so the 08:00 digest holds the overnight news and the 18:00 digest only what came in after the 17:00 update (often little or nothing); set it to `false` to make the dailies recap the hourly updates:
@@ -222,7 +222,8 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 
 ## Operations
 
-- Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -f`
+- Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -u newsagent-watchdog -f`
+- Status: `sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent status` (last successful runs including separate daily/hourly digest times, pending backlog, today's X and twitterapi.io reads, source failures, last error)
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 
@@ -286,5 +287,9 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | `thresholds.rescore_hn_points` / `thresholds.rescore_x_likes` | `200` / `0` | an item that scored below `thresholds.digest` is scored once more when it had fewer than this many HN points / X likes when scored and a later fetch shows at least that many (within 48 hours of its first fetch; `0`: off). A re-scored item can reach the digest but never pings. Engagement numbers only go up. X posts are rarely fetched twice (only new posts are read; a known post mostly comes back through a repost), so X likes mostly stay at their first value and `rescore_x_likes` will rarely fire |
 | `telegram.chat_id` | — (required) | chat to send to: a number (negative for groups) or `@channelname` |
 | `telegram.feedback` | `false` | add 👍/👎 buttons, read your taps on them, 👍/👎 reactions and `/good`/`/bad` replies on pings (and digest messages with at most 3 items), number digest lines for `/good 3 7` / `/bad 5` votes and use them in scoring (see [Feedback](#feedback-optional)); needs a private `chat_id` (a positive number), a bot token **only newsagent uses** and `newsagent-feedback.timer` |
+| `alarms.poll_after` | `1h` | alarm when no poll has succeeded for this long (`0`: off); repeated every 6 hours until a poll succeeds; checked by poll, digest and the watchdog timer |
+| `alarms.digest_after` | `26h` | alarm when no daily digest has succeeded for this long (`0`: off; hourly updates tracked separately); repeated every 6 hours until a daily digest succeeds; checked by poll, digest and the watchdog timer |
+| `alarms.source_failures` | `3` | alarm when a source's fetch fails this many times in a row (`0`: off); cleared when it succeeds |
+| `alarms.heartbeat_url` | `""` | optional http(s) URL requested after every successful poll or digest, for external host-down monitoring; must resolve to a public address |
 
-The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). The poll timer runs at :07/:22/:37/:52, off the full and half hour, when twitterapi.io searches are most likely to fail.
+The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). `newsagent-watchdog.timer` runs the stale-run checks every 15 minutes, so a stopped poll or digest timer still raises an alarm. The poll timer runs at :07/:22/:37/:52, off the full and half hour, when twitterapi.io searches are most likely to fail.
