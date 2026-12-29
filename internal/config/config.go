@@ -232,7 +232,11 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	if c.BackupDir == "" {
-		c.BackupDir = store.BackupDir(c.DBPath)
+		abs, err := filepath.Abs(c.DBPath)
+		if err != nil {
+			return nil, fmt.Errorf("db_path: %w", err)
+		}
+		c.BackupDir = store.BackupDir(abs)
 	}
 	c.Secrets = Secrets{
 		ClaudeOAuthToken: getenv("CLAUDE_CODE_OAUTH_TOKEN"),
@@ -256,10 +260,14 @@ func (c *Config) validate() error {
 	check(c.DBPath != "", "db_path is empty")
 	check(filepath.IsAbs(c.BackupDir), "backup_dir must be an absolute path")
 	if c.DBPath != "" {
-		dbDir := filepath.Clean(filepath.Dir(c.DBPath))
-		rel, err := filepath.Rel(dbDir, filepath.Clean(c.BackupDir))
-		check(err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)),
-			fmt.Sprintf("backup_dir must be inside the database directory %q", dbDir))
+		dbDir, err := filepath.Abs(filepath.Dir(c.DBPath))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("db_path: %w", err))
+		} else {
+			rel, err := filepath.Rel(dbDir, filepath.Clean(c.BackupDir))
+			check(err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)),
+				fmt.Sprintf("backup_dir must be inside the database directory %q", dbDir))
+		}
 	}
 	check(c.MaxAge > 0 && time.Duration(c.MaxAge) < store.Retention,
 		fmt.Sprintf("max_age must be > 0 and < %s (items are pruned after that)", store.Retention))

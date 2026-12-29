@@ -601,7 +601,7 @@ func TestDigestKinds(t *testing.T) {
 }
 
 func TestMigrateConcurrent(t *testing.T) {
-	for round := range 20 {
+	for round := range 30 {
 		path := filepath.Join(t.TempDir(), "old.db")
 		db, err := sql.Open("sqlite", path)
 		if err != nil {
@@ -616,8 +616,8 @@ func TestMigrateConcurrent(t *testing.T) {
 			t.Fatal(err)
 		}
 		db.Close()
-		errs := make(chan error, 4)
-		for range 4 {
+		errs := make(chan error, 8)
+		for range 8 {
 			go func() {
 				s, err := Open(path)
 				if err == nil {
@@ -626,7 +626,31 @@ func TestMigrateConcurrent(t *testing.T) {
 				errs <- err
 			}()
 		}
-		for range 4 {
+		for range 8 {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: concurrent open: %v", round, err)
+			}
+		}
+		if snaps, _ := filepath.Glob(path + ".pre-migrate-*"); len(snaps) != 1 {
+			t.Fatalf("round %d: concurrent opens took %d snapshots: %v", round, len(snaps), snaps)
+		}
+	}
+}
+
+func TestOpenConcurrentFresh(t *testing.T) {
+	for round := range 30 {
+		path := filepath.Join(t.TempDir(), "new.db")
+		errs := make(chan error, 8)
+		for range 8 {
+			go func() {
+				s, err := Open(path)
+				if err == nil {
+					s.Close()
+				}
+				errs <- err
+			}()
+		}
+		for range 8 {
 			if err := <-errs; err != nil {
 				t.Fatalf("round %d: concurrent open: %v", round, err)
 			}

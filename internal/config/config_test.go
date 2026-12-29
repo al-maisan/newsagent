@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/al-maisan/newsagent/internal/store"
 )
 
 func write(t *testing.T, s string) string {
@@ -49,6 +51,14 @@ func TestLoadDefaults(t *testing.T) {
 	if c.LLM.Model != "claude-opus-5-5" || c.HN.TopN != 30 || time.Duration(c.MaxAge) != 48*time.Hour || c.Thresholds.Urgent != 9 ||
 		time.Duration(c.Thresholds.MaxPingAge) != 12*time.Hour || c.BackupDir != "/var/lib/newsagent/backups" {
 		t.Fatalf("defaults not applied: %+v", c)
+	}
+	c5, err := Load(write(t, `{"db_path":"rel/data/news.db","llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+	if err != nil {
+		t.Fatalf("relative db_path: %v", err)
+	}
+	abs, _ := filepath.Abs("rel/data/news.db")
+	if want := store.BackupDir(abs); c5.BackupDir != want {
+		t.Fatalf("relative db_path backup_dir=%q, want %q", c5.BackupDir, want)
 	}
 }
 

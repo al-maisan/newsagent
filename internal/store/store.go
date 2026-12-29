@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -168,6 +169,12 @@ func OpenContext(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	unlock, err := lockDB(ctx, path+".migrate.lock")
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("lock db: %w", err)
+	}
+	defer unlock()
 	if err := checkIntegrity(ctx, db, `PRAGMA quick_check`); err != nil {
 		db.Close()
 		return nil, err
@@ -190,12 +197,41 @@ func OpenContext(ctx context.Context, path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
-	}
-	if err := migrate(ctx, db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
+		if err := migrate(ctx, db); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate: %w", err)
+		}
 	}
 	return &Store{db: db}, nil
+}
+
+// lockDB takes an exclusive advisory lock on path, retrying until it is free
+// or ctx is done. It serializes schema setup, migration checks, snapshots and
+// migrations across concurrent Opens in one or several processes.
+func lockDB(ctx context.Context, path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			f.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 // IntegrityCheck runs SQLite's full PRAGMA integrity_check.
@@ -288,7 +324,19 @@ func needsMigration(ctx context.Context, db *sql.DB) (bool, error) {
 // snapshotBeforeMigrate saves a copy next to the database before migrate
 // changes its schema, so an interrupted or bad upgrade can be rolled back.
 func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string) error {
-	dst := path + ".pre-migrate-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	prefix := filepath.Join(filepath.Dir(path), filepath.Base(path)+".pre-migrate-"+time.Now().UTC().Format("20060102T150405.000000000Z")+"-")
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(prefix)+"*")
+	if err != nil {
+		return fmt.Errorf("pre-migration snapshot: %w", err)
+	}
+	dst := f.Name()
+	if err := f.Close(); err != nil {
+		os.Remove(dst)
+		return fmt.Errorf("pre-migration snapshot: %w", err)
+	}
+	if err := os.Remove(dst); err != nil {
+		return fmt.Errorf("pre-migration snapshot: %w", err)
+	}
 	if err := vacuumInto(ctx, db, dst); err != nil {
 		return fmt.Errorf("pre-migration snapshot: %w", err)
 	}

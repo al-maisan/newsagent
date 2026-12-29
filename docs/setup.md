@@ -228,9 +228,9 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 
 ### Backup and restore
 
-`newsagent backup` writes a timestamped consistent copy of the database to `backup_dir` (default `<directory of db_path>/backups`, i.e. `/var/lib/newsagent/backups` by default), mode 0600. The backup uses SQLite's `VACUUM INTO`, so it is safe while other units use the database, and runs a full `PRAGMA integrity_check` first. `backup_dir` must be inside the database directory because the systemd services run as a dynamic user that can only write there; a custom path outside it needs a systemd drop-in giving the service access. `newsagent-backup.timer` runs it daily at 03:30 Istanbul time; enable it with `sudo systemctl enable --now newsagent-backup.timer`. Old backups are not deleted automatically.
+`newsagent backup` writes a timestamped consistent copy of the database to `backup_dir` (default `<directory of db_path>/backups`, resolved to an absolute path even when `db_path` is relative, i.e. `/var/lib/newsagent/backups` by default), mode 0600. The backup uses SQLite's `VACUUM INTO`, so it is safe while other units use the database, and runs a full `PRAGMA integrity_check` first. `backup_dir` must be inside the database directory because the systemd services run as a dynamic user that can only write there; a custom path outside it needs a systemd drop-in giving the service access. `newsagent-backup.timer` runs it daily at 03:30 Istanbul time; enable it with `sudo systemctl enable --now newsagent-backup.timer`. Old backups are not deleted automatically.
 
-Before a schema migration, `newsagent` also saves a snapshot next to the database named `newsagent.db.pre-migrate-<timestamp>` (mode 0600). Every open runs a fast `PRAGMA quick_check`; a failed integrity check stops startup before the database is touched or migrated.
+Before a schema migration, `newsagent` also saves a snapshot next to the database named `newsagent.db.pre-migrate-<timestamp>-<random>` (mode 0600). Every open runs a fast `PRAGMA quick_check`; a failed integrity check stops startup before the database is touched or migrated. Schema setup and migration are serialized with a `.migrate.lock` file next to the database, so concurrent opens run them once.
 
 To restore a backup, stop all newsagent units, copy the backup file over the database path, remove stale `-wal` and `-shm` files, then start the timers again:
 
@@ -247,7 +247,7 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | Key | Default | Meaning |
 |---|---|---|
 | `db_path` | `/var/lib/newsagent/newsagent.db` | SQLite database file |
-| `backup_dir` | `<dir of db_path>/backups` | directory where `newsagent backup` writes timestamped copies; must be absolute and inside the database directory (the default `/var/lib/newsagent` is the services' `StateDirectory`) |
+| `backup_dir` | `<dir of db_path>/backups` (resolved to an absolute path) | directory where `newsagent backup` writes timestamped copies; must be absolute and inside the database directory (the default `/var/lib/newsagent` is the services' `StateDirectory`) |
 | `timezone` | `UTC` | zone for times shown in digests |
 | `max_age` | `48h` | ignore items published earlier than this; must be under 30 days (the retention) |
 | `feeds` | `[]` | RSS/Atom feeds: `{"name": …, "url": …}`; names unique and not `hn` or `x`, URLs `http(s)://`. Add `"private": true` for a feed on a LAN/tailnet hostname (only for hosts you control); feeds given by IP address work without it. Only that feed may reach its private host: redirects from other feeds to it are refused. Add `"region": "brics"` or `"region": "world"` to put a feed into the BRICS quota (see `digest.brics_share`); a `world` feed needs at least one `brics` feed |
