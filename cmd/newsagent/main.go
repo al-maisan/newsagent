@@ -90,7 +90,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		if err := os.MkdirAll(cfg.BackupDir, 0o700); err != nil {
 			return fmt.Errorf("backup dir: %w", err)
 		}
-		st, err := store.Open(cfg.DBPath)
+		st, err := store.OpenContext(ctx, cfg.DBPath)
 		if err != nil {
 			return err
 		}
@@ -106,7 +106,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return nil
 	}
 
-	st, err := store.Open(cfg.DBPath)
+	st, err := store.OpenContext(ctx, cfg.DBPath)
 	if err != nil {
 		return err
 	}

@@ -131,7 +131,7 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 
 ## Reliability
 
-- **Database:** `newsagent` runs `PRAGMA integrity_check` before touching the database and saves a `newsagent.db.pre-migrate-<timestamp>` snapshot before applying schema migrations. `newsagent backup` writes a consistent online copy with `VACUUM INTO`; see [Backup and restore](setup.md#backup-and-restore).
+- **Database:** `newsagent` runs `PRAGMA quick_check` on open and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>` snapshot (mode 0600) before applying schema migrations. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
 - **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
 - **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours), so one batch that keeps failing can't block newer items.
 - **Sending:** an item is marked as sent only after Telegram accepts it, so failed sends are retried on the next run.

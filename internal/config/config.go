@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -201,7 +202,6 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	}
 	c := &Config{}
 	c.DBPath = "/var/lib/newsagent/newsagent.db"
-	c.BackupDir = "/var/lib/newsagent/backups"
 	c.MaxAge = Duration(48 * time.Hour)
 	c.Timezone = "UTC"
 	c.HN.TopN = 30
@@ -231,6 +231,9 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	if err := dec.Decode(c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if c.BackupDir == "" {
+		c.BackupDir = store.BackupDir(c.DBPath)
+	}
 	c.Secrets = Secrets{
 		ClaudeOAuthToken: getenv("CLAUDE_CODE_OAUTH_TOKEN"),
 		TelegramToken:    getenv("TELEGRAM_BOT_TOKEN"),
@@ -251,7 +254,13 @@ func (c *Config) validate() error {
 		}
 	}
 	check(c.DBPath != "", "db_path is empty")
-	check(strings.HasPrefix(c.BackupDir, "/"), "backup_dir must be an absolute path")
+	check(filepath.IsAbs(c.BackupDir), "backup_dir must be an absolute path")
+	if c.DBPath != "" {
+		dbDir := filepath.Clean(filepath.Dir(c.DBPath))
+		rel, err := filepath.Rel(dbDir, filepath.Clean(c.BackupDir))
+		check(err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)),
+			fmt.Sprintf("backup_dir must be inside the database directory %q", dbDir))
+	}
 	check(c.MaxAge > 0 && time.Duration(c.MaxAge) < store.Retention,
 		fmt.Sprintf("max_age must be > 0 and < %s (items are pruned after that)", store.Retention))
 	if _, err := time.LoadLocation(c.Timezone); err != nil {

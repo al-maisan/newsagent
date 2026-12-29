@@ -390,6 +390,9 @@ func TestBackup(t *testing.T) {
 	if err := s.Backup(ctx, dst); err != nil {
 		t.Fatal(err)
 	}
+	if fi, err := os.Stat(dst); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("backup mode: %v %v", fi, err)
+	}
 	if err := s.Backup(ctx, dst); err == nil {
 		t.Fatal("backup over an existing file must fail")
 	}
@@ -411,6 +414,11 @@ func TestIntegrityCheckRefusesCorruptDB(t *testing.T) {
 	}
 	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "integrity") {
 		t.Fatalf("corrupt db opened: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := OpenContext(ctx, filepath.Join(t.TempDir(), "new.db")); err == nil {
+		t.Fatal("canceled context opened a database")
 	}
 }
 
@@ -437,6 +445,9 @@ func TestMigrateSnapshot(t *testing.T) {
 	snaps, err := filepath.Glob(path + ".pre-migrate-*")
 	if err != nil || len(snaps) != 1 {
 		t.Fatalf("pre-migration snapshots: %v %v", snaps, err)
+	}
+	if fi, err := os.Stat(snaps[0]); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("snapshot mode: %v %v", fi, err)
 	}
 	bdb, err := sql.Open("sqlite", snaps[0])
 	if err != nil {

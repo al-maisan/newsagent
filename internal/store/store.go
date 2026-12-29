@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -149,24 +150,29 @@ const MaxPingChecks = 3
 // Store wraps the SQLite database.
 type Store struct{ db *sql.DB }
 
-// Open opens (and if needed creates) the database at path. Several units
-// may use it at the same time (the feedback unit runs every minute), so
-// transactions take the write lock when they begin (_txlock=immediate) and
-// wait up to busy_timeout for it: a transaction that read first and then
-// wrote would fail at once (SQLITE_BUSY) if another one wrote in between.
+// Open opens (and if needed creates) the database at path with a background
+// context. Production callers pass their run deadline with OpenContext.
 func Open(path string) (*Store, error) {
+	return OpenContext(context.Background(), path)
+}
+
+// OpenContext opens (and if needed creates) the database at path. Several
+// units may use it at the same time (the feedback unit runs every minute),
+// so transactions take the write lock when they begin (_txlock=immediate)
+// and wait up to busy_timeout for it: a transaction that read first and then
+// wrote would fail at once (SQLITE_BUSY) if another one wrote in between.
+func OpenContext(ctx context.Context, path string) (*Store, error) {
 	dsn := "file:" + path + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	ctx := context.Background()
-	if err := checkIntegrity(ctx, db); err != nil {
+	if err := checkIntegrity(ctx, db, `PRAGMA quick_check`); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
@@ -176,22 +182,29 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("check migrations: %w", err)
 	}
 	if need {
+		if err := checkIntegrity(ctx, db, `PRAGMA integrity_check`); err != nil {
+			db.Close()
+			return nil, err
+		}
 		if err := snapshotBeforeMigrate(ctx, db, path); err != nil {
 			db.Close()
 			return nil, err
 		}
 	}
-	if err := migrate(db); err != nil {
+	if err := migrate(ctx, db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return &Store{db: db}, nil
 }
 
-// checkIntegrity refuses to open a corrupt database, before schema setup or
-// migrations touch it.
-func checkIntegrity(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA integrity_check`)
+// IntegrityCheck runs SQLite's full PRAGMA integrity_check.
+func (s *Store) IntegrityCheck(ctx context.Context) error {
+	return checkIntegrity(ctx, s.db, `PRAGMA integrity_check`)
+}
+
+func checkIntegrity(ctx context.Context, db *sql.DB, pragma string) error {
+	rows, err := db.QueryContext(ctx, pragma)
 	if err != nil {
 		return fmt.Errorf("integrity check: %w", err)
 	}
@@ -286,17 +299,34 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string) error {
 // Backup writes a consistent online copy of the database to dst, which must
 // not exist yet. Other units may keep using the database while it runs.
 func (s *Store) Backup(ctx context.Context, dst string) error {
-	if _, err := os.Stat(dst); err == nil {
-		return fmt.Errorf("backup: %s already exists", dst)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := s.IntegrityCheck(ctx); err != nil {
 		return fmt.Errorf("backup: %w", err)
 	}
 	return vacuumInto(ctx, s.db, dst)
 }
 
+// vacuumInto writes dst with VACUUM INTO, chmods it to 0600 (SQLite uses the
+// process umask) and removes a partial file if the export fails.
 func vacuumInto(ctx context.Context, db *sql.DB, dst string) error {
-	_, err := db.ExecContext(ctx, `VACUUM INTO '`+strings.ReplaceAll(dst, "'", "''")+`'`)
-	return err
+	if _, err := os.Stat(dst); err == nil {
+		return fmt.Errorf("%s already exists", dst)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `VACUUM INTO '`+strings.ReplaceAll(dst, "'", "''")+`'`); err != nil {
+		os.Remove(dst)
+		return err
+	}
+	if err := os.Chmod(dst, 0o600); err != nil {
+		os.Remove(dst)
+		return fmt.Errorf("chmod backup: %w", err)
+	}
+	return nil
+}
+
+// BackupDir returns the default backup directory for a database path.
+func BackupDir(dbPath string) string {
+	return filepath.Join(filepath.Dir(dbPath), "backups")
 }
 
 // migrate adds columns that databases created by older versions lack.
@@ -307,8 +337,7 @@ func vacuumInto(ctx context.Context, db *sql.DB, dst string) error {
 // so units that start at the same time upgrade the database only once.
 // A new canon_url column is filled in for the stored items; they are not
 // linked as duplicates, only items stored later are.
-func migrate(db *sql.DB) error {
-	ctx := context.Background()
+func migrate(ctx context.Context, db *sql.DB) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
