@@ -13,9 +13,15 @@ binary=${NEWSAGENT_BIN:-/usr/local/bin/newsagent}
 [ -f "$candidate" ] || { echo "newsagent-apply-config: no such file: $candidate" >&2; exit 1; }
 candidate=$(readlink -f -- "$candidate")
 dir=$(dirname "$live")
-install -d -m 0755 "$dir"
+if [ ! -d "$dir" ]; then
+	install -d -m 0755 "$dir"
+fi
 tmp="$live.new.$$"
-trap 'rm -f "$tmp"' EXIT
+cleanup() {
+	rm -f "$tmp"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 1' HUP INT TERM
 
 install -m 0644 "$candidate" "$tmp"
 systemd-run --quiet --pipe --wait --collect -p "EnvironmentFile=$secrets" \
@@ -30,7 +36,7 @@ if [ -e "$live" ]; then
 	cp -p "$live" "$backup"
 fi
 mv -f "$tmp" "$live"
-trap - EXIT
+trap - EXIT HUP INT TERM
 if [ -n "$backup" ]; then
 	echo "installed $live (backup: $backup)"
 else

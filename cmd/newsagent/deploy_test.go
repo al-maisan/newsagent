@@ -30,7 +30,10 @@ func TestApplyConfigScript(t *testing.T) {
 	t.Run("valid candidate replaces live and keeps a backup", func(t *testing.T) {
 		dir := t.TempDir()
 		live := filepath.Join(dir, "etc", "newsagent", "config.json")
-		if err := os.MkdirAll(filepath.Dir(live), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(live), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Dir(live), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(live, []byte("old"), 0o640); err != nil {
@@ -72,6 +75,13 @@ exit 0
 		}
 		if info.Mode().Perm() != 0o644 {
 			t.Fatalf("live mode = %v, want 0644", info.Mode().Perm())
+		}
+		dirInfo, err := os.Stat(filepath.Dir(live))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("existing config dir mode = %v, want 0700", dirInfo.Mode().Perm())
 		}
 		backups, _ := filepath.Glob(live + ".bak-*")
 		if len(backups) != 1 {
@@ -123,6 +133,48 @@ exit 1
 		}
 		if leftovers, _ := filepath.Glob(live + ".*"); len(leftovers) != 0 {
 			t.Fatalf("leftover files after failed apply: %v", leftovers)
+		}
+	})
+
+	t.Run("terminated validation cleans up temp copy", func(t *testing.T) {
+		dir := t.TempDir()
+		live := filepath.Join(dir, "etc", "newsagent", "config.json")
+		if err := os.MkdirAll(filepath.Dir(live), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(live, []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		candidate := filepath.Join(dir, "candidate.json")
+		if err := os.WriteFile(candidate, []byte("new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		secrets := filepath.Join(dir, "secrets.env")
+		if err := os.WriteFile(secrets, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		binDir := filepath.Join(dir, "bin")
+		if err := os.Mkdir(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeScript(t, binDir, "systemd-run", `#!/bin/sh
+kill -TERM "$PPID"
+exit 1
+`)
+		env := append(os.Environ(),
+			"PATH="+binDir+":"+os.Getenv("PATH"),
+			"NEWSAGENT_CONFIG="+live,
+			"NEWSAGENT_SECRETS="+secrets,
+			"NEWSAGENT_BIN=/usr/local/bin/newsagent",
+		)
+		if out, err := runScript(t, script, env, candidate); err == nil {
+			t.Fatalf("apply succeeded after SIGTERM:\n%s", out)
+		}
+		if got, _ := os.ReadFile(live); string(got) != "old" {
+			t.Fatalf("live config changed to %q", got)
+		}
+		if leftovers, _ := filepath.Glob(live + ".*"); len(leftovers) != 0 {
+			t.Fatalf("leftover files after SIGTERM: %v", leftovers)
 		}
 	})
 }

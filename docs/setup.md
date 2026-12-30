@@ -227,6 +227,7 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 - Failed units: every `newsagent-*.service` has `OnFailure=newsagent-alert@%n.service`, which runs `newsagent-notify-failure`: a Telegram alert with host, unit, result and time (no log text), repeated at most every 6 hours per unit. It reads the bot token from `secrets.env` and `telegram.chat_id` directly from `config.json`, so it also alerts when a broken config stops the services; requires `curl`.
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Evaluate scoring/digest changes offline: point `db_path` at a copy of `/var/lib/newsagent/newsagent.db` (or a fixture database) and run `newsagent eval`; it replays the newest 200 scored items with their original age and stored ping/digest context, without reader feedback, and prints feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages are sent). Use a fake CLI via `llm.claude_path` to run without a Claude plan (the test suite does this).
+- Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 
 ### Changing the config
 
@@ -238,7 +239,6 @@ sudo /usr/local/sbin/newsagent-apply-config /tmp/newsagent-config.json
 ```
 
 `newsagent-apply-config` runs `newsagent check` with the live secrets in a transient unit, writes a timestamped `config.json.bak-YYYYMMDD-HHMMSS` backup, and atomically replaces `/etc/newsagent/config.json` only if validation passes. An invalid candidate exits nonzero and leaves the live config unchanged. For the first install (no live config yet), it skips the backup.
-- Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 
 ### Backup and restore
 
