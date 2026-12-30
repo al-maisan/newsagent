@@ -1,0 +1,51 @@
+#!/bin/sh
+# /usr/local/sbin/newsagent-notify-failure <unit>
+# Telegram alert when a newsagent systemd unit fails. Used by
+# OnFailure=newsagent-alert@%n.service. Reads the newsagent bot token from the
+# secrets file and the chat id from the config without requiring valid JSON, so
+# it still works when the config is what broke. Sends host, unit, result and
+# time only, never log text; throttles repeat alerts per unit.
+set -eu
+
+unit=${1:?usage: newsagent-notify-failure <unit>}
+config=${NEWSAGENT_CONFIG:-/etc/newsagent/config.json}
+secrets=${NEWSAGENT_SECRETS:-/etc/newsagent/secrets.env}
+state_dir=${NEWSAGENT_ALERT_STATE_DIR:-/var/lib/newsagent-alert}
+interval=${NEWSAGENT_ALERT_INTERVAL:-21600}
+
+token=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' "$secrets" | head -n 1 | tr -d '\r')
+token=${token#\"}
+token=${token%\"}
+[ -n "$token" ] || { echo "newsagent-notify-failure: TELEGRAM_BOT_TOKEN missing in $secrets" >&2; exit 1; }
+
+chat=$(sed -n 's/.*"chat_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$config" | head -n 1)
+[ -n "$chat" ] || { echo "newsagent-notify-failure: telegram.chat_id missing in $config" >&2; exit 1; }
+
+install -d -m 0700 "$state_dir"
+stamp="$state_dir/$unit"
+now=$(date +%s)
+if [ -f "$stamp" ]; then
+	last=$(cat "$stamp" 2>/dev/null || echo 0)
+	case $last in
+		''|*[!0-9]*) last=0 ;;
+	esac
+	if [ $((now - last)) -lt "$interval" ]; then
+		exit 0
+	fi
+fi
+
+result=$(systemctl show -p Result --value "$unit" 2>/dev/null || echo unknown)
+text="[$(hostname)] 🔴 ${unit} failed
+Result: ${result}
+At: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
+Logs: journalctl -u ${unit%.service}"
+
+if ! curl -fsS --max-time 30 -o /dev/null -K - \
+	--data-urlencode "chat_id=$chat" --data-urlencode "text=$text" <<EOF
+url = "https://api.telegram.org/bot${token}/sendMessage"
+EOF
+then
+	echo "newsagent-notify-failure: Telegram send failed" >&2
+	exit 1
+fi
+printf '%s\n' "$now" > "$stamp"

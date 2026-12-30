@@ -1,5 +1,6 @@
 [Unit]
 Description=newsagent backup
+OnFailure=newsagent-alert@%n.service
 After=local-fs.target
 
 [Service]

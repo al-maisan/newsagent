@@ -133,6 +133,8 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 
 **Run status.** Each poll, daily digest, hourly digest and feedback run records its last success, last error and source failures in the database. `newsagent status` shows those, the pending scoring/ping/digest backlog, and today's X and twitterapi.io read counts. If `alarms.heartbeat_url` is set, newsagent sends a GET request there after every successful poll or digest, for an external host-down monitor. The URL is fetched through the same network checks as feeds (public addresses only). `newsagent watchdog` runs every 15 minutes to check the stale-run alarms, so a stopped poll or daily digest timer is detected even when no poll or digest runs; it sends no heartbeat.
 
+**Failed systemd units.** Every `newsagent-*.service` runs `OnFailure=newsagent-alert@%n.service`, which sends a ⚠️ Telegram message with the host, unit, result and time (at most once per unit every 6 hours). The alert script reads the bot token and chat id straight from the config files, so it still works when a broken config stops every newsagent command.
+
 ## Safety
 
 **Links and text**
@@ -150,6 +152,7 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 
 ## Reliability
 
+- **Config:** `newsagent-apply-config` validates a candidate with `newsagent check` and the live secrets before atomically replacing `/etc/newsagent/config.json` (keeping a timestamped backup), so an invalid edit does not stop the services.
 - **Database:** `newsagent` runs `PRAGMA quick_check` on open and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
 - **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
 - **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours), so one batch that keeps failing can't block newer items.

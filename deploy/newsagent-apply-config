@@ -1,0 +1,38 @@
+#!/bin/sh
+# /usr/local/sbin/newsagent-apply-config <candidate.json>
+# Validate a candidate config and replace /etc/newsagent/config.json atomically.
+# The validation runs in a transient unit with the live secrets, exactly as the
+# services do, so an invalid edit never reaches the live config.
+set -eu
+
+candidate=${1:?usage: newsagent-apply-config <candidate.json>}
+live=${NEWSAGENT_CONFIG:-/etc/newsagent/config.json}
+secrets=${NEWSAGENT_SECRETS:-/etc/newsagent/secrets.env}
+binary=${NEWSAGENT_BIN:-/usr/local/bin/newsagent}
+
+[ -f "$candidate" ] || { echo "newsagent-apply-config: no such file: $candidate" >&2; exit 1; }
+candidate=$(readlink -f -- "$candidate")
+dir=$(dirname "$live")
+install -d -m 0755 "$dir"
+tmp="$live.new.$$"
+trap 'rm -f "$tmp"' EXIT
+
+install -m 0644 "$candidate" "$tmp"
+systemd-run --quiet --pipe --wait --collect -p "EnvironmentFile=$secrets" \
+	"$binary" -config "$tmp" check
+
+backup=
+if [ -e "$live" ]; then
+	backup="$live.bak-$(date -u +%Y%m%d-%H%M%S)"
+	if [ -e "$backup" ]; then
+		backup="$backup.$$"
+	fi
+	cp -p "$live" "$backup"
+fi
+mv -f "$tmp" "$live"
+trap - EXIT
+if [ -n "$backup" ]; then
+	echo "installed $live (backup: $backup)"
+else
+	echo "installed $live"
+fi

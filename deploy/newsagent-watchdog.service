@@ -1,5 +1,6 @@
 [Unit]
 Description=newsagent watchdog (checks stale run status)
+OnFailure=newsagent-alert@%n.service
 Wants=network-online.target
 After=network-online.target
 

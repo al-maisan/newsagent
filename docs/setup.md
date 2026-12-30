@@ -89,16 +89,16 @@ git pull --ff-only && make build
 
 ## 4. Install (on the host)
 
-Install the binary and the systemd units (also to upgrade: run only this command, then the next run of each timer uses the new version):
+Install the binary, helper scripts and the systemd units (also to upgrade: run only this command, then the next run of each timer uses the new version):
 
 ```sh
-sudo install -m 0755 /tmp/newsagent /usr/local/bin/ && sudo install -m 0644 /tmp/newsagent-*.service /tmp/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo install -m 0755 /tmp/newsagent /usr/local/bin/ && sudo install -m 0755 /tmp/newsagent-apply-config /tmp/newsagent-notify-failure /usr/local/sbin/ && sudo install -m 0644 /tmp/newsagent-*.service /tmp/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
 ```
 
 If you built on the host, run this instead, in the checkout:
 
 ```sh
-sudo install -m 0755 newsagent /usr/local/bin/ && sudo install -m 0644 deploy/newsagent-*.service deploy/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo install -m 0755 newsagent /usr/local/bin/ && sudo install -m 0755 deploy/newsagent-apply-config deploy/newsagent-notify-failure /usr/local/sbin/ && sudo install -m 0644 deploy/newsagent-*.service deploy/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
 ```
 
 The rest of this step is for the first install only: it would overwrite a live `secrets.env` and `config.json`. Create the empty secrets file and open it in your editor:
@@ -109,13 +109,13 @@ sudo install -d -m 0755 /etc/newsagent && sudo install -m 0600 /dev/null /etc/ne
 
 Fill in `secrets.env` using `deploy/secrets.env.example` as a template. The file stays root-only because systemd reads it before dropping privileges.
 
-Copy `deploy/config.example.json` to `/etc/newsagent/config.json` (mode 0644). Then set `telegram.chat_id`, replace or remove the `REPLACE_OR_REMOVE` entry in `x.accounts`, and adjust `llm.interests`. newsagent refuses to start while either placeholder is left.
-
-To check the config and secrets without fetching or sending anything (prints `config OK`, or the error):
+Copy `deploy/config.example.json` to `/tmp/newsagent-config.json` and edit it: set `telegram.chat_id`, replace or remove the `REPLACE_OR_REMOVE` entry in `x.accounts`, and adjust `llm.interests`. newsagent refuses to start while either placeholder is left. Then validate and install it (prints `config OK` and `installed /etc/newsagent/config.json`):
 
 ```sh
-sudo systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent check
+sudo /usr/local/sbin/newsagent-apply-config /tmp/newsagent-config.json
 ```
+
+This runs `newsagent check` in a transient unit with `/etc/newsagent/secrets.env`, so invalid configs never reach the live file; it keeps a timestamped `config.json.bak-<date>` backup and replaces the config atomically.
 
 ## 5. First run and enable
 
@@ -147,7 +147,7 @@ With `"telegram": {"feedback": true}` you can vote on what newsagent sends: tap 
 
 Votes are read every minute by `newsagent feedback`, run by `newsagent-feedback.timer` (see step 5); polls never read them.
 
-To turn it on for a host that already runs newsagent, and when upgrading a host with feedback on from a version whose polls read the votes (without the timer, such a host no longer reads them): build and copy (step 3), install (the first command of step 4; it also installs the `newsagent-feedback` units and reloads systemd), make sure `/etc/newsagent/config.json` has `"feedback": true`, then:
+To turn it on for a host that already runs newsagent, and when upgrading a host with feedback on from a version whose polls read the votes (without the timer, such a host no longer reads them): build and copy (step 3), install (the first command of step 4; it also installs the `newsagent-feedback` units and reloads systemd), set `/etc/newsagent/config.json` to `"feedback": true` with `/usr/local/sbin/newsagent-apply-config` (see [Changing the config](#changing-the-config)), then:
 
 ```sh
 sudo systemctl enable --now newsagent-feedback.timer && sudo systemctl start newsagent-feedback.service; sudo journalctl -u newsagent-feedback -n 20 --no-pager
@@ -173,10 +173,10 @@ To turn it off, set `"feedback": false` and run `sudo systemctl disable --now ne
 
 Adds geopolitics and economy news from news agencies: at least 70% from BRICS countries, at most 30% from the rest of the world. All changes are in `/etc/newsagent/config.json` on the host. The feeds below were checked in December 2026; Reuters, AP and AFP have no public feeds, Xinhua's feeds stopped in 2018, and Business Standard blocks servers (403).
 
-1. Open the config:
+1. Open a copy of the config:
 
    ```sh
-   sudoedit /etc/newsagent/config.json
+   cp /etc/newsagent/config.json /tmp/newsagent-config.json && sudoedit /tmp/newsagent-config.json
    ```
 
 2. Paste these lines into the `"feeds": [ … ]` list, after the last feed there. Put a comma after that last feed (`},`), and none after the last line you paste:
@@ -206,10 +206,10 @@ Adds geopolitics and economy news from news agencies: at least 70% from BRICS co
 
 4. Optional: change the split with `"brics_share"` in the `"digest"` block (default 70: at least 70% BRICS).
 
-5. Save, then check the config. It prints `config OK`, or the error, e.g. `parse config: …` for a missing comma; newsagent doesn't run until it is fixed:
+5. Save, then install the copy. It validates it with the secrets (prints `config OK`, or the error, e.g. `parse config: …` for a missing comma), backs up the live config and replaces it atomically; an invalid config leaves the live one untouched:
 
    ```sh
-   sudo systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent check
+   sudo /usr/local/sbin/newsagent-apply-config /tmp/newsagent-config.json
    ```
 
 6. Run one poll and check its log; it shows `fetched` lines for the new feeds:
@@ -224,8 +224,20 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 
 - Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -u newsagent-watchdog -f`
 - Status: `sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent status` (last successful runs including separate daily/hourly digest times, pending backlog, today's X and twitterapi.io reads, source failures, last error)
+- Failed units: every `newsagent-*.service` has `OnFailure=newsagent-alert@%n.service`, which runs `newsagent-notify-failure`: a Telegram alert with host, unit, result and time (no log text), repeated at most every 6 hours per unit. It reads the bot token from `secrets.env` and `telegram.chat_id` directly from `config.json`, so it also alerts when a broken config stops the services; requires `curl`.
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Evaluate scoring/digest changes offline: point `db_path` at a copy of `/var/lib/newsagent/newsagent.db` (or a fixture database) and run `newsagent eval`; it replays the newest 200 scored items with their original age and stored ping/digest context, without reader feedback, and prints feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages are sent). Use a fake CLI via `llm.claude_path` to run without a Claude plan (the test suite does this).
+
+### Changing the config
+
+Edit a candidate copy, then apply it:
+
+```sh
+cp /etc/newsagent/config.json /tmp/newsagent-config.json && sudoedit /tmp/newsagent-config.json
+sudo /usr/local/sbin/newsagent-apply-config /tmp/newsagent-config.json
+```
+
+`newsagent-apply-config` runs `newsagent check` with the live secrets in a transient unit, writes a timestamped `config.json.bak-YYYYMMDD-HHMMSS` backup, and atomically replaces `/etc/newsagent/config.json` only if validation passes. An invalid candidate exits nonzero and leaves the live config unchanged. For the first install (no live config yet), it skips the backup.
 - Data: `/var/lib/newsagent/newsagent.db` (SQLite; items are pruned 30 days after they were fetched; items without a publish date after a year, so they are not seen as new again)
 
 ### Backup and restore
