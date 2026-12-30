@@ -24,6 +24,10 @@ const XSearchBaseURL = "https://api.socialdata.tools"
 // accounts can take longer than NewClient's 30 seconds.
 const XSearchTimeout = time.Minute
 
+// xsFetchTimeout bounds all searches of one Fetch together, so a slow API
+// leaves the poll enough time to score the other sources' items.
+const xsFetchTimeout = 3 * time.Minute
+
 // XSearch reads chosen X accounts through SocialData's search, billed per
 // post returned ($0.20 per 1,000); of the searches that find nothing, 3 per
 // hour are free, the others cost $0.0002. One query covers many accounts, and
@@ -39,6 +43,8 @@ type XSearch struct {
 	MinInterval    time.Duration
 	MaxPerDay      int    // safety cap on posts read per UTC day
 	Alarms         Alarms // optional
+
+	fetchTimeout time.Duration // 0: xsFetchTimeout
 }
 
 // Alarm keys of the SocialData source.
@@ -52,7 +58,7 @@ const (
 	kvXSLastPoll = "xs_last_poll"
 	kvXSReads    = "xs_reads:" // + YYYY-MM-DD (UTC)
 	kvXSSince    = "xs_since:" // + hash of the query's accounts
-	xsMaxQuery   = 512         // the API's query length limit
+	xsMaxQuery   = 512         // our limit; the API documents none
 	xsMaxPages   = 5           // per query and poll (about 20 posts each)
 )
 
@@ -123,8 +129,15 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	progress := Progress{}
 	var credits, ok bool
 	var authStatus int
+	timeout := x.fetchTimeout
+	if timeout == 0 {
+		timeout = xsFetchTimeout
+	}
+	// Only for the HTTP calls: counters and alarms are still saved after it.
+	httpCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	for i, q := range x.queries() {
-		got, newest, err := x.search(ctx, kv, b, q, now)
+		got, newest, err := x.search(ctx, httpCtx, kv, b, q, now)
 		items = append(items, got...)
 		if newest != "" {
 			progress[kvXSSince+q.key] = newest
@@ -169,8 +182,8 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	return items, progress, nil
 }
 
-// queries packs the accounts into as few searches as fit the API's query
-// length, leaving room for since_id/since_time.
+// queries packs the accounts into as few searches as fit in
+// xsMaxQuery, leaving room for since_id/since_time.
 func (x *XSearch) queries() []xsQuery {
 	filter := ""
 	if x.ExcludeReplies {
@@ -207,7 +220,7 @@ func (x *XSearch) queries() []xsQuery {
 // posts with the query's new since id ("" if unchanged). The since id moves
 // forward only when every page was read; after an error the next poll asks
 // again (the store dedupes what was already returned).
-func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now time.Time) ([]store.Item, string, error) {
+func (x *XSearch) search(ctx, httpCtx context.Context, kv KV, b *budget, q xsQuery, now time.Time) ([]store.Item, string, error) {
 	since, err := kv.Get(ctx, kvXSSince+q.key)
 	if err != nil {
 		return nil, "", err
@@ -230,7 +243,7 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 			vals.Set("cursor", cursor)
 		}
 		u := x.BaseURL + "/twitter/search?" + vals.Encode()
-		if err := getJSON(ctx, x.Client, u, http.Header{"Authorization": {"Bearer " + x.Key}}, &p); err != nil {
+		if err := getJSON(httpCtx, x.Client, u, http.Header{"Authorization": {"Bearer " + x.Key}}, &p); err != nil {
 			return out, "", err
 		}
 		if p.Tweets == nil { // not the same as "nothing new"
@@ -239,6 +252,7 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 		if err := b.spend(ctx, len(p.Tweets)); err != nil {
 			return out, "", err
 		}
+		before := len(out)
 		for _, t := range p.Tweets {
 			if t.ID == "" || t.Author.UserName == "" {
 				continue
@@ -254,6 +268,9 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 				it.Priority = store.PriorityDigest
 			}
 			out = append(out, it)
+		}
+		if len(p.Tweets) > 0 && len(out) == before { // format changed?
+			return out, "", errors.New("xsearch: no usable posts in the answer")
 		}
 		// The last page can carry a cursor too; the page after it is empty.
 		more = len(p.Tweets) > 0 && p.NextCursor != ""

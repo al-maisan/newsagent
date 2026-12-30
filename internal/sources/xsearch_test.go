@@ -328,3 +328,47 @@ func TestXSearchNoTweetsList(t *testing.T) {
 		t.Fatalf("progress=%v cleared=%v err=%v", p, rec.cleared, err)
 	}
 }
+
+// Posts without an id or author are an error, not "nothing new".
+func TestXSearchNoUsablePosts(t *testing.T) {
+	srv, _ := xsServer(t, map[string]string{"": `{"tweets":[{"id":1,"full_text":"x"}],"next_cursor":null}`}, nil)
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100}
+	if items, p, err := x.Fetch(context.Background(), memKV{}, time.Now()); err == nil || len(items) != 0 || len(p) != 0 {
+		t.Fatalf("items=%v progress=%v err=%v", items, p, err)
+	}
+}
+
+// ctxKV fails once its context is done, like the real store.
+type ctxKV struct{ memKV }
+
+func (k ctxKV) Set(ctx context.Context, key, v string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return k.memKV.Set(ctx, key, v)
+}
+
+// A hanging API ends the whole fetch at its deadline; page 1 and the
+// counters are kept, the read position is not moved.
+func TestXSearchFetchDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") != "" {
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"tweets":[`+xsTweet("2001", "alice")+`],"next_cursor":"c2"}`)
+	}))
+	defer srv.Close()
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100, fetchTimeout: 500 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	kv := ctxKV{memKV{}}
+	now := time.Now()
+	items, p, err := x.Fetch(ctx, kv, now)
+	if err != nil || len(items) != 1 || len(p) != 0 || ctx.Err() != nil {
+		t.Fatalf("items=%d progress=%v err=%v ctx=%v", len(items), p, err, ctx.Err())
+	}
+	if kv.memKV[XSearchReadsKey(now)] != "1" || kv.memKV[kvXSLastPoll] == "" {
+		t.Fatalf("counters not saved: %v", kv.memKV)
+	}
+}
