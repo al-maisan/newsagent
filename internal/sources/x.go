@@ -138,6 +138,10 @@ func (b *budget) spend(ctx context.Context, n int) error {
 	return b.kv.Set(ctx, b.key, strconv.Itoa(b.used))
 }
 
+// ErrSkipped is returned by a Fetch that read nothing on purpose (too early, or
+// the daily cap is used up). It is neither a success nor a failure.
+var ErrSkipped = errors.New("fetch skipped")
+
 // Progress is the read position (since ids, by KV key) a Fetch reached. The
 // caller saves it only after storing the items: saved before, a failed store
 // would skip posts that were billed already. Not saved, the next poll reads
@@ -155,7 +159,7 @@ func (p Progress) Save(ctx context.Context, kv KV) error {
 }
 
 // Fetch returns new posts and the read position to save once they are stored,
-// or nothing if it is too early or the daily budget is used up. Failing feeds
+// or ErrSkipped if it is too early or the daily budget is used up. Failing feeds
 // are logged and skipped; an error is returned only if every feed failed.
 func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Progress, error) {
 	x.seen = &xSeen{}
@@ -169,7 +173,7 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Prog
 		if ts, err := strconv.ParseInt(last, 10, 64); err != nil {
 			slog.Warn("x last poll unreadable, ignoring it", "value", last)
 		} else if now.Sub(time.Unix(ts, 0)) < x.MinInterval {
-			return nil, nil, nil
+			return nil, nil, ErrSkipped
 		}
 	}
 	// The read counter guards paid reads: if it can't be read, read nothing.
@@ -189,7 +193,7 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Prog
 	if b.left() < 5*xBilled { // the API's minimum max_results is 5
 		slog.Info("x daily read budget used up", "used", b.used, "max", x.MaxPerDay)
 		x.raiseDailyCap(ctx, b)
-		return nil, nil, nil
+		return nil, nil, ErrSkipped
 	}
 	x.clear(ctx, AlarmXDailyCap)
 	uid, err := x.userID(ctx, kv)

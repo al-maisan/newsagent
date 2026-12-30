@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -80,7 +81,7 @@ func TestXSearchFetch(t *testing.T) {
 	}
 
 	// Too early: no request.
-	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(5*time.Minute)); items != nil || len(*queries) != 2 {
+	if items, _, err := x.Fetch(context.Background(), kv, now.Add(5*time.Minute)); items != nil || !errors.Is(err, ErrSkipped) || len(*queries) != 2 {
 		t.Fatalf("polled before min_interval: %q", *queries)
 	}
 	// Next poll: only posts newer than the newest seen.
@@ -149,7 +150,7 @@ func TestXSearchDailyCap(t *testing.T) {
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 50}
 	now := time.Date(2026, 11, 24, 11, 0, 0, 0, time.UTC)
 	kv := memKV{kvXSReads + "2026-11-24": "50", kvXSReads + "2026-11-23": "9"}
-	if items, _, err := x.Fetch(context.Background(), kv, now); items != nil || err != nil || len(*queries) != 0 {
+	if items, _, err := x.Fetch(context.Background(), kv, now); items != nil || !errors.Is(err, ErrSkipped) || len(*queries) != 0 {
 		t.Fatalf("read over the daily cap: %v %v %q", items, err, *queries)
 	}
 	if _, ok := kv[kvXSReads+"2026-11-23"]; ok {
@@ -187,7 +188,7 @@ func TestXSearchAlarms(t *testing.T) {
 	}
 	kv[kvXSReads+now.Add(time.Hour).Format("2006-01-02")] = "100"
 	for range 2 { // raised on every capped poll; Alarms sends it once (repeat 0)
-		if err := poll(); err != nil || !slices.Equal(rec.raised, []string{AlarmXSearchDailyCap}) ||
+		if err := poll(); !errors.Is(err, ErrSkipped) || !slices.Equal(rec.raised, []string{AlarmXSearchDailyCap}) ||
 			rec.repeats[0] != 0 || slices.Contains(rec.cleared, AlarmXSearchDailyCap) {
 			t.Fatalf("used-up cap: err=%v raised=%v repeats=%v cleared=%v", err, rec.raised, rec.repeats, rec.cleared)
 		}

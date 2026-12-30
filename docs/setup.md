@@ -302,7 +302,7 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | `telegram.feedback` | `false` | add 👍/👎 buttons, read your taps on them, 👍/👎 reactions and `/good`/`/bad` replies on pings (and digest messages with at most 3 items), number digest lines for `/good 3 7` / `/bad 5` votes and use them in scoring (see [Feedback](#feedback-optional)); needs a private `chat_id` (a positive number), a bot token **only newsagent uses** and `newsagent-feedback.timer` |
 | `alarms.poll_after` | `1h` | alarm when no poll has succeeded for this long (`0`: off); repeated every 6 hours until a poll succeeds; checked by poll, digest and the watchdog timer |
 | `alarms.digest_after` | `26h` | alarm when no daily digest has succeeded for this long (`0`: off; hourly updates tracked separately); repeated every 6 hours until a daily digest succeeds; checked by poll, digest and the watchdog timer |
-| `alarms.source_failures` | `3` | alarm when a source's fetch fails this many times in a row (`0`: off); cleared when it succeeds |
+| `alarms.source_failures` | `3` | alarm when a source's fetch fails this many times in a row (`0`: off); cleared when it succeeds. Polls that skip the source (`min_interval`, daily cap) do not count |
 | `alarms.heartbeat_url` | `""` | optional http(s) URL requested after every successful poll or digest, for external host-down monitoring; must resolve to a public address |
 
 The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). `newsagent-watchdog.timer` runs the stale-run checks every 15 minutes, so a stopped poll or digest timer still raises an alarm. The poll timer runs at :07/:22/:37/:52, off the full and half hour, when twitterapi.io searches are most likely to fail.
