@@ -254,10 +254,10 @@ func TestPrivateHost(t *testing.T) {
 
 func TestLoadXSearch(t *testing.T) {
 	cfg := `{"xsearch":{"enabled":true,"accounts":["alice","Bob_2"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`
-	if _, err := Load(write(t, cfg), env(baseEnv)); err == nil || !strings.Contains(err.Error(), "TWITTERAPI_IO_KEY") {
+	if _, err := Load(write(t, cfg), env(baseEnv)); err == nil || !strings.Contains(err.Error(), "SOCIALDATA_API_KEY") {
 		t.Fatalf("missing key: got %v", err)
 	}
-	e := map[string]string{"TWITTERAPI_IO_KEY": "k"}
+	e := map[string]string{"SOCIALDATA_API_KEY": "k"}
 	for k, v := range xEnv { // incl. X secrets, so "in both sources" fails only on the overlap
 		e[k] = v
 	}
@@ -269,7 +269,7 @@ func TestLoadXSearch(t *testing.T) {
 	if _, err := Load(write(t, ok), env(e)); err != nil {
 		t.Fatalf("always_digest subset: %v", err)
 	}
-	if c.Secrets.TwitterAPIKey != "k" || time.Duration(c.XSearch.MinInterval) != 15*time.Minute || c.XSearch.MaxPerDay != 2000 || !c.XSearch.IncludeReposts {
+	if c.Secrets.SocialDataKey != "k" || time.Duration(c.XSearch.MinInterval) != 15*time.Minute || c.XSearch.MaxPerDay != 2000 || !c.XSearch.IncludeReposts {
 		t.Fatalf("defaults: %+v", c.XSearch)
 	}
 	for name, bad := range map[string]string{

@@ -9,7 +9,7 @@ Target: an Ubuntu/Debian host with systemd (e.g. `shb`). All commands are one-li
 | `CLAUDE_CODE_OAUTH_TOKEN` | run `claude setup-token` on a machine with a browser (needs a Pro/Max plan). The token is valid for one year. |
 | `TELEGRAM_BOT_TOKEN` | Telegram: talk to @BotFather → `/newbot` |
 | `X_CONSUMER_KEY`, `X_CONSUMER_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_TOKEN_SECRET` | developer.x.com → your app → "Keys and tokens". The app needs Read permission. Generate the access token for your own account. Buy API credits (pay-per-use). |
-| `TWITTERAPI_IO_KEY` | only for `xsearch`: sign in at twitterapi.io (Google), the key is on the dashboard. New accounts get up to $1 of trial credits; top up there. |
+| `SOCIALDATA_API_KEY` | only for `xsearch`: sign up at [socialdata.tools](https://socialdata.tools), create the key on the dashboard and top up there. |
 
 Telegram chat id: send any message to your new bot, then run:
 
@@ -100,6 +100,8 @@ If you built on the host, run this instead, in the checkout:
 ```sh
 sudo install -m 0755 newsagent /usr/local/bin/ && sudo install -m 0755 deploy/newsagent-apply-config deploy/newsagent-notify-failure /usr/local/sbin/ && sudo install -m 0644 deploy/newsagent-*.service deploy/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
 ```
+
+**Upgrading with `xsearch.enabled` from a version that used twitterapi.io** (shut down on 2026-12-19): add `SOCIALDATA_API_KEY` to `/etc/newsagent/secrets.env` *before* installing the new binary. Without it the config is invalid and no newsagent command runs, digests included. `config.json` stays as it is, and the saved read position is kept. Once the new version works, delete `TWITTERAPI_IO_KEY`.
 
 The rest of this step is for the first install only: it would overwrite a live `secrets.env` and `config.json`. Create the empty secrets file and open it in your editor:
 
@@ -223,7 +225,7 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 ## Operations
 
 - Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -u newsagent-watchdog -f`
-- Status: `sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent status` (last successful runs including separate daily/hourly digest times, pending backlog, today's X and twitterapi.io reads, source failures, last error)
+- Status: `sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent status` (last successful runs including separate daily/hourly digest times, pending backlog, today's X and SocialData reads, source failures, last error)
 - Failed units: every `newsagent-*.service` has `OnFailure=newsagent-alert@%n.service`, which runs `newsagent-notify-failure`: a Telegram alert with host, unit, result and time (no log text), repeated at most every 6 hours per unit. It reads the bot token from `secrets.env` and `telegram.chat_id` directly from `config.json`, so it also alerts when a broken config stops the services; requires `curl`.
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Evaluate scoring/digest changes offline: point `db_path` at a copy of `/var/lib/newsagent/newsagent.db` (or a fixture database) and run `newsagent eval`; it replays the newest 200 scored items with their original age and stored ping/digest context, without reader feedback, and prints feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages are sent). Use a fake CLI via `llm.claude_path` to run without a Claude plan (the test suite does this).
@@ -275,13 +277,13 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | `x.accounts` | `[]` | usernames (without `@`) whose posts always go into the digest |
 | `x.home_timeline` | `true` | read the home timeline |
 | `x.exclude_replies` | `false` | skip replies in the home timeline and the `x.accounts` feeds |
-| `xsearch.enabled` | `false` | read X accounts through twitterapi.io search instead of (or besides) the official API; needs `TWITTERAPI_IO_KEY` |
+| `xsearch.enabled` | `false` | read X accounts through [SocialData](https://docs.socialdata.tools/reference/get-search-results/) search instead of (or besides) the official API; needs `SOCIALDATA_API_KEY` |
 | `xsearch.accounts` | — | usernames (without `@`) to read, 1..100; one search covers many accounts |
 | `xsearch.always_digest` | `[]` | subset of `xsearch.accounts` whose posts always go into the digest (like `x.accounts`); the others are scored normally. An account can't be in both `x.accounts` and `xsearch.accounts` |
 | `xsearch.exclude_replies` | `false` | skip replies |
 | `xsearch.include_reposts` | `true` | include plain reposts (like bell notifications): shown as "@account reposted @author: …", linked to the original post |
 | `xsearch.min_interval` | `15m` | minimum time between searches |
-| `xsearch.max_posts_per_day` | `2000` | safety cap on posts read per UTC day ($0.15 per 1,000) |
+| `xsearch.max_posts_per_day` | `2000` | safety cap on posts read per UTC day ($0.20 per 1,000). Searches that find nothing are not counted: 3 per hour are free, the others cost $0.0002 each |
 | `llm.claude_path` | `claude` | Claude Code CLI binary |
 | `llm.home_dir` | `/var/lib/newsagent` | writable HOME for the CLI |
 | `llm.model` | `claude-opus-5-5` | Claude model for scoring and digests |
@@ -305,4 +307,4 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | `alarms.source_failures` | `3` | alarm when a source's fetch fails this many times in a row (`0`: off); cleared when it succeeds |
 | `alarms.heartbeat_url` | `""` | optional http(s) URL requested after every successful poll or digest, for external host-down monitoring; must resolve to a public address |
 
-The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). `newsagent-watchdog.timer` runs the stale-run checks every 15 minutes, so a stopped poll or digest timer still raises an alarm. The poll timer runs at :07/:22/:37/:52, off the full and half hour, when twitterapi.io searches are most likely to fail.
+The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). `newsagent-watchdog.timer` runs the stale-run checks every 15 minutes, so a stopped poll or digest timer still raises an alarm. The poll timer runs at :07/:22/:37/:52, off the full and half hour, the usual times for scheduled jobs.

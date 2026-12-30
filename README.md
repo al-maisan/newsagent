@@ -148,7 +148,7 @@ newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status
 | `backup` | write a timestamped consistent copy of the SQLite database to `backup_dir` (optional) | `newsagent-backup.timer`, daily 03:30 |
 | `eval` | replay the newest 200 scored items from the database through Score/Digest offline and print feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages sent) | you |
 | `watchdog` | check stale poll/digest alarms without running a poll or digest (detects dead timers) | `newsagent-watchdog.timer`, every 15 minutes |
-| `status` | print last successful runs (poll, daily digest, hourly digest, feedback), pending backlogs, today's X and twitterapi.io reads, source health and last error | you |
+| `status` | print last successful runs (poll, daily digest, hourly digest, feedback), pending backlogs, today's X and SocialData reads, source health and last error | you |
 | `check` | validate the config and the secrets, print `config OK` or the errors, and stop (no database, no network) | you |
 
 - `-config` is the only flag. Default: `/etc/newsagent/config.json`.
@@ -191,7 +191,7 @@ Secrets (environment variables):
 | `CLAUDE_CODE_OAUTH_TOKEN` | always (from `claude setup-token`) |
 | `TELEGRAM_BOT_TOKEN` | always |
 | `X_CONSUMER_KEY`, `X_CONSUMER_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_TOKEN_SECRET` | when `x.enabled` is `true` |
-| `TWITTERAPI_IO_KEY` | when `xsearch.enabled` is `true` |
+| `SOCIALDATA_API_KEY` | when `xsearch.enabled` is `true` |
 
 The settings you will most likely change:
 
@@ -201,7 +201,7 @@ The settings you will most likely change:
 | `telegram.chat_id` | — (required) | chat to send to: a number or `@channelname` |
 | `hn.enabled` | `false` | read Hacker News top stories |
 | `feeds` | `[]` | RSS/Atom feeds: `{"name": …, "url": …}` |
-| `x.enabled` / `xsearch.enabled` | `false` / `false` | read X through the official API / through twitterapi.io |
+| `x.enabled` / `xsearch.enabled` | `false` / `false` | read X through the official API / through SocialData |
 | `timezone` | `UTC` | zone for times shown in digests |
 | `llm.model` | `claude-opus-5-5` | Claude model for scoring and digests |
 | `thresholds.urgent` / `thresholds.digest` | `9` / `6` | minimum score for a ping / a digest line |
@@ -216,7 +216,7 @@ Every key, with its default and limits: [config reference](docs/setup.md#config-
 | Hacker News | top stories | free |
 | RSS/Atom | any feed you list | free |
 | X (official API) | your mentions, posts of accounts you pick, your home timeline | pay per post read |
-| X via twitterapi.io | posts and reposts of accounts you pick | about $2/month for ~10 accounts (unofficial service, not licensed by X) |
+| X via SocialData | posts and reposts of accounts you pick | about $3/month for ~10 accounts (unofficial service, not licensed by X) |
 
 ## What you get
 

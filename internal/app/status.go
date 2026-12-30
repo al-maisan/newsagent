@@ -292,7 +292,7 @@ func (a *App) Status(ctx context.Context) (string, error) {
 	if a.XMaxPerDay > 0 {
 		fmt.Fprintf(&b, "/%d", a.XMaxPerDay)
 	}
-	fmt.Fprintf(&b, ", twitterapi.io %d", xsReads)
+	fmt.Fprintf(&b, ", SocialData %d", xsReads)
 	if a.XSearchMaxPerDay > 0 {
 		fmt.Fprintf(&b, "/%d", a.XSearchMaxPerDay)
 	}
