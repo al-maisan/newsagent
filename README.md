@@ -126,7 +126,7 @@ make build
 **2. Install the binary and the systemd units.** With the checkout on the host, run this in it (the "built on the host" command of [setup step 4](docs/setup.md#4-install-on-the-host)):
 
 ```sh
-sudo install -m 0755 newsagent /usr/local/bin/ && sudo install -m 0644 deploy/newsagent-*.service deploy/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo install -m 0755 newsagent /usr/local/bin/ && sudo install -m 0755 deploy/newsagent-apply-config deploy/newsagent-notify-failure /usr/local/sbin/ && sudo install -m 0644 deploy/newsagent-*.service deploy/newsagent-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload
 ```
 
 If the checkout is on another machine, copy `newsagent` and `deploy/newsagent-*` to `/tmp/` on the host and use the first command of setup step 4 instead.
@@ -279,7 +279,7 @@ More: [Safety](docs/how-it-works.md#safety) and [Reliability](docs/how-it-works.
 
 ## Troubleshooting
 
-Run `check` first: it lists the config problems it finds. On the host, a bare `newsagent check` has no secrets in its environment and always reports both tokens as missing, so run it with the secrets file:
+Run `check` first: it lists the config problems it finds. On the host, a bare `newsagent check` has no secrets in its environment and always reports both tokens as missing, so run it with the secrets file. To make a config edit, validate and install a candidate copy with `sudo /usr/local/sbin/newsagent-apply-config /tmp/newsagent-config.json` (see [Changing the config](docs/setup.md#changing-the-config)); it checks with the secrets first and leaves the live config untouched if the check fails:
 
 ```sh
 sudo systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent check

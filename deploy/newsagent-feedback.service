@@ -1,5 +1,6 @@
 [Unit]
 Description=newsagent feedback (reads votes)
+OnFailure=newsagent-alert@%n.service
 Wants=network-online.target
 After=network-online.target
 
