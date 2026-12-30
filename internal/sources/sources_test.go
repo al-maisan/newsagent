@@ -182,7 +182,7 @@ func TestXFetch(t *testing.T) {
 	}
 
 	// Too early: no call.
-	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(10*time.Minute)); items != nil || len(calls) != 3 {
+	if items, _, err := x.Fetch(context.Background(), kv, now.Add(10*time.Minute)); items != nil || !errors.Is(err, ErrSkipped) || len(calls) != 3 {
 		t.Fatalf("polled before min interval")
 	}
 	// Later: since_id used.
@@ -205,7 +205,7 @@ func TestXFetch(t *testing.T) {
 	// Budget used up (fewer than 5 posts with their expansions left): no call.
 	kv[kvXReads+"2026-11-23"] = "186"
 	kv[kvXLastPoll] = "0"
-	if items, _, _ := x.Fetch(context.Background(), kv, now.Add(2*time.Hour)); items != nil || len(calls) != 5 {
+	if items, _, err := x.Fetch(context.Background(), kv, now.Add(2*time.Hour)); items != nil || !errors.Is(err, ErrSkipped) || len(calls) != 5 {
 		t.Fatalf("polled over budget")
 	}
 }

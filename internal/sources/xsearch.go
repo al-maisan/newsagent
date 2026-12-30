@@ -86,7 +86,7 @@ type xsQuery struct {
 }
 
 // Fetch returns new posts of the configured accounts and the read position
-// to save once they are stored (see Progress), or nothing if it is too early
+// to save once they are stored (see Progress), or ErrSkipped if it is too early
 // or today's cap is used up. A failing query is logged and skipped; an error
 // is returned only if nothing could be read.
 func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Progress, error) {
@@ -95,7 +95,7 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 		return nil, nil, fmt.Errorf("xsearch last poll: %w", err)
 	}
 	if ts, err := strconv.ParseInt(last, 10, 64); err == nil && now.Sub(time.Unix(ts, 0)) < x.MinInterval {
-		return nil, nil, nil
+		return nil, nil, ErrSkipped
 	}
 	b := &budget{kv: kv, key: kvXSReads + now.UTC().Format("2006-01-02"), max: x.MaxPerDay}
 	if err := kv.DeleteBefore(ctx, kvXSReads, b.key); err != nil {
@@ -113,7 +113,7 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	if b.left() <= 0 {
 		slog.Info("xsearch daily cap reached", "used", b.used, "max", x.MaxPerDay)
 		x.raiseDailyCap(ctx, b)
-		return nil, nil, nil
+		return nil, nil, ErrSkipped
 	}
 	x.clear(ctx, AlarmXSearchDailyCap)
 

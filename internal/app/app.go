@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/al-maisan/newsagent/internal/llm"
+	newssources "github.com/al-maisan/newsagent/internal/sources"
 	"github.com/al-maisan/newsagent/internal/store"
 	"github.com/al-maisan/newsagent/internal/telegram"
 	"golang.org/x/net/idna"
@@ -26,6 +27,7 @@ import (
 // Source is one named item fetcher. Fetch may also return a commit func that
 // saves the source's read position; it is called only after the items are
 // stored, so a failed store can't skip items (X bills every post read).
+// sources.ErrSkipped means nothing was read on purpose.
 type Source struct {
 	Name  string
 	Fetch func(ctx context.Context) (items []store.Item, commit func(context.Context) error, err error)
@@ -144,6 +146,9 @@ func (a *App) Poll(ctx context.Context) (err error) {
 	failed := 0
 	for _, src := range a.Sources {
 		items, commit, err := src.Fetch(ctx)
+		if errors.Is(err, newssources.ErrSkipped) {
+			continue // says nothing about the source: keep its failure count and alarm
+		}
 		if err != nil {
 			failed++
 			slog.Warn("fetch failed", "source", src.Name, "err", err)

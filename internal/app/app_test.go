@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/al-maisan/newsagent/internal/llm"
+	newssources "github.com/al-maisan/newsagent/internal/sources"
 	"github.com/al-maisan/newsagent/internal/store"
 	"github.com/al-maisan/newsagent/internal/telegram"
 )
@@ -500,6 +501,39 @@ func TestSourceFailureAlarm(t *testing.T) {
 	}
 	if len(*sent) != 1 {
 		t.Fatalf("unexpected alarm on recovery: %q", *sent)
+	}
+}
+
+// A skipped fetch (min_interval, daily cap) is neither a success nor a
+// failure: failures around it still add up, and it can't clear the alarm.
+func TestSkippedFetchKeepsSourceStatus(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.SourceFailures = 2
+	var fetchErr error
+	a.Sources = []Source{{Name: "x", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+		return nil, nil, fetchErr
+	}}}
+	fail := errors.New("503")
+	for i, step := range []struct {
+		err    error
+		alarms int
+		active bool
+	}{
+		{fail, 0, false},
+		{newssources.ErrSkipped, 0, false},
+		{fail, 1, true},
+		{newssources.ErrSkipped, 1, true},
+		{nil, 1, false},
+	} {
+		fetchErr = step.err
+		if err := a.Poll(ctx); (err != nil) != (step.err == fail) {
+			t.Fatalf("step %d: poll error %v", i, err)
+		}
+		v, err := a.Store.Get(ctx, kvAlarm+AlarmSourcePrefix+"x")
+		if err != nil || len(*sent) != step.alarms || (v != "") != step.active {
+			t.Fatalf("step %d: sent %q, alarm %q, err %v", i, *sent, v, err)
+		}
 	}
 }
 
