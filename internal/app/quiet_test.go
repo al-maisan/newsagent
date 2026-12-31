@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	newssources "github.com/al-maisan/newsagent/internal/sources"
 	"github.com/al-maisan/newsagent/internal/store"
 )
 
@@ -153,6 +154,113 @@ func TestOKSince(t *testing.T) {
 		if want := now.Add(time.Duration(tc.since) * time.Hour).Unix(); st.OKSince != want {
 			b, _ := json.Marshal(st)
 			t.Fatalf("step %d: %s, want ok_since %d", i, b, want)
+		}
+	}
+}
+
+// quietApp returns an app at a time when each account's last stored item is 10
+// days old, after 15 days with one item a day.
+func quietApp(t *testing.T, accounts ...string) (*App, *[]string) {
+	t.Helper()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.QuietAfter = 3 * day
+	for _, acc := range accounts {
+		a.Watch = append(a.Watch, Watch{Name: "@" + acc, Items: store.Origin{Source: "x", Author: acc}, Source: "xsearch"})
+		for d := 25; d >= 10; d-- {
+			at := now.Add(-time.Duration(d) * day)
+			it := store.Item{Source: "x", ExtID: fmt.Sprint(acc, d), Title: "t", URL: "https://x.com/" + fmt.Sprint(acc, d), Author: acc, Published: at}
+			if _, err := a.Store.Insert(context.Background(), []store.Item{it}, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return a, sent
+}
+
+// A status of an older version has no OKSince: an outage before the update
+// must not count as silence if the source is skipped in the first poll.
+func TestCheckQuietAfterUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		okSince time.Time
+		seen    string // the record of accounts
+		sent    int
+	}{
+		{time.Time{}, `{"since":1}`, 0},
+		{now.Add(-20 * day), `{"since":1}`, 1},
+		{now.Add(-20 * day), "", 0}, // starts with this poll
+	} {
+		a, sent := quietApp(t, "bell")
+		st := sourceStatus{LastOK: now.Add(-time.Minute).Unix()}
+		if !tc.okSince.IsZero() {
+			st.OKSince = tc.okSince.Unix()
+		}
+		a.saveSourceStatus(context.Background(), "xsearch", st)
+		if err := a.Store.Set(context.Background(), kvSeen, tc.seen); err != nil {
+			t.Fatal(err)
+		}
+		a.Sources = []Source{{Name: "xsearch", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) {
+			return nil, nil, newssources.ErrSkipped
+		}}}
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(*sent) != tc.sent {
+			t.Errorf("ok since %v, record %q: sent %q, want %d", tc.okSince, tc.seen, *sent, tc.sent)
+		}
+	}
+}
+
+// An account is active when it posts or reposts something that is already
+// stored under another account.
+func TestCheckQuietSeenAccounts(t *testing.T) {
+	ctx := context.Background()
+	a, sent := quietApp(t, "bell", "zoe")
+	a.saveSourceStatus(ctx, "xsearch", sourceStatus{OKSince: now.Add(-20 * day).Unix(), LastOK: now.Unix()})
+	post := func(author string) store.Item {
+		return store.Item{Source: "x", ExtID: "bell12", Title: "t", URL: "https://x.com/bell12", Author: author, Published: now.Add(-time.Hour)}
+	}
+	fetched := []store.Item{post("someone")} // recorded only if watched
+	a.Sources = []Source{{Name: "xsearch", Fetch: func(context.Context) ([]store.Item, func(context.Context) error, error) { return fetched, nil, nil }}}
+	poll := func() {
+		t.Helper()
+		*sent = nil
+		if err := a.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	if len(*sent) != 0 {
+		t.Fatalf("warned before the record of accounts is long enough: %q", *sent)
+	}
+	clock := now
+	a.Now = func() time.Time { return clock }
+	var zoe store.Item
+	for d := 1; d <= 4; d++ {
+		if len(*sent) != 0 {
+			t.Fatalf("day %d: sent %q", d-1, *sent)
+		}
+		clock = now.Add(time.Duration(d) * day)
+		zoe = post("Zoe")
+		zoe.Published = clock.Add(-time.Hour)
+		fetched = []store.Item{zoe}
+		poll()
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "@bell: last new item "+now.Add(-10*day).Format("2006-01-02 15:04")+" UTC (14 days ago)") || strings.Contains((*sent)[0], "@zoe") {
+		t.Fatalf("sent %q", *sent)
+	}
+	st, err := a.seen(ctx)
+	if err != nil || st.Since != now.Unix() || len(st.Last) != 1 || st.Last["zoe"] != zoe.Published.Unix() {
+		t.Fatalf("%+v %v", st, err)
+	}
+}
+
+func TestFormatAge(t *testing.T) {
+	for age, want := range map[time.Duration]string{
+		-time.Hour: "0m", 20 * time.Second: "0m", 5 * time.Minute: "5m", 59*time.Minute + 40*time.Second: "1h0m", 3*time.Hour + 5*time.Minute: "3h5m",
+		47*time.Hour + 59*time.Minute: "47h59m", 48 * time.Hour: "2 days", 293*time.Hour + 26*time.Minute: "12 days",
+	} {
+		if got := formatAge(age); got != want {
+			t.Errorf("%v: %q, want %q", age, got, want)
 		}
 	}
 }
