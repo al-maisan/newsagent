@@ -328,6 +328,19 @@ func TestLoadRegions(t *testing.T) {
 	}
 }
 
+func TestNearMissesNeedFeedback(t *testing.T) {
+	for cfg, want := range map[string]bool{
+		`"digest":{"near_misses":3},"telegram":{"chat_id":"1","feedback":true}`:  true,
+		`"digest":{"near_misses":3},"telegram":{"chat_id":"1"}`:                  false,
+		`"digest":{"near_misses":11},"telegram":{"chat_id":"1","feedback":true}`: false,
+		`"digest":{"near_misses":-1},"telegram":{"chat_id":"1","feedback":true}`: false,
+	} {
+		if _, err := Load(write(t, `{"llm":{"interests":"x"},`+cfg+`}`), env(baseEnv)); (err == nil) != want {
+			t.Errorf("%s: %v", cfg, err)
+		}
+	}
+}
+
 func TestQuietHours(t *testing.T) {
 	at := func(s string) time.Time {
 		c, err := time.Parse("15:04:05", s)
