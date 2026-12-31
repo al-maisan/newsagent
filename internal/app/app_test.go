@@ -2,8 +2,11 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -155,6 +158,27 @@ func TestPollUrgentOnce(t *testing.T) {
 	}
 	if len(*sent) != 1 || m.scoreCall != 1 {
 		t.Fatalf("re-sent or re-scored: sent=%d scoreCalls=%d", len(*sent), m.scoreCall)
+	}
+}
+
+func TestPingSilentInQuietHours(t *testing.T) {
+	for _, quiet := range []bool{false, true} {
+		m := &fakeModel{scores: map[string]int{"Huge": 10}}
+		a, _ := newApp(t, m, []store.Item{item("1", "Huge")})
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewDecoder(r.Body).Decode(&body)
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+		}))
+		defer srv.Close()
+		a.Send = (&telegram.Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "t", ChatID: "1"}).Send
+		a.Quiet = func(at time.Time) bool { return quiet && at.Equal(now) }
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if silent := body["disable_notification"] == true; body["text"] == nil || silent != quiet {
+			t.Fatalf("quiet %v: sent %v", quiet, body)
+		}
 	}
 }
 
@@ -436,7 +460,7 @@ func TestDigestKeepsFollowedAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := (*sent)[len(*sent)-1]
-	if !strings.Contains(msg, "From accounts you follow") || !strings.Contains(msg, "@esr: low") {
+	if !strings.Contains(msg, "From accounts you follow") || !strings.Contains(msg, "@\u200besr: low") {
 		t.Fatalf("followed account dropped: %q", msg)
 	}
 }
@@ -483,6 +507,67 @@ func TestPollStatusAndHeartbeat(t *testing.T) {
 	}
 	if v, _ := a.Store.Get(ctx, kvLastDigest); v == "" {
 		t.Fatal("digest success not recorded")
+	}
+}
+
+// Fetched and stored, but the model is busy: the poll succeeds, only the
+// model's own alarm goes out.
+func TestPollModelBusyIsSuccess(t *testing.T) {
+	overload := &llm.TransientError{Err: errors.New("overloaded")}
+	limit := &llm.TransientError{Err: errors.New("weekly limit, resets Mon"), UsageLimit: true}
+	for name, tc := range map[string]struct {
+		err   error
+		ok    bool
+		alarm string // after PollAfter
+	}{
+		"overload":    {overload, true, "Claude keeps failing"},
+		"usage limit": {limit, true, "Claude usage limit hit"},
+		"other error": {errors.New("bad request"), false, "No successful poll"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m := &fakeModel{scoreErr: tc.err, scores: map[string]int{"A": 3}}
+			a, sent := newApp(t, m, []store.Item{item("1", "A")})
+			clock, beats := now, 0
+			a.Now = func() time.Time { return clock }
+			a.PollAfter = time.Hour
+			a.Heartbeat = func(context.Context) error { beats++; return nil }
+			for range 2 {
+				if err := a.Poll(ctx); (err == nil) != tc.ok {
+					t.Fatalf("poll: %v", err)
+				}
+				clock = clock.Add(time.Hour)
+			}
+			if (beats == 2) != tc.ok || len(*sent) != 1 || !strings.Contains((*sent)[0], tc.alarm) {
+				t.Fatalf("heartbeats %d, alarms %q", beats, *sent)
+			}
+			if out, err := a.Status(ctx); err != nil || !strings.Contains(out, tc.err.Error()) {
+				t.Fatalf("status lacks the error: %v\n%s", err, out)
+			}
+			m.scoreErr = nil
+			if err := a.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{kvModelFailing, kvAlarm + AlarmModel, kvAlarm + AlarmClaudeLimit} {
+				if v, _ := a.Store.Get(ctx, key); v != "" {
+					t.Errorf("%s not cleared: %q", key, v)
+				}
+			}
+		})
+	}
+}
+
+func TestModelBusy(t *testing.T) {
+	busy, hard := error(&llm.TransientError{Err: errors.New("x")}), errors.New("disk full")
+	for want, errs := range map[bool][]error{
+		true:  {busy, fmt.Errorf("score: %w", busy), errors.Join(busy, fmt.Errorf("check: %w", busy))},
+		false: {nil, hard, errors.Join(busy, hard), errors.Join(fmt.Errorf("a: %w", errors.Join(busy, hard)))},
+	} {
+		for _, err := range errs {
+			if modelBusy(err) != want {
+				t.Errorf("modelBusy(%v) = %v", err, !want)
+			}
+		}
 	}
 }
 
@@ -1452,6 +1537,9 @@ func TestDefang(t *testing.T) {
 		"family 👨\u200d👩\u200d👧":                          "family 👨\u200d👩\u200d👧",
 		"evil\u00ad.\u00adcom":                            "evil[.]com",
 		"main.go, file.txt":                               "main.go, file.txt",
+		"@bob: hi (@al_1), @_x":                           "@\u200bbob: hi (@\u200bal_1), @\u200b_x",
+		"#ai #2026vote $BTC\n/start now":                  "#\u200bai #2026\u200bvote $\u200bBTC\n/\u200bstart now",
+		"C# and/or 24/7, $100, #1, a@b, 5 @ 3":            "C# and/or 24/7, $100, #1, a@b, 5 @ 3",
 	} {
 		if got := defang(in); got != want {
 			t.Errorf("defang(%q) = %q, want %q", in, got, want)
@@ -1512,8 +1600,8 @@ func TestUrgentCheckUsageLimitWaits(t *testing.T) {
 		checkErr: &llm.TransientError{Err: errors.New("limit · resets 5pm"), UsageLimit: true}}
 	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big")})
 	for range store.MaxPingChecks + 1 {
-		if err := a.Poll(context.Background()); err == nil {
-			t.Fatal("want error")
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
 		}
 	}
 	// Only the alarm went out; each poll stopped after the first check.
@@ -1560,8 +1648,8 @@ func TestUrgentCheckFailureGivesUp(t *testing.T) {
 func TestUrgentCheckTimeoutStops(t *testing.T) {
 	m := &fakeModel{scores: map[string]int{"Huge": 10, "Big": 10}, checkErr: &llm.TransientError{Err: errors.New("no answer")}}
 	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big")})
-	if err := a.Poll(context.Background()); err == nil {
-		t.Fatal("want error")
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if len(*sent) != 0 || len(m.checked) != 1 {
 		t.Fatalf("want one check and no ping: sent=%q checked=%q", *sent, m.checked)
@@ -1980,7 +2068,7 @@ func TestSameStoryAccountPostStillInDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := (*sent)[len(*sent)-1]
-	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@acct: big") || !strings.Contains(d, "about Big") {
+	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@\u200bacct: big") || !strings.Contains(d, "about Big") {
 		t.Fatalf("account post must reach the digest: %q", d)
 	}
 }

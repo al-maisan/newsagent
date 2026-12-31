@@ -72,6 +72,8 @@ Items scoring 9 or higher are sent right away, at most 3 per poll, with repeats 
 - Each check gets at most 90 seconds, and a check starts only while 3 minutes are left in the run. A timeout or crash ends the run's checks; unchecked items wait for the next poll.
 - Vetoed items don't count against the 3 pings per poll, but at most 6 items are checked per poll.
 
+**Quiet hours.** With `thresholds.quiet_hours` set, pings in that time still arrive at once, but without a sound.
+
 **Never pinged** (they can still reach the digest):
 - items from sources in `thresholds.never_ping`;
 - old news: items published more than 12 hours ago (`thresholds.max_ping_age`). X reposts count from when the original was posted, items without a publish date from when they were fetched.
@@ -127,9 +129,12 @@ A ⚠️ Telegram message when something stops newsagent:
 - X access denied (401, or 403 on your own endpoints);
 - a daily read cap reached (`x.max_posts_per_day` or `xsearch.max_posts_per_day`);
 - no poll succeeded for `alarms.poll_after` (default `1h`) or no daily digest succeeded for `alarms.digest_after` (default `26h`); hourly updates keep their own timestamp and don't hide a broken daily digest;
+- Claude calls failing for `alarms.poll_after` for other reasons than the usage limit;
 - a source's fetch failed `alarms.source_failures` times in a row (default `3`). The parts of X are counted one by one too, so one that keeps failing next to working ones is noticed: `x/accounts`, `x/mentions`, `x/home`, and `xsearch/search 1`, `search 2`, … (one search covers up to about 30 accounts).
 
 While a problem lasts the alarm is repeated every 6 hours (the daily cap once per day). It ends when things work again. Set an alarm's duration or count to `0` to turn it off.
+
+**Claude not available.** A poll that fetched and stored its items but could not score them because Claude is busy or at its usage limit still counts as successful (exit code, heartbeat, `last successful poll`), since the items wait for the next poll. `newsagent status` shows the error, and Claude's own alarms above report it.
 
 **Run status.** Each poll, daily digest, hourly digest and feedback run records its last success, last error and source failures in the database. `newsagent status` shows those, the pending scoring/ping/digest backlog, and today's X and SocialData read counts. If `alarms.heartbeat_url` is set, newsagent sends a GET request there after every successful poll or digest, for an external host-down monitor. The URL is fetched through the same network checks as feeds (public addresses only). `newsagent watchdog` runs every 15 minutes to check the stale-run alarms, so a stopped poll or daily digest timer is detected even when no poll or digest runs; it sends no heartbeat.
 
@@ -153,7 +158,7 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 ## Reliability
 
 - **Config:** `newsagent-apply-config` validates a candidate with `newsagent check` and the live secrets before atomically replacing `/etc/newsagent/config.json` (keeping a timestamped backup), so an invalid edit does not stop the services.
-- **Database:** `newsagent` runs `PRAGMA quick_check` on open and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
+- **Database:** `newsagent` runs `PRAGMA quick_check` before each poll and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
 - **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
 - **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours). Other errors count against 3 tries.
 - **One bad item:** items whose batch failed are scored after all newer ones, and in smaller batches after each failure, down to one item. So only an item that fails by itself is given up.
