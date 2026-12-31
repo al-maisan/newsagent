@@ -129,8 +129,32 @@ CREATE TABLE IF NOT EXISTS feedback (
 	item_id  INTEGER PRIMARY KEY,
 	title    TEXT    NOT NULL,
 	vote     INTEGER NOT NULL CHECK (vote IN (-1, 1)),
-	voted_at INTEGER NOT NULL
+	voted_at INTEGER NOT NULL,
+	source       TEXT,
+	url          TEXT,
+	author       TEXT,
+	text         TEXT,
+	published_at INTEGER,
+	fetched_at   INTEGER,
+	priority     TEXT,
+	mention      INTEGER,
+	score        INTEGER,
+	duplicate    INTEGER,
+	steering     INTEGER,
+	near_miss_at INTEGER
 );`
+
+// voteItem are the item's columns a vote keeps, as they were when the reader
+// voted, so it can be replayed after the item was pruned. Except for title
+// they are NULL for votes of older versions whose item was gone already.
+const voteItem = `title, source, url, author, text, published_at, fetched_at, priority, mention, score, duplicate, steering, near_miss_at`
+
+// insertVote (args: vote, time) stores a vote for each item selected by the
+// FROM clause that follows; end it with onRevote.
+const (
+	insertVote = `INSERT INTO feedback (item_id, vote, voted_at, ` + voteItem + `) SELECT i.id, ?, ?, ` + voteItem
+	onRevote   = ` ON CONFLICT (item_id) DO UPDATE SET vote = excluded.vote, voted_at = excluded.voted_at`
+)
 
 // DupWindow is how far back Insert looks for the first item of a story: a
 // link seen again after that is a re-post with new discussion and stands on
@@ -293,6 +317,18 @@ var migrationColumns = []struct{ table, name, def string }{
 	{"sent_messages", "parts", "INTEGER"},
 	{"sent_messages", "digest_id", "INTEGER"},
 	{"sent_lines", "digest_id", "INTEGER"},
+	{"feedback", "source", "TEXT"},
+	{"feedback", "url", "TEXT"},
+	{"feedback", "author", "TEXT"},
+	{"feedback", "text", "TEXT"},
+	{"feedback", "published_at", "INTEGER"},
+	{"feedback", "fetched_at", "INTEGER"},
+	{"feedback", "priority", "TEXT"},
+	{"feedback", "mention", "INTEGER"},
+	{"feedback", "score", "INTEGER"},
+	{"feedback", "duplicate", "INTEGER"},
+	{"feedback", "steering", "INTEGER"},
+	{"feedback", "near_miss_at", "INTEGER"},
 }
 
 var migrationIndexes = []string{
@@ -423,6 +459,12 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			conn.ExecContext(ctx, `ROLLBACK`)
 			return err
 		}
+	}
+	// Votes of older versions: keep their item too, if it is still there.
+	if _, err := conn.ExecContext(ctx, `UPDATE feedback SET (`+voteItem+`) = (SELECT `+voteItem+` FROM items WHERE id = item_id)
+		WHERE fetched_at IS NULL AND item_id IN (SELECT id FROM items)`); err != nil {
+		conn.ExecContext(ctx, `ROLLBACK`)
+		return err
 	}
 	// Older databases used priority "ping" for mentions. Mentions are a
 	// separate flag now, so they no longer outrank digest items.
@@ -1265,7 +1307,8 @@ const (
 )
 
 // ApplyVotes applies votes in order to the items of their messages, in one
-// transaction: a later vote on an item replaces an earlier one. Applying the
+// transaction: a later vote on an item replaces an earlier one, but the copy of
+// the item stored with the first one stays (see voteItem). Applying the
 // same votes again gives the same result. Votes on messages that are not
 // recorded (alarms, other programs' messages, pruned) are ignored, and so
 // are votes on messages showing more than maxItems items: such a vote is
@@ -1331,9 +1374,7 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]V
 		res[i] = VoteApplied
 		switch v.Value {
 		case 1, -1:
-			_, err = tx.ExecContext(ctx, `INSERT INTO feedback (item_id, title, vote, voted_at)
-				SELECT i.id, i.title, ?, ? FROM sent_messages m JOIN items i ON i.id = m.item_id WHERE m.message_id = ?
-				ON CONFLICT (item_id) DO UPDATE SET title = excluded.title, vote = excluded.vote, voted_at = excluded.voted_at`,
+			_, err = tx.ExecContext(ctx, insertVote+` FROM sent_messages m JOIN items i ON i.id = m.item_id WHERE m.message_id = ?`+onRevote,
 				v.Value, v.At.Unix(), v.MessageID)
 		case 0:
 			_, err = tx.ExecContext(ctx, `DELETE FROM feedback WHERE item_id IN
@@ -1410,9 +1451,7 @@ func applyLines(ctx context.Context, tx *sql.Tx, v Vote) (VoteResult, int, error
 			continue
 		}
 		r = VoteApplied
-		if _, err := tx.ExecContext(ctx, `INSERT INTO feedback (item_id, title, vote, voted_at)
-			SELECT i.id, i.title, ?, ? FROM sent_lines l JOIN items i ON i.id = l.item_id WHERE `+where+` AND l.line = ?
-			ON CONFLICT (item_id) DO UPDATE SET title = excluded.title, vote = excluded.vote, voted_at = excluded.voted_at`,
+		if _, err := tx.ExecContext(ctx, insertVote+` FROM sent_lines l JOIN items i ON i.id = l.item_id WHERE `+where+` AND l.line = ?`+onRevote,
 			v.Value, v.At.Unix(), key, l); err != nil {
 			return 0, 0, err
 		}

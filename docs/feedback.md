@@ -34,7 +34,7 @@ sudo systemctl disable --now newsagent-feedback.timer
 - `/good 3 7`: only whole numbers, separated by spaces or commas, at most 20 different ones. `/good@yourbot 3` works too. If anything else in the message contains a digit (`/good 3;7`, `/good 3 and 7`), the whole vote is ignored. Words without digits (`/good thanks`) make it a vote on the whole message.
 - Line numbers the digest doesn't have are skipped, and so are those of a digest message Telegram rejected.
 - `/good 3` without replying counts for the latest digest sent before your message, so an hourly update that goes out later doesn't take your vote. `/good` without a number and without replying is ignored.
-- Votes on alarms and on messages older than 30 days are ignored. Votes are kept for a year.
+- Votes on alarms and on messages older than 30 days are ignored.
 - Telegram keeps unread updates for 24 hours. If newsagent doesn't read votes for longer, they are lost.
 
 Right after an upgrade from a version without line numbers, numbered votes don't work on its messages. Numbered votes without a reply are ignored until the next digest.
