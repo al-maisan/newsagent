@@ -43,6 +43,7 @@ type XSearch struct {
 	MinInterval    time.Duration
 	MaxPerDay      int    // safety cap on posts read per UTC day
 	Alarms         Alarms // optional
+	Feeds          Feeds  // optional: "search 1", "search 2", …
 
 	fetchTimeout time.Duration // 0: xsFetchTimeout
 }
@@ -136,8 +137,15 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	// Only for the HTTP calls: counters and alarms are still saved after it.
 	httpCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	outcomes := map[string]error{}
 	for i, q := range x.queries() {
+		name := fmt.Sprintf("search %d", i+1)
+		if b.left() <= 0 {
+			outcomes[name] = ErrSkipped
+			continue
+		}
 		got, newest, err := x.search(ctx, httpCtx, kv, b, q, now)
+		outcomes[name] = err
 		items = append(items, got...)
 		if newest != "" {
 			progress[kvXSSince+q.key] = newest
@@ -176,9 +184,10 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	if err := kv.Set(ctx, kvXSLastPoll, strconv.FormatInt(now.Unix(), 10)); err != nil {
 		slog.Warn("xsearch: saving last poll time failed", "err", err)
 	}
-	if len(items) == 0 && len(errs) > 0 {
+	if !ok && len(items) == 0 && len(errs) > 0 {
 		return nil, nil, errors.Join(errs...)
 	}
+	x.Feeds.note(ctx, outcomes)
 	return items, progress, nil
 }
 
