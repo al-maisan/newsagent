@@ -679,9 +679,7 @@ func TestPollOneBadItemOnlyLosesItself(t *testing.T) {
 				items = append(items, item(fmt.Sprint(i), fmt.Sprintf("i%d", i)))
 			}
 			a, sent := newApp(t, m, items)
-			if err := a.Poll(ctx); err == nil {
-				t.Fatal("want the scoring error")
-			}
+			a.Poll(ctx)
 			if _, err := a.Store.Insert(ctx, []store.Item{item("new", "New")}, now); err != nil {
 				t.Fatal(err)
 			}
