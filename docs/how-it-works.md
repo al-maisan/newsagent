@@ -1,6 +1,6 @@
 # How newsagent works
 
-The details behind the [README](../README.md). Config keys are explained in the [config reference](setup.md#config-reference).
+The details behind the [README](../README.md). Config keys are explained in the [config reference](configuration.md#config-reference).
 
 - [Runs](#runs)
 - [Scoring](#scoring)
@@ -15,19 +15,25 @@ The details behind the [README](../README.md). Config keys are explained in the 
 
 ## Runs
 
-| Command | Run by | What it does |
-|---|---|---|
-| `newsagent poll` | `newsagent-poll.timer`, every 15 min at :07/:22/:37/:52 | fetch sources → store new items in SQLite → send pings still pending → score with Claude → send new urgent pings |
-| `newsagent digest` | `newsagent-digest.timer`, 08:00 and 18:00 Europe/Istanbul | group notable items that no digest showed yet into a digest → send |
-| `newsagent hourly` | `newsagent-hourly.timer` (optional), 09:00–23:00 Europe/Istanbul, not 18:00 | short update with notable items that were in no digest yet → send; nothing is sent if there is nothing new |
-| `newsagent feedback` | `newsagent-feedback.timer` (optional), every minute | read your votes and store them (only with `telegram.feedback`; otherwise it exits at once) |
-| `newsagent backup` | `newsagent-backup.timer` (optional), daily | write a timestamped SQLite backup to `backup_dir` (`VACUUM INTO`) |
-| `newsagent eval` | you | replay up to 200 stored items through Score/Digest offline and print agreement, overlap, duplicate and cost metrics |
-| `newsagent watchdog` | `newsagent-watchdog.timer`, every 15 minutes | check the stale poll/digest alarms without running a poll or digest, so a stopped timer still raises an alarm |
-| `newsagent status` | you | print last successful runs (poll, daily digest, hourly digest, feedback), pending backlogs, daily read spend, source health and last error |
-| `newsagent stats` | you | print what each source and X account brought in the last 30 days (`newsagent -days 7 stats`: the last 7) |
+What each command does and when it runs: [Commands](operations.md#commands). Data flow:
 
-A poll runs for at most 14 minutes, a feedback run for at most 45 seconds, a watchdog run for at most 2 minutes. Runs may overlap: they share the SQLite database, and each write waits (up to 10 s) for the other's write to finish.
+```mermaid
+flowchart LR
+  S["Hacker News, RSS/Atom, X"] -->|"poll: fetch"| DB[("SQLite")]
+  DB <-->|"poll: score 0 to 10"| C["Claude Code CLI"]
+  DB -->|"poll: score 9+"| K["Second check"]
+  K <-->|"one item alone"| C
+  K -->|"passed"| P["Ping"]
+  DB -->|"digest, hourly: score 6+ and always-digest posts"| D["Digest"]
+  D <-->|"group into themes"| C
+  P --> T["Telegram"]
+  D --> T
+  T -.->|"feedback: your votes"| DB
+```
+
+Claude is called to score, for the second check before a ping, and to group a digest (`newsagent eval` calls it too, when you run it).
+
+A poll or digest runs for at most 14 minutes, a feedback run for at most 45 seconds, a watchdog run for at most 2 minutes, an eval for at most 60 minutes. A poll fetches up to 8 sources at once and gives all of them 4 minutes together; a source that is not done by then counts as failed. A poll that has items to score but no time left to score any fails. Runs may overlap: they share the SQLite database, and each write waits (up to 10 s) for the other's write to finish.
 
 ## Scoring
 
@@ -96,12 +102,13 @@ Twice a day, the items scoring 6 or higher are grouped into short themed section
 
 - **Each item once:** by default each item appears in one message only. A daily digest carries what no hourly update showed yet, and vice versa. Set `digest.each_item_once` to `false` to make the dailies recap the day's hourly updates.
 - **No repeats:** each digest is told what went out in the last 24 hours and leaves out items that only repeat those stories.
+- **Size:** a digest is made from at most 80 items: at most 30 posts that always go into the digest, then the best-scored others. The rest waits for the next digest.
 - Items the digest leaves out stay pending for the next digest (within 36 hours).
 - **BRICS quota:** feeds can carry a region, `"brics"` or `"world"`. Then at least `digest.brics_share` percent (default 70) of the regional items that digests showed in the last 24 hours come from BRICS feeds, counting the digest about to go out (items left out as repeats don't count): world items over the rest (the lowest-scored first) stay pending, and go out once enough BRICS items are there or age out after 36 hours. So a small hourly update can show world items when earlier digests left room. Without BRICS items in the last 24 hours, no world item reaches the digest. Feeds without a region, HN and X are not counted. Pings are not affected. With `digest.each_item_once` off, a daily digest counts only the earlier dailies, since it repeats the hourly updates. The quota counts the items given to Claude; an item it leaves out can shift the split a little.
 
 ## X
 
-**Priorities.** Every post from the accounts in `x.accounts` is in the digest, and it's pinged when it scores 9 or higher.
+**Priorities.** Every post from the accounts in `x.accounts` and `xsearch.always_digest` goes into the digest whatever it scores (at most 30 per digest), and it's pinged when it scores 9 or higher.
 
 **Mentions** of you are scored as direct messages. They are pinged only when they score 9 or higher, aren't duplicates, and come from someone you follow: an account in `x.accounts` or `xsearch.accounts`, or an author seen in your home timeline or those feeds in the last 30 days. Anyone can write a mention, so mentions from anyone else reach the digest at most.
 
@@ -122,14 +129,14 @@ Optional, off by default. Tap the 👍 or 👎 button under a ping, react to it 
 - Each vote is kept for a year together with a copy of the item (source, link, author, text, dates, score, flags, shown as a near miss or not), so it stays useful after the item itself is deleted. The copy shows the item as it was at the first vote, not when it was scored: the text of HN and X items is updated with newer numbers in between.
 - **Near misses:** with `digest.near_misses` set, each daily digest ends with a few random items that scored 1-2 points too low, under "Just missed (please vote)". Votes on their numbers (`/good 14`) show what scoring misses; a vote on the whole message does not count for them. Each is shown once. They don't count for the BRICS quota or as already sent stories, cost no Claude call, and never cause a digest by themselves. `newsagent eval` reports votes on them separately.
 - Votes are read every minute (`newsagent feedback`), so a tap gets its ✓ within about a minute. Until then Telegram shows a progress indicator on the button, until it gives up waiting.
-- Needs `telegram.feedback: true` and a bot token that **only newsagent uses** (see [setup](setup.md#feedback-optional)).
+- Needs `telegram.feedback: true` and a bot token that **only newsagent uses** (see [Feedback](feedback.md)).
 
 ## Alarms
 
 A ⚠️ Telegram message when something stops newsagent:
 - the Claude plan's usage limit (with the reset time);
-- X credits used up (402);
-- X access denied (401, or 403 on your own endpoints);
+- X credits or the SocialData balance used up (402);
+- X or SocialData access denied (401 or 403; for X, a 403 only counts on your own endpoints);
 - a daily read cap reached (`x.max_posts_per_day` or `xsearch.max_posts_per_day`);
 - no poll succeeded for `alarms.poll_after` (default `1h`) or no daily digest succeeded for `alarms.digest_after` (default `26h`); hourly updates keep their own timestamp and don't hide a broken daily digest;
 - Claude calls failing for `alarms.poll_after` for other reasons than the usage limit;
@@ -139,13 +146,6 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 
 **Claude not available.** A poll that fetched and stored its items but could not score them because Claude is busy or at its usage limit still counts as successful (exit code, heartbeat, `last successful poll`), since the items wait for the next poll. `newsagent status` shows the error, and Claude's own alarms above report it.
 
-**What a source brings.** `newsagent stats` prints one line per source, for the items fetched in the last 30 days (`-days` before `stats`: 1 to 30):
-- how many items it brought, and the percent of the scored ones in each score range; the ranges follow `thresholds.digest` and `thresholds.urgent` (by default 0-3, 4-5, 6-8, 9-10);
-- items without a model score: filtered (`filter.drop`), merged with the same story from another source, given up (scoring failed too often or the item got too old), still waiting;
-- items shown in digests, pings, your votes, and when the newest item was published.
-
-Below that, each account of `x.accounts` and `xsearch.accounts` with its posts and the time of the newest, accounts without any post first. A repost counts only for the first account that shared it, so accounts that mostly repost can look silent. It sends nothing and changes no items.
-
 **Run status.** Each poll, daily digest, hourly digest and feedback run records its last success, last error and source failures in the database. `newsagent status` shows those, the pending scoring/ping/digest backlog, and today's X and SocialData read counts. If `alarms.heartbeat_url` is set, newsagent sends a GET request there after every successful poll or digest, for an external host-down monitor. The URL is fetched through the same network checks as feeds (public addresses only). `newsagent watchdog` runs every 15 minutes to check the stale-run alarms, so a stopped poll or daily digest timer is detected even when no poll or digest runs; it sends no heartbeat.
 
 **Failed systemd units.** Every `newsagent-*.service` runs `OnFailure=newsagent-alert@%n.service`, which sends a 🔴 Telegram message with the host, unit, result and time (at most once per unit every 6 hours). The alert script reads the bot token and chat id straight from the config files, so it still works when a broken config stops every newsagent command.
@@ -154,7 +154,7 @@ Below that, each account of `x.accounts` and `xsearch.accounts` with its posts a
 
 **Links and text**
 - Links in messages always come from the fetched data, never from model output. Feed text is treated as untrusted data.
-- URLs and domain names inside titles, summaries and digest text are shown defanged (`https[:]//evil[.]com`), so Telegram doesn't make them clickable; only the source link next to each item is.
+- URLs and domain names inside titles, summaries and digest text are shown defanged (`https[:]//evil[.]com`), so Telegram doesn't make them clickable; only the source link next to each item is. `@name`, `#tag`, `$TAG` and `/command` get an invisible space after the sign, for the same reason.
 - Links longer than 2,048 bytes (HTML-escaped) are not used, with a warning in the log: a discussion link that long is dropped, and an item link that long is replaced by the discussion link; if there is none, the item is skipped. Cutting such a link would break it, and keeping it could break the HTML when a message is split into parts.
 
 **Network**
@@ -165,10 +165,12 @@ Below that, each account of `x.accounts` and `xsearch.accounts` with its posts a
 
 **Claude CLI.** It runs with every tool, MCP server and settings file disabled, and with a clean environment (so no `ANTHROPIC_API_KEY` can switch it to API billing).
 
+**Secrets and services.** Secrets come from the environment only, never from the config file. On the host they are in a root-only file. The systemd units run newsagent as an unprivileged dynamic user in a sandbox; only the failure alert runs as root, since it reads that file.
+
 ## Reliability
 
 - **Config:** `newsagent-apply-config` validates a candidate with `newsagent check` and the live secrets before atomically replacing `/etc/newsagent/config.json` (keeping a timestamped backup), so an invalid edit does not stop the services.
-- **Database:** `newsagent` runs `PRAGMA quick_check` before each poll and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
+- **Database:** `newsagent` runs `PRAGMA quick_check` before each poll and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](operations.md#backup-and-restore).
 - **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
 - **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours). Other errors count against 3 tries.
 - **One bad item:** items whose batch failed are scored after all newer ones, and in smaller batches after each failure, down to one item. So only an item that fails by itself is given up.
