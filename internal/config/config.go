@@ -71,12 +71,14 @@ func (f Feed) PrivateHost() string {
 
 // Config is the newsagent configuration.
 type Config struct {
-	DBPath    string   `json:"db_path"`
-	BackupDir string   `json:"backup_dir"` // where newsagent backup writes snapshots
-	MaxAge    Duration `json:"max_age"`    // ignore items published earlier than this
-	Timezone  string   `json:"timezone"`   // for times shown in messages
-	Feeds     []Feed   `json:"feeds"`
-	HN        struct {
+	DBPath    string `json:"db_path"`
+	BackupDir string `json:"backup_dir"` // where newsagent backup writes snapshots
+	// BackupKeep is how many backups newsagent backup keeps (0: all).
+	BackupKeep int      `json:"backup_keep"`
+	MaxAge     Duration `json:"max_age"`  // ignore items published earlier than this
+	Timezone   string   `json:"timezone"` // for times shown in messages
+	Feeds      []Feed   `json:"feeds"`
+	HN         struct {
 		Enabled bool `json:"enabled"`
 		TopN    int  `json:"top_n"`
 	} `json:"hn"`
@@ -283,6 +285,7 @@ func (c *Config) validate() error {
 				fmt.Sprintf("backup_dir must be inside the database directory %q", dbDir))
 		}
 	}
+	check(c.BackupKeep >= 0, "backup_keep must be >= 0 (0: keep all)")
 	check(c.MaxAge > 0 && time.Duration(c.MaxAge) < store.Retention,
 		fmt.Sprintf("max_age must be > 0 and < %s (items are pruned after that)", store.Retention))
 	if _, err := time.LoadLocation(c.Timezone); err != nil {
