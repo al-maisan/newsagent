@@ -157,5 +157,6 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 - **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
 - **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours). Other errors count against 3 tries.
 - **One bad item:** items whose batch failed are scored after all newer ones, and in smaller batches after each failure, down to one item. So only an item that fails by itself is given up.
+- **Digest:** after a temporary failure (not the usage limit) the call to Claude is repeated once, 30 seconds later, if enough of the run's time is left. Otherwise the items wait for the next digest.
 - **Sending:** an item is marked as sent only after Telegram accepts it, so failed sends are retried on the next run.
 - **Rejected messages:** a message Telegram rejects for its content (bad HTML, too long) is resent once as plain text. If that fails too, it is logged and skipped, so it cannot block the messages behind it. Digest items in a skipped part stay pending for the next digest, unless a sent part showed the same item too (another item with the same link does not count).
