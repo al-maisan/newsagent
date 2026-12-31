@@ -80,6 +80,7 @@ You will most likely change `llm.interests`, `feeds`, `x.*` or `xsearch.*`, `tim
 | `xsearch.include_reposts` | `true` | include plain reposts (like bell notifications): shown as "@account reposted @author: …", linked to the original post |
 | `xsearch.min_interval` | `15m` | minimum time between searches |
 | `xsearch.max_posts_per_day` | `2000` | at least 20: safety cap on posts read per UTC day ($0.20 per 1,000). Searches that find nothing are not counted: 3 per hour are free, the others cost $0.0002 each |
+| `xsearch.max_articles_per_day` | `50` | X Articles read per UTC day ($0.002 each, on top of the posts); `0`: none. When a post or repost is only a link to an article, its title and the start of its text are used instead of the link. Above the limit, such posts keep only the link |
 | `llm.claude_path` | `claude` | Claude Code CLI binary |
 | `llm.home_dir` | `/var/lib/newsagent` | writable HOME for the CLI |
 | `llm.model` | `claude-opus-5-5` | Claude model for scoring, the check before a ping and digests |

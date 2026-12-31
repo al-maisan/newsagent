@@ -332,8 +332,12 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			IncludeReposts: cfg.XSearch.IncludeReposts,
 			MinInterval:    time.Duration(cfg.XSearch.MinInterval),
 			MaxPerDay:      cfg.XSearch.MaxPerDay,
-			Alarms:         a,
-			Feeds:          noteFeeds(a, "xsearch"),
+			MaxArticles:    cfg.XSearch.MaxArticles,
+			StoredText: func(ctx context.Context, id string) (string, bool, error) {
+				return st.ItemText(ctx, "x", id)
+			},
+			Alarms: a,
+			Feeds:  noteFeeds(a, "xsearch"),
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "xsearch", Fetch: withProgress(st, xs.Fetch)})
 		searches := xs.Searches()

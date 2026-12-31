@@ -269,7 +269,7 @@ func TestLoadXSearch(t *testing.T) {
 	if _, err := Load(write(t, ok), env(e)); err != nil {
 		t.Fatalf("always_digest subset: %v", err)
 	}
-	if c.Secrets.SocialDataKey != "k" || time.Duration(c.XSearch.MinInterval) != 15*time.Minute || c.XSearch.MaxPerDay != 2000 || !c.XSearch.IncludeReposts {
+	if c.Secrets.SocialDataKey != "k" || time.Duration(c.XSearch.MinInterval) != 15*time.Minute || c.XSearch.MaxPerDay != 2000 || c.XSearch.MaxArticles != 50 || !c.XSearch.IncludeReposts {
 		t.Fatalf("defaults: %+v", c.XSearch)
 	}
 	for name, bad := range map[string]string{
@@ -277,6 +277,7 @@ func TestLoadXSearch(t *testing.T) {
 		"bad account":       `{"xsearch":{"enabled":true,"accounts":["@alice"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"duplicate":         `{"xsearch":{"enabled":true,"accounts":["a","A"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"low cap":           `{"xsearch":{"enabled":true,"accounts":["a"],"max_posts_per_day":5},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
+		"articles":          `{"xsearch":{"enabled":true,"accounts":["a"],"max_articles_per_day":-1},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"digest not listed": `{"xsearch":{"enabled":true,"accounts":["a"],"always_digest":["b"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 		"in both sources":   `{"x":{"enabled":true,"accounts":["Alice"]},"xsearch":{"enabled":true,"accounts":["alice"]},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`,
 	} {

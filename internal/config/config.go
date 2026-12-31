@@ -102,6 +102,7 @@ type Config struct {
 		IncludeReposts bool     `json:"include_reposts"`
 		MinInterval    Duration `json:"min_interval"`
 		MaxPerDay      int      `json:"max_posts_per_day"`
+		MaxArticles    int      `json:"max_articles_per_day"` // 0: articles are not read
 	} `json:"xsearch"`
 	LLM struct {
 		ClaudePath   string `json:"claude_path"`
@@ -268,6 +269,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	c.X.HomeTimeline = true
 	c.XSearch.MinInterval = Duration(15 * time.Minute)
 	c.XSearch.MaxPerDay = 2000
+	c.XSearch.MaxArticles = 50
 	c.XSearch.IncludeReposts = true
 	c.LLM.ClaudePath = "claude"
 	c.LLM.HomeDir = "/var/lib/newsagent"
@@ -391,6 +393,7 @@ func (c *Config) validate() error {
 		}
 		check(c.XSearch.MinInterval > 0, "xsearch.min_interval must be > 0")
 		check(c.XSearch.MaxPerDay >= 20, "xsearch.max_posts_per_day must be >= 20")
+		check(c.XSearch.MaxArticles >= 0, "xsearch.max_articles_per_day must be >= 0")
 	}
 	check(c.LLM.Model != "" && c.LLM.ClaudePath != "", "llm.model or llm.claude_path is empty")
 	check(strings.HasPrefix(c.LLM.HomeDir, "/"), "llm.home_dir must be an absolute path")
