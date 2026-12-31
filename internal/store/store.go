@@ -1046,6 +1046,31 @@ func (s *Store) Counts(ctx context.Context, r PingRules, digestMin int, now time
 	return c, nil
 }
 
+// Origin is where items come from: a source or, for X posts, their author (in
+// lower case).
+type Origin struct{ Source, Author string }
+
+// Arrivals returns, for each origin, when it brought new items after since:
+// the distinct fetch times, oldest first.
+func (s *Store) Arrivals(ctx context.Context, since time.Time) (map[Origin][]time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT source, CASE source WHEN 'x' THEN lower(author) ELSE '' END, fetched_at
+		FROM items WHERE fetched_at > ? ORDER BY fetched_at`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[Origin][]time.Time{}
+	for rows.Next() {
+		var o Origin
+		var at int64
+		if err := rows.Scan(&o.Source, &o.Author, &at); err != nil {
+			return nil, err
+		}
+		out[o] = append(out[o], time.Unix(at, 0))
+	}
+	return out, rows.Err()
+}
+
 // SourceStat is what one source brought. An item has a score (Low to
 // Urgent), was filtered, or has none: Merged, GivenUp or Waiting.
 type SourceStat struct {

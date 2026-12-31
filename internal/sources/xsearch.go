@@ -89,8 +89,9 @@ type xsPage struct {
 
 // xsQuery is one search over a group of accounts.
 type xsQuery struct {
-	key  string // stable id of the account group, for its since_id
-	text string // "(from:a OR from:b) [-filter:replies]"
+	key      string   // stable id of the account group, for its since_id
+	text     string   // "(from:a OR from:b) [-filter:replies]"
+	accounts []string // in lower case
 }
 
 // Fetch returns new posts of the configured accounts and the read position
@@ -139,7 +140,7 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	defer cancel()
 	outcomes := map[string]error{}
 	for i, q := range x.queries() {
-		name := fmt.Sprintf("search %d", i+1)
+		name := searchName(i)
 		if b.left() <= 0 {
 			outcomes[name] = ErrSkipped
 			continue
@@ -191,6 +192,20 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	return items, progress, nil
 }
 
+func searchName(i int) string { return fmt.Sprintf("search %d", i+1) }
+
+// Searches returns the search (as told to Feeds) that covers each account
+// (in lower case).
+func (x *XSearch) Searches() map[string]string {
+	out := map[string]string{}
+	for i, q := range x.queries() {
+		for _, a := range q.accounts {
+			out[a] = searchName(i)
+		}
+	}
+	return out
+}
+
 // queries packs the accounts into as few searches as fit in
 // xsMaxQuery, leaving room for since_id/since_time.
 func (x *XSearch) queries() []xsQuery {
@@ -211,7 +226,7 @@ func (x *XSearch) queries() []xsQuery {
 		sorted := append([]string(nil), group...)
 		sort.Strings(sorted)
 		sum := sha1.Sum([]byte(strings.Join(sorted, ",")))
-		out = append(out, xsQuery{key: hex.EncodeToString(sum[:8]), text: "(from:" + strings.Join(group, " OR from:") + ")" + filter})
+		out = append(out, xsQuery{key: hex.EncodeToString(sum[:8]), text: "(from:" + strings.Join(group, " OR from:") + ")" + filter, accounts: group})
 		group = nil
 	}
 	for _, a := range x.Accounts {

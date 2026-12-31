@@ -119,6 +119,15 @@ func TestXSearchQueriesFit(t *testing.T) {
 	if !slices.Equal(seen, accounts) {
 		t.Fatalf("accounts lost or repeated: %d of %d", len(seen), len(accounts))
 	}
+	searches := x.Searches()
+	for i, name := range []string{"search 1", "search 2"} {
+		if !strings.Contains(qs[i].text, "from:"+accounts[i*30]) || searches[accounts[i*30]] != name {
+			t.Errorf("%s: %q is in %q", name, accounts[i*30], searches[accounts[i*30]])
+		}
+	}
+	if len(searches) != len(accounts) {
+		t.Errorf("searches of %d accounts, want %d", len(searches), len(accounts))
+	}
 	if qs[0].key == qs[1].key || x.queries()[0].key != qs[0].key {
 		t.Fatal("query keys must be distinct and stable")
 	}

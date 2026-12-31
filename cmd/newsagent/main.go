@@ -254,6 +254,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		PollAfter:        time.Duration(cfg.Alarms.PollAfter),
 		DigestAfter:      time.Duration(cfg.Alarms.DigestAfter),
 		SourceFailures:   cfg.Alarms.SourceFailures,
+		QuietAfter:       time.Duration(cfg.Alarms.QuietAfter),
 		XMaxPerDay:       cfg.X.MaxPerDay,
 		XSearchMaxPerDay: cfg.XSearch.MaxPerDay,
 	}
@@ -283,6 +284,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 	if cfg.HN.Enabled {
 		hn := &sources.HN{Client: hc, BaseURL: sources.HNBaseURL, TopN: cfg.HN.TopN}
 		a.Sources = append(a.Sources, app.Source{Name: "hn", Fetch: noCommit(hn.Fetch)})
+		a.Watch = append(a.Watch, app.Watch{Name: "hn", Items: store.Origin{Source: "hn"}, Source: "hn"})
 	}
 	for _, f := range cfg.Feeds {
 		feed := &sources.Feed{Client: hc, Name: f.Name, URL: f.URL}
@@ -291,6 +293,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			feed.Client = sources.NewClient(h)
 		}
 		a.Sources = append(a.Sources, app.Source{Name: f.Name, Fetch: noCommit(feed.Fetch)})
+		a.Watch = append(a.Watch, app.Watch{Name: f.Name, Items: store.Origin{Source: f.Name}, Source: f.Name})
 	}
 	if cfg.X.Enabled {
 		s := cfg.Secrets
@@ -309,6 +312,9 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			Feeds:          noteFeeds(a, "x"),
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "x", Fetch: withProgress(st, x.Fetch)})
+		for _, acc := range cfg.X.Accounts {
+			a.Watch = append(a.Watch, watchAccount(acc, "x", "accounts"))
+		}
 	}
 
 	if cfg.XSearch.Enabled {
@@ -328,6 +334,10 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			Feeds:          noteFeeds(a, "xsearch"),
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "xsearch", Fetch: withProgress(st, xs.Fetch)})
+		searches := xs.Searches()
+		for _, acc := range cfg.XSearch.Accounts {
+			a.Watch = append(a.Watch, watchAccount(acc, "xsearch", searches[strings.ToLower(acc)]))
+		}
 	}
 
 	switch cmd {
@@ -426,6 +436,11 @@ func (d detachedKV) DeleteBefore(ctx context.Context, prefix, bound string) erro
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kvTimeout)
 	defer cancel()
 	return d.kv.DeleteBefore(ctx, prefix, bound)
+}
+
+// watchAccount watches the posts of an X account read by part of source.
+func watchAccount(account, source, part string) app.Watch {
+	return app.Watch{Name: "@" + account, Items: store.Origin{Source: "x", Author: strings.ToLower(account)}, Source: source, Part: part}
 }
 
 func noteFeeds(a *app.App, source string) sources.Feeds {

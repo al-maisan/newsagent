@@ -112,6 +112,10 @@ type App struct {
 	// this many times in a row (0: off).
 	PollAfter, DigestAfter time.Duration
 	SourceFailures         int
+	// QuietAfter is the least time without new items after which a source of
+	// Watch counts as gone quiet (0: off; see checkQuiet).
+	QuietAfter time.Duration
+	Watch      []Watch
 	// Heartbeat, if set, is called after every successful poll or digest for
 	// external host-down monitoring.
 	Heartbeat func(ctx context.Context) error
@@ -261,6 +265,7 @@ func (a *App) Poll(ctx context.Context) (err error) {
 	} else if n > 0 {
 		slog.Info("pruned old items", "count", n)
 	}
+	a.checkQuiet(ctx, now)
 	return errors.Join(errs...)
 }
 

@@ -50,7 +50,7 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if c.LLM.Model != "claude-opus-5-5" || c.HN.TopN != 30 || time.Duration(c.MaxAge) != 48*time.Hour || c.Thresholds.Urgent != 9 ||
 		time.Duration(c.Thresholds.MaxPingAge) != 12*time.Hour || c.BackupDir != "/var/lib/newsagent/backups" ||
-		time.Duration(c.Alarms.PollAfter) != time.Hour || time.Duration(c.Alarms.DigestAfter) != 26*time.Hour || c.Alarms.SourceFailures != 3 {
+		time.Duration(c.Alarms.PollAfter) != time.Hour || time.Duration(c.Alarms.DigestAfter) != 26*time.Hour || c.Alarms.SourceFailures != 3 || time.Duration(c.Alarms.QuietAfter) != 72*time.Hour {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
 	c5, err := Load(write(t, `{"db_path":"rel/data/news.db","llm":{"interests":"tech"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
@@ -371,6 +371,14 @@ func TestQuietHours(t *testing.T) {
 		_, err := Load(write(t, `{"thresholds":{"quiet_hours":`+q+`},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
 		if (err == nil) != want {
 			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestQuietAfter(t *testing.T) {
+	for v, want := range map[string]bool{"0s": true, "24h": true, "240h": true, "23h": false, "-24h": false} {
+		if _, err := Load(write(t, `{"alarms":{"quiet_after":"`+v+`"},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv)); (err == nil) != want {
+			t.Errorf("%s: %v", v, err)
 		}
 	}
 }
