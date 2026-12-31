@@ -84,6 +84,8 @@ type App struct {
 	// MaxPingAge: items published (undated: fetched) longer ago never ping;
 	// they can still reach the digest (0: no limit).
 	MaxPingAge time.Duration
+	// Quiet, if set, reports whether pings sent at that time make no sound.
+	Quiet func(time.Time) bool
 	// RescoreHN and RescoreX are the HN points and X likes at which an item
 	// that scored below DigestScore is scored once more (see
 	// store.RescoreRising; 0: off).
@@ -507,7 +509,11 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 			continue
 		}
 		q.pings--
-		_, err = a.sendItems(ctx, a.renderUrgent(it), store.Sent{Items: []int64{it.ID}})
+		sctx, silent := ctx, a.Quiet != nil && a.Quiet(a.Now())
+		if silent {
+			sctx = telegram.Silent(ctx)
+		}
+		_, err = a.sendItems(sctx, a.renderUrgent(it), store.Sent{Items: []int64{it.ID}})
 		rejected := telegram.IsRejected(err)
 		if err != nil && !rejected {
 			return true, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
@@ -516,7 +522,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 			slog.Error("urgent rejected, skipped", "id", it.ID, "source", it.Source, "err", err)
 			errs = append(errs, fmt.Errorf("urgent %d rejected: %w", it.ID, err))
 		} else {
-			slog.Info("urgent sent", "id", it.ID, "source", it.Source, "score", it.Score)
+			slog.Info("urgent sent", "id", it.ID, "source", it.Source, "score", it.Score, "silent", silent)
 		}
 		if err := a.markUrgent(ctx, it.ID, now, rejected); err != nil {
 			return true, errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)

@@ -218,6 +218,9 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		XMaxPerDay:       cfg.X.MaxPerDay,
 		XSearchMaxPerDay: cfg.XSearch.MaxPerDay,
 	}
+	if q := cfg.Thresholds.QuietHours; q != (config.QuietHours{}) {
+		a.Quiet = func(t time.Time) bool { return q.Contains(t.In(loc)) }
+	}
 	if cfg.Alarms.HeartbeatURL != "" {
 		url := cfg.Alarms.HeartbeatURL
 		a.Heartbeat = func(ctx context.Context) error {

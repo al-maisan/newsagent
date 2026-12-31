@@ -72,6 +72,8 @@ Items scoring 9 or higher are sent right away, at most 3 per poll, with repeats 
 - Each check gets at most 90 seconds, and a check starts only while 3 minutes are left in the run. A timeout or crash ends the run's checks; unchecked items wait for the next poll.
 - Vetoed items don't count against the 3 pings per poll, but at most 6 items are checked per poll.
 
+**Quiet hours.** With `thresholds.quiet_hours` set, pings in that time still arrive at once, but without a sound.
+
 **Never pinged** (they can still reach the digest):
 - items from sources in `thresholds.never_ping`;
 - old news: items published more than 12 hours ago (`thresholds.max_ping_age`). X reposts count from when the original was posted, items without a publish date from when they were fetched.

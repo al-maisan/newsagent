@@ -150,6 +150,8 @@ type Config struct {
 		// re-scored item can reach the digest but never pings.
 		RescoreHNPoints int `json:"rescore_hn_points"`
 		RescoreXLikes   int `json:"rescore_x_likes"`
+		// QuietHours: pings sent in this time arrive without a sound.
+		QuietHours QuietHours `json:"quiet_hours"`
 	} `json:"thresholds"`
 	Telegram struct {
 		ChatID string `json:"chat_id"`
@@ -172,6 +174,37 @@ type Config struct {
 	} `json:"alarms"`
 
 	Secrets Secrets `json:"-"`
+}
+
+// QuietHours is a daily time range in Config.Timezone, From included and To
+// not; it may span midnight. Both empty: off.
+type QuietHours struct {
+	From string `json:"from"` // "HH:MM"
+	To   string `json:"to"`
+}
+
+func (q QuietHours) valid() bool {
+	if q == (QuietHours{}) {
+		return true
+	}
+	from, ferr := time.Parse("15:04", q.From)
+	to, terr := time.Parse("15:04", q.To)
+	return ferr == nil && terr == nil && !from.Equal(to)
+}
+
+// Contains reports whether t's clock time, in t's location, is in the range.
+func (q QuietHours) Contains(t time.Time) bool {
+	from, ferr := time.Parse("15:04", q.From)
+	to, terr := time.Parse("15:04", q.To)
+	if ferr != nil || terr != nil {
+		return false
+	}
+	m := func(t time.Time) int { return t.Hour()*60 + t.Minute() }
+	f, e, n := m(from), m(to), m(t)
+	if f < e {
+		return f <= n && n < e
+	}
+	return n >= f || n < e
 }
 
 // FeedbackChatID returns telegram.chat_id as the id of a private chat,
@@ -374,6 +407,7 @@ func (c *Config) validate() error {
 	check(c.Thresholds.MaxPingAge > 0, "thresholds.max_ping_age must be > 0")
 	check(c.Thresholds.RescoreHNPoints >= 0 && c.Thresholds.RescoreXLikes >= 0,
 		"thresholds.rescore_hn_points and thresholds.rescore_x_likes must be >= 0 (0: off)")
+	check(c.Thresholds.QuietHours.valid(), `thresholds.quiet_hours: from and to must be different times like "23:00"`)
 	seen := map[string]bool{}
 	for _, src := range c.Thresholds.NeverPing {
 		check(names[src], fmt.Sprintf("thresholds.never_ping: %q is not hn, x or a feed name", src))

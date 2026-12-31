@@ -2,8 +2,11 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -155,6 +158,27 @@ func TestPollUrgentOnce(t *testing.T) {
 	}
 	if len(*sent) != 1 || m.scoreCall != 1 {
 		t.Fatalf("re-sent or re-scored: sent=%d scoreCalls=%d", len(*sent), m.scoreCall)
+	}
+}
+
+func TestPingSilentInQuietHours(t *testing.T) {
+	for _, quiet := range []bool{false, true} {
+		m := &fakeModel{scores: map[string]int{"Huge": 10}}
+		a, _ := newApp(t, m, []store.Item{item("1", "Huge")})
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewDecoder(r.Body).Decode(&body)
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+		}))
+		defer srv.Close()
+		a.Send = (&telegram.Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "t", ChatID: "1"}).Send
+		a.Quiet = func(at time.Time) bool { return quiet && at.Equal(now) }
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if silent := body["disable_notification"] == true; body["text"] == nil || silent != quiet {
+			t.Fatalf("quiet %v: sent %v", quiet, body)
+		}
 	}
 }
 
