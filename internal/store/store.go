@@ -976,6 +976,97 @@ func (s *Store) Counts(ctx context.Context, r PingRules, digestMin int, now time
 	return c, nil
 }
 
+// SourceStat is what one source brought. An item has a score (Low to
+// Urgent), was filtered, or has none: Merged, GivenUp or Waiting.
+type SourceStat struct {
+	Source string
+	Items  int
+	// Low scored 3 or more below the digest threshold, Near 1 or 2 below,
+	// Digest reached it, and Urgent reached the ping threshold.
+	Low, Near, Digest, Urgent int
+	Filtered                  int // by filter.drop
+	Merged                    int // the same story as an item of another source
+	GivenUp                   int // scoring failed too often, or the item got too old
+	Waiting                   int
+	Shown                     int // in at least one digest
+	Pings                     int
+	Liked, Disliked           int
+	Newest                    time.Time // by publish time; undated items: fetch time
+}
+
+// newestItem is when the newest item of a group was published (undated:
+// fetched).
+const newestItem = `MAX(COALESCE(NULLIF(published_at, 0), fetched_at))`
+
+// SourceStats returns the stats of each source with items fetched after
+// since. waitSince is the start of the scoring window (see Unscored).
+func (s *Store) SourceStats(ctx context.Context, digestMin, urgentMin int, since, waitSince time.Time) ([]SourceStat, error) {
+	args := []any{digestMin - 2, digestMin - 2, digestMin, digestMin, urgentMin, urgentMin}
+	args = append(args, unscoredArgs(waitSince)...) // merged
+	args = append(args, unscoredArgs(waitSince)...) // waiting
+	rows, err := s.db.QueryContext(ctx, `SELECT source, COUNT(*),
+		COUNT(*) FILTER (WHERE score >= 0 AND score < ?),
+		COUNT(*) FILTER (WHERE score >= 0 AND score >= ? AND score < ?),
+		COUNT(*) FILTER (WHERE score >= ? AND score < ?),
+		COUNT(*) FILTER (WHERE score >= ?),
+		COUNT(*) FILTER (WHERE score = `+filteredSQL+`),
+		COUNT(*) FILTER (WHERE score IS NULL AND dup_of IS NOT NULL AND NOT (`+unscored+`)),
+		COUNT(*) FILTER (WHERE `+unscored+`),
+		COUNT(*) FILTER (WHERE score IS NULL),
+		COUNT(*) FILTER (WHERE (digest_sent_at IS NOT NULL AND digest_repeat = 0) OR (hourly_sent_at IS NOT NULL AND hourly_repeat = 0)),
+		COUNT(*) FILTER (WHERE urgent_sent_at IS NOT NULL AND urgent_rejected = 0),
+		COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM feedback f WHERE f.item_id = items.id AND f.vote = 1)),
+		COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM feedback f WHERE f.item_id = items.id AND f.vote = -1)),
+		`+newestItem+` FROM items WHERE fetched_at > ? GROUP BY source`, append(args, since.Unix())...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SourceStat
+	for rows.Next() {
+		var st SourceStat
+		var unscoredItems int
+		var newest int64
+		if err := rows.Scan(&st.Source, &st.Items, &st.Low, &st.Near, &st.Digest, &st.Urgent, &st.Filtered, &st.Merged, &st.Waiting,
+			&unscoredItems, &st.Shown, &st.Pings, &st.Liked, &st.Disliked, &newest); err != nil {
+			return nil, err
+		}
+		st.GivenUp = unscoredItems - st.Merged - st.Waiting
+		st.Newest = time.Unix(newest, 0)
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// AccountStat is what one X account brought.
+type AccountStat struct {
+	Posts  int
+	Newest time.Time
+}
+
+// XPosts returns the stats of each author (in lower case) of X posts fetched
+// after since.
+func (s *Store) XPosts(ctx context.Context, since time.Time) (map[string]AccountStat, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT lower(author), COUNT(*), `+newestItem+` FROM items
+		WHERE source = 'x' AND fetched_at > ? GROUP BY 1`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]AccountStat{}
+	for rows.Next() {
+		var author string
+		var st AccountStat
+		var newest int64
+		if err := rows.Scan(&author, &st.Posts, &newest); err != nil {
+			return nil, err
+		}
+		st.Newest = time.Unix(newest, 0)
+		out[author] = st
+	}
+	return out, rows.Err()
+}
+
 // MarkDigestSent records that items went out in a digest of the given kind.
 func (s *Store) MarkDigestSent(ctx context.Context, kind DigestKind, ids []int64, now time.Time) error {
 	return s.MarkDigest(ctx, kind, ids, nil, now)

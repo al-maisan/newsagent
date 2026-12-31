@@ -1,7 +1,7 @@
 // Command newsagent watches tech news sources and your X timeline and keeps
 // you up to date via Telegram.
 //
-// Usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check
+// Usage: newsagent [-config path] [-days n] poll|digest|hourly|feedback|backup|eval|watchdog|status|stats|check
 package main
 
 import (
@@ -55,6 +55,9 @@ const feedbackTimeout = 45 * time.Second
 // send up to two Telegram alarms.
 const watchdogTimeout = 2 * time.Minute
 
+// maxStatsDays: older items are deleted, except undated ones.
+const maxStatsDays = int(store.Retention / (24 * time.Hour))
+
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if err := run(os.Args[1:], os.Getenv, telegram.BaseURL, nil); err != nil {
@@ -68,12 +71,16 @@ func main() {
 func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.Client) error {
 	fs := flag.NewFlagSet("newsagent", flag.ContinueOnError)
 	cfgPath := fs.String("config", "/etc/newsagent/config.json", "config file")
+	days := fs.Int("days", maxStatsDays, "days shown by stats")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cmd := fs.Arg(0)
-	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "backup", "eval", "watchdog", "status", "check"}, cmd) {
-		return fmt.Errorf("usage: newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check")
+	if fs.NArg() != 1 || !slices.Contains([]string{"poll", "digest", "hourly", "feedback", "backup", "eval", "watchdog", "status", "stats", "check"}, cmd) {
+		return fmt.Errorf("usage: newsagent [-config path] [-days n] poll|digest|hourly|feedback|backup|eval|watchdog|status|stats|check")
+	}
+	if *days < 1 || *days > maxStatsDays {
+		return fmt.Errorf("-days must be 1..%d (items are kept for %d days)", maxStatsDays, maxStatsDays)
 	}
 	cfg, err := config.Load(*cfgPath, getenv)
 	if err != nil {
@@ -154,6 +161,33 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			PollAfter: time.Duration(cfg.Alarms.PollAfter), DigestAfter: time.Duration(cfg.Alarms.DigestAfter)}
 		return a.Watchdog(ctx)
 	}
+	loc, _ := time.LoadLocation(cfg.Timezone) // validated in config.Load
+	var accounts []string                     // all X accounts read
+	if cfg.X.Enabled {
+		accounts = append(accounts, cfg.X.Accounts...)
+	}
+	if cfg.XSearch.Enabled {
+		accounts = append(accounts, cfg.XSearch.Accounts...)
+	}
+	if cmd == "stats" {
+		a := &app.App{Store: st, Now: time.Now, Loc: loc, DigestScore: cfg.Thresholds.Digest, UrgentScore: cfg.Thresholds.Urgent}
+		var names []string // as in store.Item.Source
+		if cfg.HN.Enabled {
+			names = append(names, "hn")
+		}
+		if cfg.X.Enabled || cfg.XSearch.Enabled {
+			names = append(names, "x")
+		}
+		for _, f := range cfg.Feeds {
+			names = append(names, f.Name)
+		}
+		out, err := a.Stats(ctx, *days, names, accounts)
+		if err != nil {
+			return err
+		}
+		fmt.Print(out)
+		return nil
+	}
 	// Replies are not in the account feeds when excluded, so they get no
 	// digest priority there either.
 	if cfg.X.Enabled && !cfg.X.ExcludeReplies {
@@ -162,7 +196,6 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		}
 	}
 
-	loc, _ := time.LoadLocation(cfg.Timezone) // validated in config.Load
 	for _, f := range cfg.Feeds {
 		if strings.HasPrefix(f.URL, "http://") {
 			slog.Warn("feed uses plain http: its content can be changed in transit", "feed", f.Name)
@@ -240,13 +273,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			return st.Feedback(ctx, llm.MaxFeedbackTitles)
 		}
 	}
-	// Mentions ping only from accounts the reader follows (or reads).
-	if cfg.X.Enabled {
-		a.Follows = append(a.Follows, cfg.X.Accounts...)
-	}
-	if cfg.XSearch.Enabled {
-		a.Follows = append(a.Follows, cfg.XSearch.Accounts...)
-	}
+	a.Follows = accounts // mentions ping only from accounts the reader follows (or reads)
 	if cfg.HN.Enabled {
 		hn := &sources.HN{Client: hc, BaseURL: sources.HNBaseURL, TopN: cfg.HN.TopN}
 		a.Sources = append(a.Sources, app.Source{Name: "hn", Fetch: noCommit(hn.Fetch)})
