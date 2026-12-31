@@ -41,6 +41,10 @@ const (
 	scoreMargin = time.Minute
 	checkMargin = 90 * time.Second
 	checkBudget = llm.CheckTimeout + checkMargin
+	scoreBudget = llm.DefaultTimeout + scoreMargin + checkBudget
+	// fetchTimeout leaves a minute for storing the items before a scoring
+	// batch must have started.
+	fetchTimeout = runTimeout - scoreBudget - time.Minute
 	// digestMargin is left after a digest's model call for sending its parts.
 	digestMargin = 2 * time.Minute
 )
@@ -228,7 +232,8 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		UrgentScore:      cfg.Thresholds.Urgent,
 		DigestScore:      cfg.Thresholds.Digest,
 		MaxUrgentPoll:    cfg.Thresholds.MaxUrgentPoll,
-		ScoreBudget:      llm.DefaultTimeout + scoreMargin + checkBudget,
+		FetchTimeout:     fetchTimeout,
+		ScoreBudget:      scoreBudget,
 		CheckBudget:      checkBudget,
 		DigestBudget:     llm.DefaultTimeout + digestMargin,
 		DigestRetryWait:  30 * time.Second,
@@ -398,6 +403,30 @@ func heartbeat(ctx context.Context, client *http.Client, rawURL string) error {
 	return nil
 }
 
+// detachedKV is a KV whose calls go on after their context ended, for at
+// most kvTimeout.
+type detachedKV struct{ kv sources.KV }
+
+const kvTimeout = 10 * time.Second
+
+func (d detachedKV) Get(ctx context.Context, key string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kvTimeout)
+	defer cancel()
+	return d.kv.Get(ctx, key)
+}
+
+func (d detachedKV) Set(ctx context.Context, key, value string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kvTimeout)
+	defer cancel()
+	return d.kv.Set(ctx, key, value)
+}
+
+func (d detachedKV) DeleteBefore(ctx context.Context, prefix, bound string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kvTimeout)
+	defer cancel()
+	return d.kv.DeleteBefore(ctx, prefix, bound)
+}
+
 func noteFeeds(a *app.App, source string) sources.Feeds {
 	return func(ctx context.Context, outcomes map[string]error) { a.NoteFeeds(ctx, source, outcomes) }
 }
@@ -445,9 +474,11 @@ func noCommit(f func(context.Context) ([]store.Item, error)) fetchFunc {
 
 // withProgress adapts a source that returns its read position; the app saves
 // it to kv after storing the items.
+// Its read counters are saved even when the fetch deadline has passed: the
+// posts are billed.
 func withProgress(kv sources.KV, f func(context.Context, sources.KV, time.Time) ([]store.Item, sources.Progress, error)) fetchFunc {
 	return func(ctx context.Context) ([]store.Item, func(context.Context) error, error) {
-		items, p, err := f(ctx, kv, time.Now())
+		items, p, err := f(ctx, detachedKV{kv}, time.Now())
 		return items, func(ctx context.Context) error { return p.Save(ctx, kv) }, err
 	}
 }
