@@ -14,13 +14,13 @@ import (
 	"github.com/al-maisan/newsagent/internal/store"
 )
 
-// xsServer answers advanced_search with the pages in pages (by cursor) and
+// xsServer answers searches with the pages in pages (by cursor) and
 // records the queries it got.
 func xsServer(t *testing.T, pages map[string]string, status *int) (*httptest.Server, *[]string) {
 	t.Helper()
 	var queries []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-API-Key") != "k" || r.URL.Path != "/twitter/tweet/advanced_search" || r.URL.Query().Get("queryType") != "Latest" {
+		if r.Header.Get("Authorization") != "Bearer k" || r.URL.Path != "/twitter/search" || r.URL.Query().Get("type") != "Latest" {
 			http.Error(w, `{"error":"bad request"}`, 400)
 			return
 		}
@@ -31,7 +31,7 @@ func xsServer(t *testing.T, pages map[string]string, status *int) (*httptest.Ser
 		}
 		body, ok := pages[r.URL.Query().Get("cursor")]
 		if !ok {
-			body = `{"tweets":[],"has_next_page":false,"next_cursor":""}`
+			body = `{"tweets":[],"next_cursor":null}`
 		}
 		fmt.Fprint(w, body)
 	}))
@@ -40,14 +40,14 @@ func xsServer(t *testing.T, pages map[string]string, status *int) (*httptest.Ser
 }
 
 func xsTweet(id, user string) string {
-	return `{"id":"` + id + `","url":"https://x.com/` + user + `/status/` + id + `","text":"hi &amp; bye","createdAt":"Tue Nov 24 10:59:02 +0000 2026","likeCount":3,"retweetCount":1,"replyCount":2,"author":{"userName":"` + user + `"}}`
+	return `{"id_str":"` + id + `","text":null,"full_text":"hi &amp; bye","tweet_created_at":"2026-11-24T10:59:02.000000Z","favorite_count":3,"retweet_count":1,"reply_count":2,"user":{"screen_name":"` + user + `"},"quoted_status":null,"retweeted_status":null}`
 }
 
 func TestXSearchFetch(t *testing.T) {
 	pages := map[string]string{
 		// Not sorted by id: the newest id is in the middle.
-		"":   `{"tweets":[` + xsTweet("1005", "alice") + `,` + xsTweet("1009", "bob") + `],"has_next_page":true,"next_cursor":"c2"}`,
-		"c2": `{"tweets":[` + xsTweet("1001", "alice") + `],"has_next_page":false,"next_cursor":""}`,
+		"":   `{"tweets":[` + xsTweet("1005", "alice") + `,` + xsTweet("1009", "bob") + `],"next_cursor":"c2"}`,
+		"c2": `{"tweets":[` + xsTweet("1001", "alice") + `],"next_cursor":null}`,
 	}
 	srv, queries := xsServer(t, pages, nil)
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"Alice", "bob"},
@@ -125,7 +125,7 @@ func TestXSearchQueriesFit(t *testing.T) {
 }
 
 func TestXSearchErrorKeepsSinceID(t *testing.T) {
-	pages := map[string]string{"": `{"tweets":[` + xsTweet("2002", "alice") + `],"has_next_page":true,"next_cursor":"c2"}`}
+	pages := map[string]string{"": `{"tweets":[` + xsTweet("2002", "alice") + `],"next_cursor":"c2"}`}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("cursor") == "c2" {
 			http.Error(w, `{"detail":"retry"}`, 503)
@@ -202,7 +202,7 @@ func TestXSearchAlarms(t *testing.T) {
 // The poll that uses up the budget alarms at once: the next poll may already
 // be on the next UTC day.
 func TestXSearchDailyCapReachedDuringPoll(t *testing.T) {
-	pages := map[string]string{"": `{"tweets":[` + xsTweet("1001", "alice") + `,` + xsTweet("1002", "alice") + `],"has_next_page":false,"next_cursor":""}`}
+	pages := map[string]string{"": `{"tweets":[` + xsTweet("1001", "alice") + `,` + xsTweet("1002", "alice") + `],"next_cursor":null}`}
 	srv, _ := xsServer(t, pages, nil)
 	rec := &recAlarms{}
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100, Alarms: rec}
@@ -214,7 +214,7 @@ func TestXSearchDailyCapReachedDuringPoll(t *testing.T) {
 }
 
 func TestXSearchAlwaysDigest(t *testing.T) {
-	pages := map[string]string{"": `{"tweets":[` + xsTweet("3001", "Bell") + `,` + xsTweet("3002", "other") + `],"has_next_page":false,"next_cursor":""}`}
+	pages := map[string]string{"": `{"tweets":[` + xsTweet("3001", "Bell") + `,` + xsTweet("3002", "other") + `],"next_cursor":null}`}
 	srv, _ := xsServer(t, pages, nil)
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"bell", "other"}, AlwaysDigest: []string{"bell"},
 		MinInterval: time.Minute, MaxPerDay: 100}
@@ -228,11 +228,11 @@ func TestXSearchAlwaysDigest(t *testing.T) {
 }
 
 func TestXSearchReposts(t *testing.T) {
-	repost := `{"id":"5009","text":"RT @orig: short…","createdAt":"Tue Nov 24 06:21:32 +0000 2026","likeCount":617,"isRetweet":true,
-		"author":{"userName":"Bell"},
-		"retweeted_tweet":{"id":"4001","text":"the full original text","createdAt":"Mon Nov 20 02:12:15 +0000 2026","likeCount":617,"retweetCount":9,"replyCount":4,"author":{"userName":"orig"}}}`
-	broken := `{"id":"5005","text":"RT @gone: x","createdAt":"Tue Nov 24 05:00:00 +0000 2026","isRetweet":true,"author":{"userName":"Bell"}}`
-	pages := map[string]string{"": `{"tweets":[` + repost + `,` + broken + `],"has_next_page":false,"next_cursor":""}`}
+	repost := `{"id_str":"5009","full_text":"RT @orig: short…","tweet_created_at":"2026-11-24T06:21:32.000000Z","favorite_count":617,
+		"user":{"screen_name":"Bell"},
+		"retweeted_status":{"id_str":"4001","full_text":"the full original text","tweet_created_at":"2026-11-20T02:12:15.000000Z","favorite_count":617,"retweet_count":9,"reply_count":4,"user":{"screen_name":"orig"}}}`
+	broken := `{"id_str":"5005","full_text":"RT @gone: x","tweet_created_at":"2026-11-24T05:00:00.000000Z","user":{"screen_name":"Bell"}}`
+	pages := map[string]string{"": `{"tweets":[` + repost + `,` + broken + `],"next_cursor":null}`}
 	srv, queries := xsServer(t, pages, nil)
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"bell"}, AlwaysDigest: []string{"bell"},
 		IncludeReposts: true, ExcludeReplies: true, MinInterval: time.Minute, MaxPerDay: 100}
@@ -266,15 +266,15 @@ func TestXSearchReposts(t *testing.T) {
 }
 
 func TestXSearchQuotes(t *testing.T) {
-	quote := `{"id":"6001","text":"Yup.","createdAt":"Sat Dec 12 21:18:00 +0000 2026","isQuote":true,"author":{"userName":"eastdakota"},
-		"quoted_tweet":{"id":"6000","text":"Bitcoiners underestimate &amp; AI risk","author":{"userName":"the_nassar"}}}`
+	quote := `{"id_str":"6001","full_text":"Yup.","tweet_created_at":"2026-12-12T21:18:00.000000Z","is_quote_status":true,"user":{"screen_name":"eastdakota"},
+		"quoted_status":{"id_str":"6000","full_text":"Bitcoiners underestimate &amp; AI risk","user":{"screen_name":"the_nassar"}}}`
 	// A repost of a quote: the original's quoted post is kept.
-	repost := `{"id":"6003","text":"RT @eastdakota: Yup.","createdAt":"Sat Dec 12 22:00:00 +0000 2026","isRetweet":true,"author":{"userName":"bell"},
-		"retweeted_tweet":{"id":"6002","text":"Nope.","createdAt":"Sat Dec 12 21:30:00 +0000 2026","author":{"userName":"eastdakota"},
-			"quoted_tweet":{"id":"6000","text":"AI risk","author":{"userName":"the_nassar"}}}}`
+	repost := `{"id_str":"6003","full_text":"RT @eastdakota: Yup.","tweet_created_at":"2026-12-12T22:00:00.000000Z","user":{"screen_name":"bell"},
+		"retweeted_status":{"id_str":"6002","full_text":"Nope.","tweet_created_at":"2026-12-12T21:30:00.000000Z","user":{"screen_name":"eastdakota"},
+			"quoted_status":{"id_str":"6000","full_text":"AI risk","user":{"screen_name":"the_nassar"}}}}`
 	// Quoted post not available.
-	gone := `{"id":"6004","text":"Sure.","createdAt":"Sat Dec 12 23:00:00 +0000 2026","isQuote":true,"author":{"userName":"eastdakota"}}`
-	pages := map[string]string{"": `{"tweets":[` + quote + `,` + repost + `,` + gone + `],"has_next_page":false,"next_cursor":""}`}
+	gone := `{"id_str":"6004","full_text":"Sure.","tweet_created_at":"2026-12-12T23:00:00.000000Z","is_quote_status":true,"user":{"screen_name":"eastdakota"}}`
+	pages := map[string]string{"": `{"tweets":[` + quote + `,` + repost + `,` + gone + `],"next_cursor":null}`}
 	srv, _ := xsServer(t, pages, nil)
 	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"eastdakota", "bell"}, IncludeReposts: true, MinInterval: time.Minute, MaxPerDay: 100}
 	items, _, err := x.Fetch(context.Background(), memKV{}, time.Now())
@@ -289,5 +289,87 @@ func TestXSearchQuotes(t *testing.T) {
 	}
 	if !strings.HasPrefix(items[2].Text, "Sure. (likes") {
 		t.Fatalf("bad quote without quoted post %+v", items[2])
+	}
+}
+
+// The read position of the twitterapi.io version (same key, same post ids)
+// is used on: no second first read and no gap.
+func TestXSearchKeepsOldPosition(t *testing.T) {
+	srv, queries := xsServer(t, map[string]string{}, nil)
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"Alice", "bob"}, IncludeReposts: true, ExcludeReplies: true, MinInterval: time.Minute, MaxPerDay: 100}
+	kv := memKV{"xs_since:a313063f37d6a584": "2001"}
+	if _, _, err := x.Fetch(context.Background(), kv, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if want := "(from:alice OR from:bob) -filter:replies include:nativeretweets since_id:2001"; len(*queries) != 1 || (*queries)[0] != want {
+		t.Fatalf("queries %q, want %q", *queries, want)
+	}
+}
+
+// The last page can carry a cursor; the empty page after it ends the search.
+func TestXSearchStopsAtEmptyPage(t *testing.T) {
+	pages := map[string]string{
+		"":   `{"tweets":[` + xsTweet("2001", "alice") + `],"next_cursor":"c2"}`,
+		"c2": `{"tweets":[],"next_cursor":"c3"}`,
+	}
+	srv, queries := xsServer(t, pages, nil)
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100}
+	items, p, err := x.Fetch(context.Background(), memKV{}, time.Now())
+	if err != nil || len(items) != 1 || len(*queries) != 2 || p[kvXSSince+x.queries()[0].key] != "2001" {
+		t.Fatalf("items=%d queries=%d progress=%v err=%v", len(items), len(*queries), p, err)
+	}
+}
+
+// A 200 without a tweets list is an error, not "nothing new".
+func TestXSearchNoTweetsList(t *testing.T) {
+	srv, _ := xsServer(t, map[string]string{"": `{"status":"error","message":"x"}`}, nil)
+	rec := &recAlarms{}
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100, Alarms: rec}
+	if _, p, err := x.Fetch(context.Background(), memKV{}, time.Now()); err == nil || len(p) != 0 || slices.Contains(rec.cleared, AlarmXSearchCredits) {
+		t.Fatalf("progress=%v cleared=%v err=%v", p, rec.cleared, err)
+	}
+}
+
+// Posts without an id or author are an error, not "nothing new".
+func TestXSearchNoUsablePosts(t *testing.T) {
+	srv, _ := xsServer(t, map[string]string{"": `{"tweets":[{"id":1,"full_text":"x"}],"next_cursor":null}`}, nil)
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100}
+	if items, p, err := x.Fetch(context.Background(), memKV{}, time.Now()); err == nil || len(items) != 0 || len(p) != 0 {
+		t.Fatalf("items=%v progress=%v err=%v", items, p, err)
+	}
+}
+
+// ctxKV fails once its context is done, like the real store.
+type ctxKV struct{ memKV }
+
+func (k ctxKV) Set(ctx context.Context, key, v string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return k.memKV.Set(ctx, key, v)
+}
+
+// A hanging API ends the whole fetch at its deadline; page 1 and the
+// counters are kept, the read position is not moved.
+func TestXSearchFetchDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") != "" {
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"tweets":[`+xsTweet("2001", "alice")+`],"next_cursor":"c2"}`)
+	}))
+	defer srv.Close()
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"alice"}, MinInterval: time.Minute, MaxPerDay: 100, fetchTimeout: 500 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	kv := ctxKV{memKV{}}
+	now := time.Now()
+	items, p, err := x.Fetch(ctx, kv, now)
+	if err != nil || len(items) != 1 || len(p) != 0 || ctx.Err() != nil {
+		t.Fatalf("items=%d progress=%v err=%v ctx=%v", len(items), p, err, ctx.Err())
+	}
+	if kv.memKV[XSearchReadsKey(now)] != "1" || kv.memKV[kvXSLastPoll] == "" {
+		t.Fatalf("counters not saved: %v", kv.memKV)
 	}
 }

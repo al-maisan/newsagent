@@ -2,7 +2,7 @@
 Description=newsagent poll every 15 minutes
 
 [Timer]
-# Off :00/:30, when twitterapi.io (xsearch) is busiest and searches fail.
+# Off :00/:30, the usual times for scheduled jobs.
 OnCalendar=*:07/15
 RandomizedDelaySec=60
 Persistent=true

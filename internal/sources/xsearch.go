@@ -17,28 +17,37 @@ import (
 	"github.com/al-maisan/newsagent/internal/store"
 )
 
-// XSearchBaseURL is the twitterapi.io API, an unofficial X data service.
-const XSearchBaseURL = "https://api.twitterapi.io"
+// XSearchBaseURL is the SocialData API, an unofficial X data service.
+const XSearchBaseURL = "https://api.socialdata.tools"
 
-// XSearch reads chosen X accounts through twitterapi.io's advanced search,
-// billed per tweet returned ($0.15 per 1,000) with a 15-credit ($0.00015)
-// minimum per call. One query covers many accounts, and since_id limits each
-// poll to posts not seen yet.
+// XSearchTimeout bounds one search: later pages of a search over many
+// accounts can take longer than NewClient's 30 seconds.
+const XSearchTimeout = time.Minute
+
+// xsFetchTimeout bounds all searches of one Fetch together, so a slow API
+// leaves the poll enough time to score the other sources' items.
+const xsFetchTimeout = 3 * time.Minute
+
+// XSearch reads chosen X accounts through SocialData's search, billed per
+// post returned ($0.20 per 1,000); of the searches that find nothing, 3 per
+// hour are free, the others cost $0.0002. One query covers many accounts, and
+// since_id limits each poll to posts not seen yet.
 type XSearch struct {
 	Client         *http.Client
 	BaseURL        string
-	Key            string // TWITTERAPI_IO_KEY
+	Key            string // SOCIALDATA_API_KEY
 	Accounts       []string
 	AlwaysDigest   []string // accounts whose posts always reach the digest
 	ExcludeReplies bool
 	IncludeReposts bool // plain reposts (native retweets) of the accounts
 	MinInterval    time.Duration
-	MaxPerDay      int           // safety cap on tweets read per UTC day
-	Pause          time.Duration // between requests (free tier: 1 per 5s)
-	Alarms         Alarms        // optional
+	MaxPerDay      int    // safety cap on posts read per UTC day
+	Alarms         Alarms // optional
+
+	fetchTimeout time.Duration // 0: xsFetchTimeout
 }
 
-// Alarm keys of the twitterapi.io source.
+// Alarm keys of the SocialData source.
 const (
 	AlarmXSearchCredits  = "xsearch_credits"
 	AlarmXSearchAuth     = "xsearch_auth"
@@ -49,34 +58,32 @@ const (
 	kvXSLastPoll = "xs_last_poll"
 	kvXSReads    = "xs_reads:" // + YYYY-MM-DD (UTC)
 	kvXSSince    = "xs_since:" // + hash of the query's accounts
-	xsMaxQuery   = 512         // the API's query length limit
-	xsMaxPages   = 5           // per query and poll (20 tweets each)
+	xsMaxQuery   = 512         // our limit; the API documents none
+	xsMaxPages   = 5           // per query and poll (about 20 posts each)
 )
 
-// XSearchReadsKey returns the kv key holding the twitterapi.io reads for t's UTC day.
+// XSearchReadsKey returns the kv key holding the SocialData reads for t's UTC day.
 func XSearchReadsKey(t time.Time) string { return kvXSReads + t.UTC().Format("2006-01-02") }
 
 type xsPost struct {
-	ID           string `json:"id"`
-	Text         string `json:"text"`
-	CreatedAt    string `json:"createdAt"`
-	LikeCount    int    `json:"likeCount"`
-	RetweetCount int    `json:"retweetCount"`
-	ReplyCount   int    `json:"replyCount"`
+	ID           string `json:"id_str"`
+	Text         string `json:"full_text"`
+	CreatedAt    string `json:"tweet_created_at"`
+	LikeCount    int    `json:"favorite_count"`
+	RetweetCount int    `json:"retweet_count"`
+	ReplyCount   int    `json:"reply_count"`
 	Author       struct {
-		UserName string `json:"userName"`
-	} `json:"author"`
-	Quoted *xsPost `json:"quoted_tweet"` // set for quotes, if available
+		UserName string `json:"screen_name"`
+	} `json:"user"`
+	Quoted *xsPost `json:"quoted_status"` // set for quotes, if available
 }
 
 type xsPage struct {
 	Tweets []struct {
 		xsPost
-		IsRetweet bool    `json:"isRetweet"`
-		Original  *xsPost `json:"retweeted_tweet"` // set for reposts
+		Original *xsPost `json:"retweeted_status"` // set for reposts
 	} `json:"tweets"`
-	HasNextPage bool   `json:"has_next_page"`
-	NextCursor  string `json:"next_cursor"`
+	NextCursor string `json:"next_cursor"`
 }
 
 // xsQuery is one search over a group of accounts.
@@ -122,11 +129,15 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	progress := Progress{}
 	var credits, ok bool
 	var authStatus int
+	timeout := x.fetchTimeout
+	if timeout == 0 {
+		timeout = xsFetchTimeout
+	}
+	// Only for the HTTP calls: counters and alarms are still saved after it.
+	httpCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	for i, q := range x.queries() {
-		if i > 0 && !x.pause(ctx) {
-			break
-		}
-		got, newest, err := x.search(ctx, kv, b, q, now)
+		got, newest, err := x.search(ctx, httpCtx, kv, b, q, now)
 		items = append(items, got...)
 		if newest != "" {
 			progress[kvXSSince+q.key] = newest
@@ -151,14 +162,14 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	// Decided once per poll, so one failing query next to working ones
 	// can't raise and clear the same alarm on every poll.
 	if credits {
-		x.raise(ctx, AlarmXSearchCredits, "twitterapi.io credits used up",
-			"twitterapi.io answered 402: no X posts until you top up credits at twitterapi.io/dashboard.", alarmRepeat)
+		x.raise(ctx, AlarmXSearchCredits, "SocialData balance used up",
+			"SocialData answered 402: no X posts until you top up the balance at socialdata.tools.", alarmRepeat)
 	} else if ok {
 		x.clear(ctx, AlarmXSearchCredits)
 	}
 	if authStatus != 0 {
-		x.raise(ctx, AlarmXSearchAuth, "twitterapi.io access denied",
-			fmt.Sprintf("twitterapi.io answered %d: check TWITTERAPI_IO_KEY in /etc/newsagent/secrets.env.", authStatus), alarmRepeat)
+		x.raise(ctx, AlarmXSearchAuth, "SocialData access denied",
+			fmt.Sprintf("SocialData answered %d: check SOCIALDATA_API_KEY in /etc/newsagent/secrets.env.", authStatus), alarmRepeat)
 	} else if ok {
 		x.clear(ctx, AlarmXSearchAuth)
 	}
@@ -171,8 +182,8 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	return items, progress, nil
 }
 
-// queries packs the accounts into as few searches as fit the API's query
-// length, leaving room for since_id/since_time.
+// queries packs the accounts into as few searches as fit in
+// xsMaxQuery, leaving room for since_id/since_time.
 func (x *XSearch) queries() []xsQuery {
 	filter := ""
 	if x.ExcludeReplies {
@@ -209,7 +220,7 @@ func (x *XSearch) queries() []xsQuery {
 // posts with the query's new since id ("" if unchanged). The since id moves
 // forward only when every page was read; after an error the next poll asks
 // again (the store dedupes what was already returned).
-func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now time.Time) ([]store.Item, string, error) {
+func (x *XSearch) search(ctx, httpCtx context.Context, kv KV, b *budget, q xsQuery, now time.Time) ([]store.Item, string, error) {
 	since, err := kv.Get(ctx, kvXSSince+q.key)
 	if err != nil {
 		return nil, "", err
@@ -226,18 +237,22 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 	var out []store.Item
 	cursor, more, pages := "", false, 0
 	for ; pages < xsMaxPages && b.left() > 0; pages++ {
-		if pages > 0 && !x.pause(ctx) {
-			return out, "", ctx.Err()
-		}
 		var p xsPage
-		vals := url.Values{"query": {query}, "queryType": {"Latest"}, "cursor": {cursor}}
-		u := x.BaseURL + "/twitter/tweet/advanced_search?" + vals.Encode()
-		if err := getJSON(ctx, x.Client, u, http.Header{"X-API-Key": {x.Key}}, &p); err != nil {
+		vals := url.Values{"query": {query}, "type": {"Latest"}}
+		if cursor != "" {
+			vals.Set("cursor", cursor)
+		}
+		u := x.BaseURL + "/twitter/search?" + vals.Encode()
+		if err := getJSON(httpCtx, x.Client, u, http.Header{"Authorization": {"Bearer " + x.Key}}, &p); err != nil {
 			return out, "", err
+		}
+		if p.Tweets == nil { // not the same as "nothing new"
+			return out, "", errors.New("xsearch: answer without a tweets list")
 		}
 		if err := b.spend(ctx, len(p.Tweets)); err != nil {
 			return out, "", err
 		}
+		before := len(out)
 		for _, t := range p.Tweets {
 			if t.ID == "" || t.Author.UserName == "" {
 				continue
@@ -246,7 +261,7 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 				newest = t.ID
 			}
 			it := xsItem(t.xsPost, nil)
-			if o := t.Original; t.IsRetweet && o != nil && o.ID != "" && o.Author.UserName != "" {
+			if o := t.Original; o != nil && o.ID != "" && o.Author.UserName != "" {
 				it = xsItem(t.xsPost, o)
 			}
 			if digest[strings.ToLower(t.Author.UserName)] {
@@ -254,7 +269,11 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 			}
 			out = append(out, it)
 		}
-		more = p.HasNextPage && p.NextCursor != ""
+		if len(p.Tweets) > 0 && len(out) == before { // format changed?
+			return out, "", errors.New("xsearch: no usable posts in the answer")
+		}
+		// The last page can carry a cursor too; the page after it is empty.
+		more = len(p.Tweets) > 0 && p.NextCursor != ""
 		if !more {
 			break
 		}
@@ -277,12 +296,11 @@ func (x *XSearch) search(ctx context.Context, kv KV, b *budget, q xsQuery, now t
 // date stay the reposter's, so always_digest and max_age apply to the repost;
 // the original's date only limits pings.
 func xsItem(t xsPost, orig *xsPost) store.Item {
-	pub, _ := time.Parse(time.RubyDate, t.CreatedAt)
 	post, prefix := t, "@"+t.Author.UserName+": "
 	var origPub time.Time
 	if orig != nil {
 		post, prefix = *orig, "@"+t.Author.UserName+" reposted @"+orig.Author.UserName+": "
-		if origPub, _ = time.Parse(time.RubyDate, orig.CreatedAt); origPub.IsZero() {
+		if origPub = parseTime(orig.CreatedAt); origPub.IsZero() {
 			origPub = snowflakeTime(orig.ID)
 		}
 	}
@@ -298,8 +316,8 @@ func xsItem(t xsPost, orig *xsPost) store.Item {
 		URL:               "https://x.com/" + url.PathEscape(post.Author.UserName) + "/status/" + url.PathEscape(post.ID),
 		Author:            t.Author.UserName,
 		Text:              fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes)+withRef("quoting", quoted.Author.UserName, quoted.Text), post.LikeCount, post.RetweetCount, post.ReplyCount),
-		Published:         pub.UTC(),
-		OriginalPublished: origPub.UTC(),
+		Published:         parseTime(t.CreatedAt),
+		OriginalPublished: origPub,
 		Metrics:           true,
 		Points:            post.LikeCount,
 		Comments:          post.ReplyCount,
@@ -316,26 +334,11 @@ func newerID(a, b string) bool {
 	return a > b
 }
 
-// pause waits x.Pause, or returns false if ctx ends first.
-func (x *XSearch) pause(ctx context.Context) bool {
-	if x.Pause <= 0 {
-		return true
-	}
-	t := time.NewTimer(x.Pause)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
-}
-
 // raiseDailyCap alarms once per UTC day (repeat 0); Fetch clears it once the
 // new day's budget is there.
 func (x *XSearch) raiseDailyCap(ctx context.Context, b *budget) {
-	x.raise(ctx, AlarmXSearchDailyCap, "twitterapi.io daily read cap reached",
-		fmt.Sprintf("newsagent has read %d of its %d posts for today (UTC day, xsearch.max_posts_per_day). twitterapi.io reads resume after 00:00 UTC.", b.used, b.max), 0)
+	x.raise(ctx, AlarmXSearchDailyCap, "SocialData daily read cap reached",
+		fmt.Sprintf("newsagent has read %d of its %d posts for today (UTC day, xsearch.max_posts_per_day). SocialData reads resume after 00:00 UTC.", b.used, b.max), 0)
 }
 
 func (x *XSearch) raise(ctx context.Context, key, title, detail string, repeat time.Duration) {

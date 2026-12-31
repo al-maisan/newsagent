@@ -90,8 +90,8 @@ type Config struct {
 		Mentions       bool     `json:"mentions"`
 		Accounts       []string `json:"accounts"`
 	} `json:"x"`
-	// XSearch reads X accounts through twitterapi.io (unofficial, billed per
-	// tweet returned) instead of the official X API.
+	// XSearch reads X accounts through SocialData (unofficial, billed per
+	// post returned) instead of the official X API.
 	XSearch struct {
 		Enabled        bool     `json:"enabled"`
 		Accounts       []string `json:"accounts"`
@@ -189,7 +189,7 @@ type Secrets struct {
 	XConsumerSecret  string
 	XAccessToken     string
 	XAccessSecret    string
-	TwitterAPIKey    string // twitterapi.io, for xsearch
+	SocialDataKey    string // SocialData, for xsearch
 }
 
 var xUsername = regexp.MustCompile(`^[A-Za-z0-9_]{1,15}$`)
@@ -259,7 +259,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 		XConsumerSecret:  getenv("X_CONSUMER_SECRET"),
 		XAccessToken:     getenv("X_ACCESS_TOKEN"),
 		XAccessSecret:    getenv("X_ACCESS_TOKEN_SECRET"),
-		TwitterAPIKey:    getenv("TWITTERAPI_IO_KEY"),
+		SocialDataKey:    getenv("SOCIALDATA_API_KEY"),
 	}
 	return c, c.validate()
 }
@@ -321,7 +321,7 @@ func (c *Config) validate() error {
 			"x is enabled but X_CONSUMER_KEY, X_CONSUMER_SECRET, X_ACCESS_TOKEN or X_ACCESS_TOKEN_SECRET is missing")
 	}
 	if c.XSearch.Enabled {
-		check(c.Secrets.TwitterAPIKey != "", "xsearch is enabled but TWITTERAPI_IO_KEY is missing")
+		check(c.Secrets.SocialDataKey != "", "xsearch is enabled but SOCIALDATA_API_KEY is missing")
 		check(len(c.XSearch.Accounts) >= 1 && len(c.XSearch.Accounts) <= 100, "xsearch.accounts: 1..100 usernames")
 		seen := map[string]bool{}
 		for _, a := range c.XSearch.Accounts {

@@ -261,17 +261,18 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 	}
 
 	if cfg.XSearch.Enabled {
+		xc := sources.NewClient()
+		xc.Timeout = sources.XSearchTimeout
 		xs := &sources.XSearch{
-			Client:         hc,
+			Client:         xc,
 			BaseURL:        sources.XSearchBaseURL,
-			Key:            cfg.Secrets.TwitterAPIKey,
+			Key:            cfg.Secrets.SocialDataKey,
 			Accounts:       cfg.XSearch.Accounts,
 			AlwaysDigest:   cfg.XSearch.AlwaysDigest,
 			ExcludeReplies: cfg.XSearch.ExcludeReplies,
 			IncludeReposts: cfg.XSearch.IncludeReposts,
 			MinInterval:    time.Duration(cfg.XSearch.MinInterval),
 			MaxPerDay:      cfg.XSearch.MaxPerDay,
-			Pause:          6 * time.Second, // free tier: 1 request per 5 s
 			Alarms:         a,
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "xsearch", Fetch: withProgress(st, xs.Fetch)})
