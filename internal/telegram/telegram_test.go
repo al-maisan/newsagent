@@ -362,3 +362,23 @@ func TestAnswerCallbackAndEditKeyboard(t *testing.T) {
 		}
 	}
 }
+
+func TestSilent(t *testing.T) {
+	var got []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		json.NewDecoder(r.Body).Decode(&m)
+		got = append(got, m["disable_notification"])
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "t", ChatID: "1"}
+	for _, ctx := range []context.Context{context.Background(), Silent(context.Background())} {
+		if err := c.Send(ctx, "hi"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(got) != 2 || got[0] != nil || got[1] != true {
+		t.Fatalf("disable_notification: %v", got)
+	}
+}
