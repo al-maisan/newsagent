@@ -1002,7 +1002,7 @@ func (a *App) links(it store.Item) string {
 func esc(s string) string { return html.EscapeString(s) }
 
 // plain escapes fetched or model-written text (titles, summaries, digest
-// entries) and defangs URLs in it, so Telegram doesn't turn them into links.
+// entries) and defangs URLs and @names in it, so Telegram doesn't turn them into links.
 func plain(s string) string { return esc(defang(s)) }
 
 // dots are the full stops Telegram may treat as dots in names.
@@ -1019,7 +1019,12 @@ var (
 	zwDot = regexp.MustCompile(`[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*([` + dots + `])[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*`)
 )
 
-// defang breaks URLs and names Telegram would link: "://" and the dots of the
+// tag matches @name, #tag, $TAG and a /command at the start of a word, split
+// after the sign.
+var tag = regexp.MustCompile(`((?:^|[^\p{L}\p{N}_])(?:@|#[\p{N}_]*|\$)|(?:^|\s)/)([\p{L}_])`)
+
+// defang breaks URLs and names Telegram would link: @name, #tag, $TAG and
+// /command with an invisible zero-width space after the sign, "://" and the dots of the
 // host after it always ("https://x.example" -> "https[:]//x[.]example"), other
 // dotted names if linkable. "Node.js", "e.g." or "v1.2" stay as they are.
 func defang(s string) string {
@@ -1027,12 +1032,13 @@ func defang(s string) string {
 	s = schemeHost.ReplaceAllStringFunc(s, func(h string) string {
 		return "[:]//" + dot.ReplaceAllString(h[3:], "[.]")
 	})
-	return hostLike.ReplaceAllStringFunc(s, func(h string) string {
+	s = hostLike.ReplaceAllStringFunc(s, func(h string) string {
 		if !linkable(h) {
 			return h
 		}
 		return dot.ReplaceAllString(h, "[.]")
 	})
+	return tag.ReplaceAllString(s, "${1}\u200b${2}")
 }
 
 // linkable reports whether h is an IPv4 address or may end in an ICANN

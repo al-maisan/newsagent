@@ -363,7 +363,7 @@ func TestDigestKeepsFollowedAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := (*sent)[len(*sent)-1]
-	if !strings.Contains(msg, "From accounts you follow") || !strings.Contains(msg, "@esr: low") {
+	if !strings.Contains(msg, "From accounts you follow") || !strings.Contains(msg, "@\u200besr: low") {
 		t.Fatalf("followed account dropped: %q", msg)
 	}
 }
@@ -1265,6 +1265,9 @@ func TestDefang(t *testing.T) {
 		"family 👨\u200d👩\u200d👧":                          "family 👨\u200d👩\u200d👧",
 		"evil\u00ad.\u00adcom":                            "evil[.]com",
 		"main.go, file.txt":                               "main.go, file.txt",
+		"@bob: hi (@al_1), @_x":                           "@\u200bbob: hi (@\u200bal_1), @\u200b_x",
+		"#ai #2026vote $BTC\n/start now":                  "#\u200bai #2026\u200bvote $\u200bBTC\n/\u200bstart now",
+		"C# and/or 24/7, $100, #1, a@b, 5 @ 3":            "C# and/or 24/7, $100, #1, a@b, 5 @ 3",
 	} {
 		if got := defang(in); got != want {
 			t.Errorf("defang(%q) = %q, want %q", in, got, want)
@@ -1793,7 +1796,7 @@ func TestSameStoryAccountPostStillInDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := (*sent)[len(*sent)-1]
-	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@acct: big") || !strings.Contains(d, "about Big") {
+	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@\u200bacct: big") || !strings.Contains(d, "about Big") {
 		t.Fatalf("account post must reach the digest: %q", d)
 	}
 }
