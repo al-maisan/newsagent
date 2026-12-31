@@ -662,6 +662,51 @@ func TestSourceFailureAlarm(t *testing.T) {
 	}
 }
 
+func TestNoteFeeds(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.SourceFailures = 2
+	busy := errors.New("503")
+	outcomes := map[string]error{}
+	a.Sources = []Source{{Name: "x", Fetch: func(ctx context.Context) ([]store.Item, func(context.Context) error, error) {
+		a.NoteFeeds(ctx, "x", outcomes)
+		return nil, nil, nil
+	}}}
+	alarm := func() bool {
+		v, err := a.Store.Get(ctx, kvAlarm+AlarmSourcePrefix+"x/mentions")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v != ""
+	}
+	for i, step := range []struct {
+		mentions error
+		active   bool
+	}{{busy, false}, {newssources.ErrSkipped, false}, {busy, true}, {newssources.ErrSkipped, true}, {nil, false}, {busy, false}, {busy, true}} {
+		outcomes["home"], outcomes["mentions"] = nil, step.mentions
+		if err := a.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if alarm() != step.active {
+			t.Fatalf("step %d: alarm %v", i, !step.active)
+		}
+	}
+	if len(*sent) != 2 || !strings.Contains((*sent)[0], "Source keeps failing: x/mentions") {
+		t.Fatalf("alarms: %q", *sent)
+	}
+	out, err := a.Status(ctx)
+	if err != nil || !strings.Contains(out, "0 ok, 1 failing") || !strings.Contains(out, "x/mentions: 2 failures") || strings.Contains(out, "x/home") {
+		t.Fatalf("status: %v\n%s", err, out)
+	}
+	delete(outcomes, "mentions") // turned off in the config
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := a.Status(ctx); alarm() || !strings.Contains(out, "1 ok, 0 failing") {
+		t.Fatalf("feed not forgotten:\n%s", out)
+	}
+}
+
 // A skipped fetch (min_interval, daily cap) is neither a success nor a
 // failure: failures around it still add up, and it can't clear the alarm.
 func TestSkippedFetchKeepsSourceStatus(t *testing.T) {

@@ -627,3 +627,47 @@ func TestProgressSave(t *testing.T) {
 		t.Fatalf("nil progress: %v", err)
 	}
 }
+
+// One feed fails while another works, even with nothing new: no source error,
+// but Feeds hears of it.
+func TestXFeedOutcomes(t *testing.T) {
+	status := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s := status[r.URL.Path]; s != 0 {
+			http.Error(w, `{"title":"x"}`, s)
+			return
+		}
+		switch r.URL.Path {
+		case "/users/me":
+			fmt.Fprint(w, `{"data":{"id":"42"}}`)
+		case "/users/by":
+			fmt.Fprint(w, `{"data":[{"id":"7","username":"prot"},{"id":"8","username":"bob"}]}`)
+		default:
+			fmt.Fprint(w, `{"data":[],"meta":{}}`)
+		}
+	}))
+	defer srv.Close()
+	var got map[string]error
+	x := &X{Client: srv.Client(), BaseURL: srv.URL, MaxPerPoll: 10, MaxPerDay: 100, MinInterval: time.Hour,
+		Mentions: true, HomeTimeline: true, Accounts: []string{"prot", "bob"},
+		Feeds: func(_ context.Context, o map[string]error) { got = o }}
+	kv := memKV{}
+	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	fetch := func() error {
+		got, now = nil, now.Add(2*time.Hour)
+		_, _, err := x.Fetch(context.Background(), kv, now)
+		return err
+	}
+	status["/users/42/mentions"], status["/users/7/tweets"] = 503, 403
+	if err := fetch(); err != nil || len(got) != 3 || got["mentions"] == nil || got["home"] != nil || got["accounts"] != nil {
+		t.Fatalf("mentions fail, one account protected: %v %v", err, got)
+	}
+	status["/users/8/tweets"] = 503
+	if err := fetch(); err != nil || got["accounts"] == nil || !strings.Contains(got["accounts"].Error(), "@bob") {
+		t.Fatalf("an account fails: %v %v", err, got)
+	}
+	status["/users/42/timelines/reverse_chronological"] = 503
+	if err := fetch(); err == nil || got != nil {
+		t.Fatalf("all fail: want the source's error only: %v %v", err, got)
+	}
+}
