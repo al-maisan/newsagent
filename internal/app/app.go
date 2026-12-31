@@ -60,6 +60,10 @@ type App struct {
 	// included: a check starts only while at least this much is left before
 	// the context's deadline (0: no check). Unchecked items wait.
 	CheckBudget time.Duration
+	// DigestBudget is the time a digest's model call and its sending may
+	// take: after a temporary failure the call is repeated once, DigestRetryWait
+	// later, if this much is still left then (0: no check).
+	DigestBudget, DigestRetryWait time.Duration
 	// ScoreBatch is the number of items per scoring call (0: scoreBatch).
 	ScoreBatch int
 	// Drop matches items to leave out of scoring (see DropPattern); nil:
@@ -649,6 +653,9 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 		return err
 	}
 	sections, skipped, err := a.Model.Digest(ctx, items, recent)
+	if a.retryDigest(ctx, err) {
+		sections, skipped, err = a.Model.Digest(ctx, items, recent)
+	}
 	a.usageLimitAlarm(ctx, err)
 	if err != nil {
 		return fmt.Errorf("digest: %w", err)
@@ -674,7 +681,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	if len(ids) == 0 {
 		if len(repeats) > 0 {
 			slog.Info("digest: only repeats of earlier digests, nothing sent", "repeats", len(repeats))
-			return a.Store.MarkDigest(ctx, kind, nil, repeats, now)
+			return a.markDigest(ctx, kind, nil, repeats, now)
 		}
 		return fmt.Errorf("digest: model output references none of the %d items", len(items))
 	}
@@ -705,11 +712,39 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 		ids = delivered(ids, spans, parts, sent)
 	}
 	shown := len(ids)
-	if err := a.Store.MarkDigest(ctx, kind, ids, repeats, now); err != nil {
+	if err := a.markDigest(ctx, kind, ids, repeats, now); err != nil {
 		return errors.Join(append(errs, fmt.Errorf("mark digest: %w", err))...)
 	}
 	slog.Info("digest sent", "items", shown, "repeats", len(repeats), "sections", len(sections))
 	return errors.Join(errs...)
+}
+
+// retryDigest reports whether the digest's model call, which ended with err,
+// should be repeated, and waits DigestRetryWait first. The next digest can be
+// half a day away. The usage limit lasts hours, so it is not retried.
+func (a *App) retryDigest(ctx context.Context, err error) bool {
+	if !llm.IsTransient(err) || llm.IsUsageLimit(err) || ctx.Err() != nil {
+		return false
+	}
+	if left, ok := a.timeLeft(ctx); ok && a.DigestBudget > 0 && left < a.DigestBudget+a.DigestRetryWait {
+		slog.Warn("digest: model call failed, too little time left to repeat it", "left", left.Round(time.Second), "err", err)
+		return false
+	}
+	slog.Warn("digest: model call failed, repeating it once", "wait", a.DigestRetryWait, "err", err)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(a.DigestRetryWait):
+		return true
+	}
+}
+
+// markDigest records a digest even when ctx ran out after Telegram took it,
+// so it isn't sent again.
+func (a *App) markDigest(ctx context.Context, kind store.DigestKind, ids, repeats []int64, now time.Time) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
+	defer cancel()
+	return a.Store.MarkDigest(ctx, kind, ids, repeats, now)
 }
 
 func (a *App) quota() bool { return a.BRICSShare > 0 && len(a.World) > 0 }
