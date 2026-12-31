@@ -90,6 +90,7 @@
     "poll_after": "1h",
     "digest_after": "26h",
     "source_failures": 3,
+    "quiet_after": "72h",
     "heartbeat_url": ""
   }
 }

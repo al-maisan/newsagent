@@ -40,11 +40,17 @@ type runError struct {
 	Error string `json:"error"`
 }
 
+// okGap is longer than the pause a daily read cap causes.
+const okGap = 24 * time.Hour
+
 type sourceStatus struct {
 	Failures    int    `json:"failures"`
 	LastError   string `json:"last_error,omitempty"`
 	LastErrorAt int64  `json:"last_error_at,omitempty"`
 	LastOK      int64  `json:"last_ok,omitempty"`
+	// OKSince is since when fetches have worked, apart from outages of up to
+	// okGap.
+	OKSince int64 `json:"ok_since,omitempty"`
 	// Feeds are the parts of a source that is read in several (see NoteFeeds).
 	Feeds map[string]sourceStatus `json:"feeds,omitempty"`
 }
@@ -255,6 +261,9 @@ func (st *sourceStatus) note(now time.Time, err error) (recovered bool) {
 	}
 	recovered = st.Failures > 0
 	st.Failures, st.LastError, st.LastErrorAt = 0, "", 0
+	if st.OKSince == 0 || now.Sub(time.Unix(st.LastOK, 0)) > okGap {
+		st.OKSince = now.Unix()
+	}
 	st.LastOK = now.Unix()
 	return recovered
 }

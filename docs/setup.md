@@ -308,6 +308,7 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | `alarms.poll_after` | `1h` | alarm when no poll has succeeded, or Claude calls have kept failing, for this long (`0`: off, then a broken Claude CLI only shows in `newsagent status` and the log); repeated every 6 hours until a poll succeeds; checked by poll, digest and the watchdog timer |
 | `alarms.digest_after` | `26h` | alarm when no daily digest has succeeded for this long (`0`: off; hourly updates tracked separately); repeated every 6 hours until a daily digest succeeds; checked by poll, digest and the watchdog timer |
 | `alarms.source_failures` | `3` | alarm when a source's fetch fails this many times in a row (`0`: off); cleared when it succeeds. Polls that skip the source (`min_interval`, daily cap) do not count |
+| `alarms.quiet_after` | `72h` | warn when a feed or X account that used to bring items regularly has brought nothing new for this long (at least `24h`; `0`: off), or for twice its longest gap of the last 30 days if that is more |
 | `alarms.heartbeat_url` | `""` | optional http(s) URL requested after every successful poll or digest, for external host-down monitoring; must resolve to a public address |
 
 The digest schedules live in `newsagent-digest.timer` and `newsagent-hourly.timer` (`OnCalendar=`). `newsagent-watchdog.timer` runs the stale-run checks every 15 minutes, so a stopped poll or digest timer still raises an alarm. The poll timer runs at :07/:22/:37/:52, off the full and half hour, the usual times for scheduled jobs.

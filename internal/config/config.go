@@ -168,6 +168,10 @@ type Config struct {
 		PollAfter      Duration `json:"poll_after"`
 		DigestAfter    Duration `json:"digest_after"`
 		SourceFailures int      `json:"source_failures"`
+		// QuietAfter warns about a feed or X account that used to bring items
+		// regularly and has brought none for this long, or for twice its
+		// longest gap if that is more (0: off).
+		QuietAfter Duration `json:"quiet_after"`
 		// HeartbeatURL, if set, is requested after every successful poll or
 		// digest for external host-down monitoring.
 		HeartbeatURL string `json:"heartbeat_url"`
@@ -275,6 +279,7 @@ func Load(path string, getenv func(string) string) (*Config, error) {
 	c.Alarms.PollAfter = Duration(time.Hour)
 	c.Alarms.DigestAfter = Duration(26 * time.Hour)
 	c.Alarms.SourceFailures = 3
+	c.Alarms.QuietAfter = Duration(72 * time.Hour)
 
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
@@ -426,6 +431,7 @@ func (c *Config) validate() error {
 	check(c.Alarms.PollAfter >= 0, "alarms.poll_after must be >= 0 (0: off)")
 	check(c.Alarms.DigestAfter >= 0, "alarms.digest_after must be >= 0 (0: off)")
 	check(c.Alarms.SourceFailures >= 0, "alarms.source_failures must be >= 0 (0: off)")
+	check(c.Alarms.QuietAfter == 0 || time.Duration(c.Alarms.QuietAfter) >= 24*time.Hour, "alarms.quiet_after must be at least 24h (0: off)")
 	if c.Alarms.HeartbeatURL != "" {
 		u, err := url.Parse(c.Alarms.HeartbeatURL)
 		check(err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "", "alarms.heartbeat_url must be an http(s) URL")
