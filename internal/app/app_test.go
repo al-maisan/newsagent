@@ -662,6 +662,51 @@ func TestSourceFailureAlarm(t *testing.T) {
 	}
 }
 
+func TestNoteFeeds(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.SourceFailures = 2
+	busy := errors.New("503")
+	outcomes := map[string]error{}
+	a.Sources = []Source{{Name: "x", Fetch: func(ctx context.Context) ([]store.Item, func(context.Context) error, error) {
+		a.NoteFeeds(ctx, "x", outcomes)
+		return nil, nil, nil
+	}}}
+	alarm := func() bool {
+		v, err := a.Store.Get(ctx, kvAlarm+AlarmSourcePrefix+"x/mentions")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v != ""
+	}
+	for i, step := range []struct {
+		mentions error
+		active   bool
+	}{{busy, false}, {newssources.ErrSkipped, false}, {busy, true}, {newssources.ErrSkipped, true}, {nil, false}, {busy, false}, {busy, true}} {
+		outcomes["home"], outcomes["mentions"] = nil, step.mentions
+		if err := a.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if alarm() != step.active {
+			t.Fatalf("step %d: alarm %v", i, !step.active)
+		}
+	}
+	if len(*sent) != 2 || !strings.Contains((*sent)[0], "Source keeps failing: x/mentions") {
+		t.Fatalf("alarms: %q", *sent)
+	}
+	out, err := a.Status(ctx)
+	if err != nil || !strings.Contains(out, "0 ok, 1 failing") || !strings.Contains(out, "x/mentions: 2 failures") || strings.Contains(out, "x/home") {
+		t.Fatalf("status: %v\n%s", err, out)
+	}
+	delete(outcomes, "mentions") // turned off in the config
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := a.Status(ctx); alarm() || !strings.Contains(out, "1 ok, 0 failing") {
+		t.Fatalf("feed not forgotten:\n%s", out)
+	}
+}
+
 // A skipped fetch (min_interval, daily cap) is neither a success nor a
 // failure: failures around it still add up, and it can't clear the alarm.
 func TestSkippedFetchKeepsSourceStatus(t *testing.T) {
@@ -1397,8 +1442,8 @@ func TestPollNoScoringNearDeadline(t *testing.T) {
 	a.ScoreBudget = time.Hour
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := a.Poll(ctx); err != nil {
-		t.Fatal(err)
+	if err := a.Poll(ctx); err == nil || !strings.Contains(err.Error(), "no time left to score") {
+		t.Fatalf("want an error, nothing was scored: %v", err)
 	}
 	if m.scoreCall != 1 || len(*sent) != 1 || !strings.Contains((*sent)[0], "Huge") {
 		t.Fatalf("want no new batch but the pending ping: calls=%d sent=%q", m.scoreCall, *sent)
@@ -1406,6 +1451,70 @@ func TestPollNoScoringNearDeadline(t *testing.T) {
 	unscored, err := a.Store.Unscored(context.Background(), now.Add(-scoreWindow), scoreBatch)
 	if err != nil || len(unscored) != 1 || unscored[0].Title != "Later" {
 		t.Fatalf("item must wait for the next poll: %v %v", unscored, err)
+	}
+}
+
+// A batch emptied by filter.drop is no scoring: still an error.
+func TestPollNoScoringAfterDroppedBatch(t *testing.T) {
+	m := &fakeModel{}
+	a, _ := newApp(t, m, []store.Item{item("1", "giveaway"), item("2", "News")})
+	var err error
+	if a.Drop, err = DropPattern([]string{"giveaway"}); err != nil {
+		t.Fatal(err)
+	}
+	a.ScoreBatch, a.ScoreBudget = 1, time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := a.Poll(ctx); err == nil || !strings.Contains(err.Error(), "no time left to score") || m.scoreCall != 0 {
+		t.Fatalf("err %v, %d calls", err, m.scoreCall)
+	}
+}
+
+func TestPollFetchesInParallelUntilDeadline(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{}}
+	a, _ := newApp(t, m, nil)
+	a.FetchTimeout = 300 * time.Millisecond
+	src := func(name string, fetch func(ctx context.Context) ([]store.Item, error)) Source {
+		return Source{Name: name, Fetch: func(ctx context.Context) ([]store.Item, func(context.Context) error, error) {
+			items, err := fetch(ctx)
+			return items, func(ctx context.Context) error { return a.Store.Set(ctx, "pos:"+name, "1") }, err
+		}}
+	}
+	started := make(chan struct{})
+	story := func(source string) []store.Item {
+		it := item("1", "Story")
+		it.Source = source
+		return []store.Item{it}
+	}
+	a.Sources = []Source{
+		src("hangs", func(ctx context.Context) ([]store.Item, error) { <-ctx.Done(); return nil, ctx.Err() }),
+		// Ends only if the next source runs at the same time, and after it.
+		src("first", func(ctx context.Context) ([]store.Item, error) {
+			select {
+			case <-started:
+				return story("first"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+		src("second", func(context.Context) ([]store.Item, error) { close(started); return story("second"), nil }),
+	}
+	ctx := context.Background()
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	un, err := a.Store.ScoreBatch(ctx, now.Add(-time.Hour), 10)
+	if err != nil || len(un) != 0 || len(m.batches) != 1 || len(m.batches[0]) != 1 {
+		t.Fatalf("want the story scored once: %v %v %v", m.batches, un, err)
+	}
+	for name, want := range map[string]string{"hangs": "", "first": "1", "second": "1"} {
+		if v, err := a.Store.Get(ctx, "pos:"+name); err != nil || v != want {
+			t.Errorf("read position of %s: %q %v", name, v, err)
+		}
+	}
+	items, err := a.Store.PendingDigest(ctx, false, 0, now.Add(-time.Hour), 10, 10)
+	if err != nil || len(items) != 1 || items[0].Source != "first" {
+		t.Fatalf("the first source's item must count: %+v %v", items, err)
 	}
 }
 

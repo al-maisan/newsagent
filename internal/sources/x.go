@@ -33,6 +33,17 @@ type Alarms interface {
 	Clear(ctx context.Context, key string)
 }
 
+// Feeds is told how each feed of a source did in a Fetch that read at least
+// one of them: nil, its error, or ErrSkipped if it was not tried. A feed that
+// keeps failing next to working ones would go unnoticed otherwise.
+type Feeds func(ctx context.Context, outcomes map[string]error)
+
+func (f Feeds) note(ctx context.Context, outcomes map[string]error) {
+	if f != nil {
+		f(ctx, outcomes)
+	}
+}
+
 // Alarm keys of the X source.
 const (
 	AlarmXCredits  = "x_credits"
@@ -57,6 +68,7 @@ type X struct {
 	Accounts       []string // usernames whose posts always reach the digest
 	HomeTimeline   bool
 	Alarms         Alarms // optional
+	Feeds          Feeds  // optional: "accounts", "mentions", "home"
 
 	seen *xSeen // what the requests of the current Fetch returned
 }
@@ -160,7 +172,7 @@ func (p Progress) Save(ctx context.Context, kv KV) error {
 
 // Fetch returns new posts and the read position to save once they are stored,
 // or ErrSkipped if it is too early or the daily budget is used up. Failing feeds
-// are logged and skipped; an error is returned only if every feed failed.
+// are logged and skipped; an error is returned only if no feed could be read.
 func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Progress, error) {
 	x.seen = &xSeen{}
 	defer x.settleAlarms(ctx)
@@ -204,35 +216,57 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Prog
 	var items []store.Item
 	var errs []error
 	progress := Progress{}
+	ok := false // some feed was read
+	// read returns ErrSkipped if the daily budget is used up.
 	// author: the feed's only author if known (x.accounts), else "".
-	read := func(name, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) {
+	read := func(name, path, sinceKey string, mention bool, priority, author string, excludeReplies bool) error {
+		if b.left() < 5*xBilled {
+			return ErrSkipped
+		}
 		got, newest, err := x.read(ctx, kv, b, now, path, sinceKey, mention, priority, author, excludeReplies)
 		if err != nil {
 			slog.Warn("x read failed", "feed", name, "err", err)
-			errs = append(errs, fmt.Errorf("x %s: %w", name, err))
-			return
+			err = fmt.Errorf("x %s: %w", name, err)
+			errs = append(errs, err)
+			return err
 		}
+		ok = true
 		items = append(items, got...)
 		if newest != "" {
 			progress[sinceKey] = newest
 		}
+		return nil
 	}
+	outcomes := map[string]error{}
 	if len(x.Accounts) > 0 {
 		ids, err := x.accountIDs(ctx, kv)
 		if err != nil {
 			errs = append(errs, err)
 		}
+		// One outcome for all accounts, so many failing at once are one alarm.
+		// A protected account (403) fails for good and says nothing about the
+		// others.
+		tried, failed := false, []error{err}
 		for _, a := range x.Accounts {
 			if id := ids[strings.ToLower(a)]; id != "" {
-				read("@"+a, "/users/"+id+"/tweets", kvXSince+id, false, store.PriorityDigest, a, x.ExcludeReplies)
+				err := read("@"+a, "/users/"+id+"/tweets", kvXSince+id, false, store.PriorityDigest, a, x.ExcludeReplies)
+				var he *HTTPError
+				if errors.Is(err, ErrSkipped) || errors.As(err, &he) && he.Status == http.StatusForbidden {
+					continue
+				}
+				tried = true
+				failed = append(failed, err)
 			}
+		}
+		if outcomes["accounts"] = errors.Join(failed...); outcomes["accounts"] == nil && !tried {
+			outcomes["accounts"] = ErrSkipped
 		}
 	}
 	if x.Mentions {
-		read("mentions", "/users/"+uid+"/mentions", kvXSince+"mentions", true, "", "", false)
+		outcomes["mentions"] = read("mentions", "/users/"+uid+"/mentions", kvXSince+"mentions", true, "", "", false)
 	}
 	if x.HomeTimeline {
-		read("home", "/users/"+uid+"/timelines/reverse_chronological", kvXSinceID, false, "", "", x.ExcludeReplies)
+		outcomes["home"] = read("home", "/users/"+uid+"/timelines/reverse_chronological", kvXSinceID, false, "", "", x.ExcludeReplies)
 	}
 	if b.left() < 5*xBilled { // used up by this poll: alarm now, the next poll may be on the next day
 		x.raiseDailyCap(ctx, b)
@@ -242,9 +276,10 @@ func (x *X) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item, Prog
 	if err := kv.Set(ctx, kvXLastPoll, strconv.FormatInt(now.Unix(), 10)); err != nil {
 		slog.Warn("x: saving last poll time failed", "err", err)
 	}
-	if len(items) == 0 && len(errs) > 0 {
+	if !ok && len(errs) > 0 {
 		return nil, nil, errors.Join(errs...)
 	}
+	x.Feeds.note(ctx, outcomes)
 	return items, progress, nil
 }
 
