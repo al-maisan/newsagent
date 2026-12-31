@@ -25,6 +25,7 @@ The details behind the [README](../README.md). Config keys are explained in the 
 | `newsagent eval` | you | replay up to 200 stored items through Score/Digest offline and print agreement, overlap, duplicate and cost metrics |
 | `newsagent watchdog` | `newsagent-watchdog.timer`, every 15 minutes | check the stale poll/digest alarms without running a poll or digest, so a stopped timer still raises an alarm |
 | `newsagent status` | you | print last successful runs (poll, daily digest, hourly digest, feedback), pending backlogs, daily read spend, source health and last error |
+| `newsagent stats` | you | print what each source and X account brought in the last 30 days (`newsagent -days 7 stats`: the last 7) |
 
 A poll runs for at most 14 minutes, a feedback run for at most 45 seconds, a watchdog run for at most 2 minutes. Runs may overlap: they share the SQLite database, and each write waits (up to 10 s) for the other's write to finish.
 
@@ -135,6 +136,13 @@ A ⚠️ Telegram message when something stops newsagent:
 While a problem lasts the alarm is repeated every 6 hours (the daily cap once per day). It ends when things work again. Set an alarm's duration or count to `0` to turn it off.
 
 **Claude not available.** A poll that fetched and stored its items but could not score them because Claude is busy or at its usage limit still counts as successful (exit code, heartbeat, `last successful poll`), since the items wait for the next poll. `newsagent status` shows the error, and Claude's own alarms above report it.
+
+**What a source brings.** `newsagent stats` prints one line per source, for the items fetched in the last 30 days (`-days` before `stats`: 1 to 30):
+- how many items it brought, and the percent of the scored ones in each score range; the ranges follow `thresholds.digest` and `thresholds.urgent` (by default 0-3, 4-5, 6-8, 9-10);
+- items without a model score: filtered (`filter.drop`), merged with the same story from another source, given up (scoring failed too often or the item got too old), still waiting;
+- items shown in digests, pings, your votes, and when the newest item was published.
+
+Below that, each account of `x.accounts` and `xsearch.accounts` with its posts and the time of the newest, accounts without any post first. A repost counts only for the first account that shared it, so accounts that mostly repost can look silent. It sends nothing and changes no items.
 
 **Run status.** Each poll, daily digest, hourly digest and feedback run records its last success, last error and source failures in the database. `newsagent status` shows those, the pending scoring/ping/digest backlog, and today's X and SocialData read counts. If `alarms.heartbeat_url` is set, newsagent sends a GET request there after every successful poll or digest, for an external host-down monitor. The URL is fetched through the same network checks as feeds (public addresses only). `newsagent watchdog` runs every 15 minutes to check the stale-run alarms, so a stopped poll or daily digest timer is detected even when no poll or digest runs; it sends no heartbeat.
 
