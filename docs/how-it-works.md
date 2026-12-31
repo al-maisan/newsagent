@@ -39,7 +39,7 @@ A poll or digest runs for at most 14 minutes, a feedback run for at most 45 seco
 
 **What Claude sees.** Claude rates every new item 0–10 against your interests (`llm.interests`). Besides title and text, it sees each item's source, author, link domain and age in hours.
 
-**What it's told.** The prompt says what each score leads to (a ping, a digest line or nothing, from `thresholds.urgent` and `thresholds.digest`). Unclear items get a low score: 3, or less when `thresholds.digest` is lower.
+**What it's told.** The prompt says what each score leads to (a ping, a digest line or nothing, from `thresholds.urgent` and `thresholds.digest`). Unclear items get a low score: 3, or less when `thresholds.digest` is lower. For each item Claude writes a summary, then a short reason, and only then the score. The reason is stored with the item (`score_reason` in the `items` table) to look up odd scores; it is never logged, sent to you or given to Claude again.
 
 **Tuning:**
 - `llm.examples`: past titles with the score you wanted, to calibrate the scale.

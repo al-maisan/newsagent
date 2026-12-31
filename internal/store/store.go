@@ -56,9 +56,13 @@ const ScoreFiltered = -1
 
 // Score is the model's rating of one item.
 type Score struct {
-	ID        int64
-	Score     int
-	Summary   string
+	ID      int64
+	Score   int
+	Summary string
+	// Reason is the model's short reason for the score. It is kept only for
+	// looking up odd scores: it is model text about untrusted input, so never
+	// log it or send it to the model.
+	Reason    string
 	Duplicate bool
 	// Steering: the item's text tries to instruct the rater; it never pings.
 	Steering bool
@@ -100,6 +104,7 @@ CREATE TABLE IF NOT EXISTS items (
 	dup_of         INTEGER,
 	steering       INTEGER NOT NULL DEFAULT 0,
 	near_miss_at   INTEGER,
+	score_reason   TEXT    NOT NULL DEFAULT '',
 	UNIQUE (source, ext_id)
 );
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at);
@@ -314,6 +319,7 @@ var migrationColumns = []struct{ table, name, def string }{
 	{"items", "digest_repeat", "INTEGER NOT NULL DEFAULT 0"},
 	{"items", "hourly_repeat", "INTEGER NOT NULL DEFAULT 0"},
 	{"items", "near_miss_at", "INTEGER"},
+	{"items", "score_reason", "TEXT NOT NULL DEFAULT ''"},
 	{"sent_messages", "parts", "INTEGER"},
 	{"sent_messages", "digest_id", "INTEGER"},
 	{"sent_lines", "digest_id", "INTEGER"},
@@ -731,8 +737,8 @@ func (s *Store) SaveScores(ctx context.Context, attempted []int64, scores []Scor
 		}
 	}
 	for _, sc := range scores {
-		if _, err := tx.ExecContext(ctx, `UPDATE items SET score = ?, summary = ?, duplicate = ?, steering = ?, scored_points = points WHERE id = ?`,
-			sc.Score, sc.Summary, sc.Duplicate, sc.Steering, sc.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE items SET score = ?, summary = ?, score_reason = ?, duplicate = ?, steering = ?, scored_points = points WHERE id = ?`,
+			sc.Score, sc.Summary, sc.Reason, sc.Duplicate, sc.Steering, sc.ID); err != nil {
 			return err
 		}
 	}
