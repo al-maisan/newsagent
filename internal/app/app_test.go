@@ -45,6 +45,7 @@ type fakeModel struct {
 	scoreErrFrom int        // if > 0, scoreErr applies from this Score call on
 	batches      [][]string // titles per Score call
 	scoredTitles []string   // titles that got a score
+	digestErrs   []error    // errors of the first Digest calls
 }
 
 func (f *fakeModel) CheckUrgent(_ context.Context, it store.Item) (llm.Check, error) {
@@ -97,6 +98,9 @@ func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []stri
 
 func (f *fakeModel) Digest(_ context.Context, items []store.Item, sent []string) ([]llm.Section, []int64, error) {
 	f.sentTitles = append(f.sentTitles, sent)
+	if n := len(f.sentTitles); n <= len(f.digestErrs) && f.digestErrs[n-1] != nil {
+		return nil, nil, f.digestErrs[n-1]
+	}
 	if f.sections != nil {
 		return f.sections, f.skipped, nil
 	}
@@ -229,6 +233,67 @@ func TestDigest(t *testing.T) {
 	}
 	if len(*sent) != 1 {
 		t.Fatalf("digest repeated items")
+	}
+}
+
+func TestDigestRetriesTemporaryFailure(t *testing.T) {
+	temp := &llm.TransientError{Err: errors.New("overloaded")}
+	limit := &llm.TransientError{Err: errors.New("weekly limit, resets Mon"), UsageLimit: true}
+	for name, tc := range map[string]struct {
+		errs  []error
+		left  time.Duration
+		calls int
+		ok    bool
+	}{
+		"temporary":       {[]error{temp}, 7 * time.Minute, 2, true},
+		"temporary twice": {[]error{temp, temp}, 7 * time.Minute, 2, false},
+		"too little time": {[]error{temp}, 7*time.Minute - 1, 1, false},
+		"usage limit":     {[]error{limit}, 7 * time.Minute, 1, false},
+		"other error":     {[]error{errors.New("no structured output")}, 7 * time.Minute, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &fakeModel{scores: map[string]int{"A": 7}, digestErrs: tc.errs}
+			a, sent := newApp(t, m, []store.Item{item("1", "A")})
+			if err := a.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			a.DigestBudget, a.DigestRetryWait = 7*time.Minute-time.Millisecond, time.Millisecond
+			a.until = func(time.Time) time.Duration { return tc.left }
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			err := a.Digest(ctx, store.Daily)
+			digests := 0
+			for _, s := range *sent {
+				if strings.Contains(s, "News digest") {
+					digests++
+				}
+			}
+			if (err == nil) != tc.ok || len(m.sentTitles) != tc.calls || (digests == 1) != tc.ok {
+				t.Fatalf("err=%v calls=%d digests=%d", err, len(m.sentTitles), digests)
+			}
+		})
+	}
+}
+
+// A run stopped right after the last send still marks the digest.
+func TestDigestMarkedAfterRunEnds(t *testing.T) {
+	m := &fakeModel{scores: map[string]int{"A": 7}}
+	a, sent := newApp(t, m, []store.Item{item("1", "A")})
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	send := a.Send
+	a.Send = func(c context.Context, s string) error {
+		cancel()
+		return send(c, s)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	a.Send = send
+	if err := a.Digest(context.Background(), store.Daily); err != nil || len(*sent) != 1 {
+		t.Fatalf("digest sent again: %v %q", err, *sent)
 	}
 }
 
