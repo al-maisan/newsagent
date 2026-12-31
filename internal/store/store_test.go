@@ -91,7 +91,7 @@ func TestCounts(t *testing.T) {
 	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "1", Title: "one", URL: "https://e/1"}}, now); err != nil {
 		t.Fatal(err)
 	}
-	c, err := s.Counts(ctx, PingRules{MinScore: 9}, 6, now)
+	c, err := s.Counts(ctx, PingRules{MinScore: 9}, 6, 0, now)
 	if err != nil || c.Items != 1 || c.Unscored != 1 || c.PendingPings != 0 || c.PendingDigests != 0 {
 		t.Fatalf("unscored counts: %+v %v", c, err)
 	}
@@ -99,14 +99,14 @@ func TestCounts(t *testing.T) {
 	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 10}}); err != nil {
 		t.Fatal(err)
 	}
-	c, err = s.Counts(ctx, PingRules{MinScore: 9}, 6, now)
+	c, err = s.Counts(ctx, PingRules{MinScore: 9}, 6, 0, now)
 	if err != nil || c.Unscored != 0 || c.PendingPings != 1 || c.PendingDigests != 1 {
 		t.Fatalf("scored counts: %+v %v", c, err)
 	}
 	if err := s.MarkUrgentSent(ctx, un[0].ID, now); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, now); c.PendingPings != 0 {
+	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, 0, now); c.PendingPings != 0 {
 		t.Fatalf("ping not cleared: %+v", c)
 	}
 	// Steering and duplicate flags do not hide items from the digest backlog,
@@ -118,7 +118,7 @@ func TestCounts(t *testing.T) {
 	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 8, Steering: true, Duplicate: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, now); c.PendingPings != 0 || c.PendingDigests != 2 {
+	if c, _ = s.Counts(ctx, PingRules{MinScore: 9}, 6, 0, now); c.PendingPings != 0 || c.PendingDigests != 2 {
 		t.Fatalf("digest backlog with steering item: %+v", c)
 	}
 }
@@ -241,7 +241,7 @@ func TestPriority(t *testing.T) {
 	if urg, _ := s.PendingUrgent(ctx, PingRules{MinScore: 9}, since, 5); len(urg) != 0 {
 		t.Fatalf("unscored mention must not be pending: %+v", urg)
 	}
-	if dig, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(dig) != 1 || dig[0].ExtID != "1" {
+	if dig, _ := s.PendingDigest(ctx, false, 6, 0, since, 5, 5); len(dig) != 1 || dig[0].ExtID != "1" {
 		t.Fatalf("digest item must stay in the digest: %+v", dig)
 	}
 	if err := s.SaveScores(ctx, []int64{un[0].ID}, []Score{{ID: un[0].ID, Score: 9}}); err != nil {
@@ -357,7 +357,7 @@ func TestPingRulesMentions(t *testing.T) {
 		t.Fatalf("want 3 pending without follows, got %+v", urg)
 	}
 	// Mentions from strangers still reach the digest.
-	dig, _ := s.PendingDigest(ctx, false, 6, since, 20, 20)
+	dig, _ := s.PendingDigest(ctx, false, 6, 0, since, 20, 20)
 	found := false
 	for _, it := range dig {
 		found = found || it.ExtID == "stranger"
@@ -413,7 +413,7 @@ func TestPingRulesNeverPingAndChecks(t *testing.T) {
 	if titles, _ := s.UrgentTitles(ctx, r, since, since); len(titles) != 0 {
 		t.Fatalf("given-up item in urgent titles: %q", titles)
 	}
-	if dig, _ := s.PendingDigest(ctx, false, 6, since, 10, 10); len(dig) != 3 {
+	if dig, _ := s.PendingDigest(ctx, false, 6, 0, since, 10, 10); len(dig) != 3 {
 		t.Fatalf("items that may not ping must reach the digest: %+v", dig)
 	}
 }
@@ -754,10 +754,10 @@ func TestDigestKinds(t *testing.T) {
 	if err := s.MarkDigestSent(ctx, Hourly, id, now); err != nil {
 		t.Fatal(err)
 	}
-	if h, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(h) != 0 {
+	if h, _ := s.PendingDigest(ctx, false, 6, 0, since, 5, 5); len(h) != 0 {
 		t.Fatal("hourly must skip items already sent hourly")
 	}
-	if d, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(d) != 0 {
+	if d, _ := s.PendingDigest(ctx, false, 6, 0, since, 5, 5); len(d) != 0 {
 		t.Fatal("daily must skip items an hourly update already showed")
 	}
 }
@@ -941,7 +941,7 @@ func TestPendingDigestCapsDigestItems(t *testing.T) {
 	s.SaveScores(ctx, ids, scores)
 	since := now.Add(-time.Hour)
 
-	got, err := s.PendingDigest(ctx, false, 6, since, 5, 2)
+	got, err := s.PendingDigest(ctx, false, 6, 0, since, 5, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -957,7 +957,7 @@ func TestPendingDigestCapsDigestItems(t *testing.T) {
 		t.Fatalf("want 2 digest + 3 news items, got %d + %d", digest, news)
 	}
 	// Unused digest slots go to news; news never exceeds the total limit.
-	if got, _ := s.PendingDigest(ctx, false, 6, since, 4, 10); len(got) != 4 {
+	if got, _ := s.PendingDigest(ctx, false, 6, 0, since, 4, 10); len(got) != 4 {
 		t.Fatalf("total limit: got %d", len(got))
 	}
 }
@@ -1004,10 +1004,10 @@ func TestDailyRecapMode(t *testing.T) {
 	s.MarkDigestSent(ctx, Hourly, []int64{un[0].ID}, now)
 	s.MarkDigestSent(ctx, Daily, []int64{un[1].ID}, now)
 	// Recap: the hourly-sent item comes back for the daily; the daily-sent one doesn't.
-	if d, _ := s.PendingDigest(ctx, true, 6, since, 5, 5); len(d) != 1 || d[0].Title != "hourly" {
+	if d, _ := s.PendingDigest(ctx, true, 6, 0, since, 5, 5); len(d) != 1 || d[0].Title != "hourly" {
 		t.Fatalf("recap pending: %+v", d)
 	}
-	if d, _ := s.PendingDigest(ctx, false, 6, since, 5, 5); len(d) != 0 {
+	if d, _ := s.PendingDigest(ctx, false, 6, 0, since, 5, 5); len(d) != 0 {
 		t.Fatalf("each-item-once pending: %+v", d)
 	}
 	// Recap compares only with earlier dailies.
@@ -1106,7 +1106,7 @@ func TestFilteredScoreResetOnUpgrade(t *testing.T) {
 		scores = append(scores, Score{ID: it.ID, Score: ScoreFiltered})
 	}
 	s.SaveScores(ctx, ids, scores)
-	if got, _ := s.PendingDigest(ctx, false, 0, since, 10, 10); len(got) != 0 {
+	if got, _ := s.PendingDigest(ctx, false, 0, 0, since, 10, 10); len(got) != 0 {
 		t.Fatalf("filtered items must not reach the digest: %+v", got)
 	}
 	if got, _ := s.PendingUrgent(ctx, PingRules{MinScore: 0}, since, 10); len(got) != 0 {
@@ -1252,7 +1252,7 @@ func TestRescoreRising(t *testing.T) {
 	if titles, _ := s.UrgentTitles(ctx, PingRules{MinScore: 9}, t0.Add(-time.Hour), t0.Add(-time.Hour)); len(titles) != 0 {
 		t.Fatalf("re-scored item counted as pending ping: %v", titles)
 	}
-	got, _ := s.PendingDigest(ctx, false, 6, t0.Add(-time.Hour), 10, 10)
+	got, _ := s.PendingDigest(ctx, false, 6, 0, t0.Add(-time.Hour), 10, 10)
 	found := false
 	for _, it := range got {
 		found = found || it.ExtID == "rising"
@@ -1914,7 +1914,7 @@ func TestDigestSources(t *testing.T) {
 	if got, _ := s.DigestSources(ctx, false, since); got["b"] != 1 {
 		t.Fatalf("hourly repeat counted: %v", got)
 	}
-	if d, _ := s.PendingDigest(ctx, false, 0, since, 10, 10); len(d) != 0 {
+	if d, _ := s.PendingDigest(ctx, false, 0, 0, since, 10, 10); len(d) != 0 {
 		t.Fatalf("repeat still pending: %+v", d)
 	}
 	if err := s.MarkDigest(ctx, Daily, []int64{un[4].ID}, []int64{un[0].ID}, now); err != nil {
@@ -2087,5 +2087,65 @@ func TestSaveRunDeletesOldOnes(t *testing.T) {
 	runs, err := s.Runs(ctx, time.Unix(0, 0))
 	if err != nil || len(runs) != 2 || !runs[0].Start.Equal(now.Add(-RunRetention)) || runs[1].Duration != 1500*time.Millisecond {
 		t.Fatalf("%+v %v", runs, err)
+	}
+}
+
+// Which posts of always-digest accounts reach a digest, and count as waiting
+// for one.
+func TestAlwaysMinScore(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	var items []Item
+	for _, title := range []string{"below", "at", "above", "unscored", "given up", "retried out", "mention", "news below", "news"} {
+		it := Item{Source: "x", ExtID: title, Title: title, URL: "https://x.com/a/" + title, Priority: PriorityDigest, Mention: title == "mention"}
+		if strings.HasPrefix(title, "news") {
+			it.Source, it.Priority = "hn", ""
+		}
+		items = append(items, it)
+	}
+	if _, err := s.Insert(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveScores(ctx, nil, []Score{{ID: 1, Score: 2}, {ID: 2, Score: 3}, {ID: 3, Score: 4}, {ID: 7, Score: 1}, {ID: 8, Score: 5}, {ID: 9, Score: 6}}); err != nil {
+		t.Fatal(err)
+	}
+	for range MaxScoreAttempts {
+		if err := s.SaveScores(ctx, []int64{5}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range MaxScoreRetries {
+		if err := s.CountScoreRetry(ctx, []int64{6}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		alwaysMin, limit int
+		want             string
+	}{
+		{0, 30, "above at below mention unscored given up retried out news"},
+		{3, 30, "above at mention given up retried out news"},
+		{4, 30, "above mention given up retried out news"},
+		{3, 2, "above at news"}, // posts below the minimum take no place
+	} {
+		got, err := s.PendingDigest(ctx, false, 6, tc.alwaysMin, now.Add(-time.Hour), 80, tc.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var titles []string
+		for _, it := range got {
+			titles = append(titles, it.Title)
+		}
+		if strings.Join(titles, " ") != tc.want {
+			t.Errorf("minimum %d, limit %d: %q, want %q", tc.alwaysMin, tc.limit, titles, tc.want)
+		}
+		if c, err := s.Counts(ctx, PingRules{MinScore: 9}, 6, tc.alwaysMin, now); tc.limit == 30 && (err != nil || c.PendingDigests != len(got)) {
+			t.Errorf("minimum %d: %d waiting, want %d (%v)", tc.alwaysMin, c.PendingDigests, len(got), err)
+		}
 	}
 }

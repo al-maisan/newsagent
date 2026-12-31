@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -77,6 +78,9 @@ type xsPost struct {
 		UserName string `json:"screen_name"`
 	} `json:"user"`
 	Quoted *xsPost `json:"quoted_status"` // set for quotes, if available
+	// Entities holds the full addresses of the text's short links (see
+	// links). Raw: an odd one must not cost the whole answer.
+	Entities json.RawMessage `json:"entities"`
 }
 
 type xsPage struct {
@@ -334,12 +338,13 @@ func xsItem(t xsPost, orig *xsPost) store.Item {
 		quoted = *post.Quoted
 	}
 	return store.Item{
-		Source:            "x",
-		ExtID:             post.ID,
-		Title:             clip(prefix+text, 300),
-		URL:               "https://x.com/" + url.PathEscape(post.Author.UserName) + "/status/" + url.PathEscape(post.ID),
-		Author:            t.Author.UserName,
-		Text:              fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes)+withRef("quoting", quoted.Author.UserName, quoted.Text), post.LikeCount, post.RetweetCount, post.ReplyCount),
+		Source: "x",
+		ExtID:  post.ID,
+		Title:  clip(prefix+text, 300),
+		URL:    "https://x.com/" + url.PathEscape(post.Author.UserName) + "/status/" + url.PathEscape(post.ID),
+		Author: t.Author.UserName,
+		Text: fmt.Sprintf("%s (likes %d, reposts %d, replies %d)", clip(text, maxTextRunes)+linkRef("links to", post.links(quoted.ID))+
+			withRef("quoting", quoted.Author.UserName, quoted.Text)+linkRef("quoted post links to", quoted.links("")), post.LikeCount, post.RetweetCount, post.ReplyCount),
 		Published:         parseTime(t.CreatedAt),
 		OriginalPublished: origPub,
 		Metrics:           true,
@@ -347,6 +352,47 @@ func xsItem(t xsPost, orig *xsPost) store.Item {
 		Comments:          post.ReplyCount,
 		Reposts:           post.RetweetCount,
 	}
+}
+
+// maxLinks and maxLinkRunes bound the link addresses added to a post's text.
+const (
+	maxLinks     = 3
+	maxLinkRunes = 200
+)
+
+// links returns the full addresses of the web links in the post's text, which
+// itself only has t.co ones. A link to the post with id quoted is left out:
+// that post is shown anyway. The addresses are only shown to the model, never
+// fetched.
+func (t xsPost) links(quoted string) []string {
+	var e struct {
+		URLs []struct {
+			Expanded string `json:"expanded_url"`
+		} `json:"urls"`
+	}
+	if len(t.Entities) == 0 || json.Unmarshal(t.Entities, &e) != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range e.URLs {
+		u, err := url.Parse(l.Expanded)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || quoted != "" && strings.HasSuffix(u.Path, "/status/"+quoted) {
+			continue
+		}
+		u.User = nil
+		if out = append(out, clip(u.String(), maxLinkRunes)); len(out) == maxLinks {
+			break
+		}
+	}
+	return out
+}
+
+// linkRef returns " [<how> address, …]", or "" without links.
+func linkRef(how string, links []string) string {
+	if len(links) == 0 {
+		return ""
+	}
+	return " [" + how + " " + strings.Join(links, ", ") + "]"
 }
 
 // newerID reports whether post id a is newer than b (ids are increasing

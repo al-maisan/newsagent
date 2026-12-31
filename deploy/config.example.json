@@ -70,7 +70,8 @@
   },
   "digest": {
     "each_item_once": true,
-    "brics_share": 70
+    "brics_share": 70,
+    "always_min_score": 0
   },
   "thresholds": {
     "urgent": 9,

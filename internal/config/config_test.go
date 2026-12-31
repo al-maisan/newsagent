@@ -382,3 +382,16 @@ func TestQuietAfter(t *testing.T) {
 		}
 	}
 }
+
+func TestAlwaysMinScore(t *testing.T) {
+	for v, want := range map[string]bool{
+		`"thresholds":{"digest":5},"digest":{"always_min_score":5}`: true,
+		`"thresholds":{"digest":5},"digest":{"always_min_score":6}`: false,
+		`"digest":{"always_min_score":0}`:                           true,
+		`"digest":{"always_min_score":-1}`:                          false,
+	} {
+		if _, err := Load(write(t, `{`+v+`,"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv)); (err == nil) != want {
+			t.Errorf("%s: %v", v, err)
+		}
+	}
+}

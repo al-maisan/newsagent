@@ -743,7 +743,7 @@ func TestDigestNumberedRejectedPart(t *testing.T) {
 			t.Fatalf("line %s: liked %q disliked %q", first, liked, disliked)
 		}
 	}
-	pending, err := a.Store.PendingDigest(ctx, false, a.DigestScore, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
+	pending, err := a.Store.PendingDigest(ctx, false, a.DigestScore, 0, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
 	if err != nil || len(pending) == 0 || pending[0].Title != "T1" {
 		t.Fatalf("rejected part's items not pending: %v err=%v", pending, err)
 	}
@@ -898,7 +898,7 @@ func TestDigestNearMisses(t *testing.T) {
 	}
 	// Shown ones stay out of the digest, whatever its threshold becomes.
 	a.DigestScore = 4
-	if pending, err := a.Store.PendingDigest(ctx, false, 4, now.Add(-time.Hour), 50, 10); err != nil || slices.ContainsFunc(pending, func(it store.Item) bool { return strings.HasPrefix(it.Title, "F") }) {
+	if pending, err := a.Store.PendingDigest(ctx, false, 4, 0, now.Add(-time.Hour), 50, 10); err != nil || slices.ContainsFunc(pending, func(it store.Item) bool { return strings.HasPrefix(it.Title, "F") }) {
 		t.Fatalf("near miss pending again: %+v %v", pending, err)
 	}
 }

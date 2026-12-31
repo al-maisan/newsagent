@@ -204,3 +204,19 @@ func TestRunNoFeedbackNoDigest(t *testing.T) {
 		t.Fatalf("report text:\n%s", out)
 	}
 }
+
+func TestDigestCandidateAlwaysMin(t *testing.T) {
+	post := store.Item{Priority: store.PriorityDigest}
+	mention := store.Item{Priority: store.PriorityDigest, Mention: true}
+	for _, tc := range []struct {
+		it               store.Item
+		score, alwaysMin int
+		want             bool
+	}{
+		{post, 0, 0, true}, {post, 2, 3, false}, {post, 3, 3, true}, {mention, 0, 3, true}, {store.Item{}, 5, 3, false}, {store.Item{}, 6, 3, true},
+	} {
+		if got := digestCandidate(tc.it, tc.score, 6, tc.alwaysMin); got != tc.want {
+			t.Errorf("%+v", tc)
+		}
+	}
+}

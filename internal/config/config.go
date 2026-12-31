@@ -134,6 +134,9 @@ type Config struct {
 		// NearMisses is how many items that scored just below
 		// thresholds.digest a daily digest shows for voting (0: none).
 		NearMisses int `json:"near_misses"`
+		// AlwaysMinScore is the score posts of x.accounts and
+		// xsearch.always_digest need to reach a digest (0: none).
+		AlwaysMinScore int `json:"always_min_score"`
 	} `json:"digest"`
 	Thresholds struct {
 		Urgent        int `json:"urgent"`
@@ -348,6 +351,7 @@ func (c *Config) validate() error {
 	}
 	check(c.Digest.BRICSShare >= 1 && c.Digest.BRICSShare <= 100, "digest.brics_share must be 1..100")
 	check(c.Digest.NearMisses >= 0 && c.Digest.NearMisses <= 10, "digest.near_misses must be 0..10 (0: off)")
+	check(c.Digest.AlwaysMinScore >= 0 && c.Digest.AlwaysMinScore <= c.Thresholds.Digest, "digest.always_min_score must be 0..thresholds.digest (0: off)")
 	check(c.Digest.NearMisses == 0 || c.Telegram.Feedback, "digest.near_misses needs telegram.feedback")
 	// Without BRICS items the quota would hold back every world item.
 	check(regions[RegionWorld] == 0 || regions[RegionBRICS] > 0, `feeds: a "world" region needs at least one "brics" feed`)
