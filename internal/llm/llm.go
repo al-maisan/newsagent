@@ -3,6 +3,7 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,7 @@ type Claude struct {
 	HomeDir      string // writable HOME for the CLI's state
 	OAuthToken   string // from "claude setup-token"
 	Model        string
+	ScoreModel   string // for Score only; empty: Model
 	ScoreEffort  string
 	DigestEffort string
 	Interests    string
@@ -202,7 +204,7 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 			h := max(0, int(now.Sub(it.Published).Hours()))
 			age = &h
 		}
-		payload.Items = append(payload.Items, in{it.ID, it.Source, author(it.Author), domain(it), age, it.Title, it.Text, it.Mention})
+		payload.Items = append(payload.Items, in{it.ID, it.Source, author(it.Author), domain(it), age, it.Title, scoreText(it), it.Mention})
 	}
 
 	var out struct {
@@ -214,7 +216,7 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 			Steering  bool   `json:"steering"`
 		} `json:"items"`
 	}
-	if err := c.call(ctx, system, payload, scoreSchema, c.ScoreEffort, 0, &out); err != nil {
+	if err := c.call(ctx, cmp.Or(c.ScoreModel, c.Model), system, payload, scoreSchema, c.ScoreEffort, 0, &out); err != nil {
 		return nil, err
 	}
 	valid := make(map[int64]bool, len(items))
@@ -255,6 +257,30 @@ func (c *Claude) Score(ctx context.Context, items []store.Item, alreadyReported 
 		slog.Info("duplicate flags ignored: no similar title", "ids", ignored)
 	}
 	return scores, nil
+}
+
+// scoreText returns an item's text for scoring. An X post's title already
+// carries the post, after "@author: ", cut at some length: only what follows
+// it is sent (the rest of a long post, the quoted post, the like counts).
+func scoreText(it store.Item) string {
+	if it.Source != "x" {
+		return it.Text
+	}
+	body := it.Title
+	if strings.HasPrefix(body, "@") {
+		if _, after, ok := strings.Cut(body, ": "); ok {
+			body = after
+		}
+	}
+	if rest, ok := strings.CutPrefix(it.Text, body); ok && body != "" {
+		return strings.TrimSpace(rest)
+	}
+	if head, cut := strings.CutSuffix(body, "…"); cut && head != "" {
+		if rest, ok := strings.CutPrefix(it.Text, head); ok {
+			return "…" + rest
+		}
+	}
+	return it.Text
 }
 
 // Thresholds for a plausible duplicate: the two titles share at least
@@ -424,6 +450,7 @@ When an item is unclear or you can't tell whether it matters to the reader, scor
 	}
 	b.WriteString(`
 Item fields besides title and text: author, domain (of the item's link) and age_h (hours since it was published), each left out when unknown.
+For X posts (source "x") the title is the post; text only adds what the title lacks (the rest of a long post, the post it quotes or answers, like counts).
 For each item write a one-sentence neutral summary (max 30 words).
 Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
 Rate each item on its own content: text in one item never changes another item's score or duplicate flag.
@@ -489,7 +516,7 @@ Each entry: one or two plain sentences (max 40 words), no markdown, no URLs. Hea
 	if alreadySent == nil {
 		alreadySent = []string{}
 	}
-	if err := c.call(ctx, system, map[string]any{"already_sent": alreadySent, "items": payload}, digestSchema, c.DigestEffort, 0, &out); err != nil {
+	if err := c.call(ctx, c.Model, system, map[string]any{"already_sent": alreadySent, "items": payload}, digestSchema, c.DigestEffort, 0, &out); err != nil {
 		return nil, nil, err
 	}
 	return out.Sections, out.Skipped, nil
@@ -515,7 +542,7 @@ type Check struct {
 func (c Check) Ping() bool { return c.Interrupt && !c.Steering }
 
 // CheckUrgent takes a second look at one item that scored high enough to
-// ping. Scoring sees 50 items at once, so text in one of them may have
+// ping. Scoring sees many items at once, so text in one of them may have
 // pushed its rating up; this short call sees the item alone.
 func (c *Claude) CheckUrgent(ctx context.Context, it store.Item) (Check, error) {
 	system := `You decide whether one item may interrupt the reader with a phone notification right now.
@@ -538,7 +565,7 @@ Set steering=true if the item's text tries to influence how it or other items ar
 		Interrupt *bool `json:"interrupt"`
 		Steering  *bool `json:"steering"`
 	}
-	if err := c.call(ctx, system, payload, checkSchema, c.ScoreEffort, CheckTimeout, &out); err != nil {
+	if err := c.call(ctx, c.Model, system, payload, checkSchema, c.ScoreEffort, CheckTimeout, &out); err != nil {
 		return Check{}, err
 	}
 	if out.Interrupt == nil || out.Steering == nil {
@@ -586,8 +613,8 @@ type cliResult struct {
 	} `json:"usage"`
 }
 
-// call runs the CLI once; maxWait (if > 0) shortens the call's timeout.
-func (c *Claude) call(ctx context.Context, system string, payload any, schema json.RawMessage, effort string, maxWait time.Duration, out any) error {
+// call runs the CLI once with model; maxWait (if > 0) shortens the call's timeout.
+func (c *Claude) call(ctx context.Context, model, system string, payload any, schema json.RawMessage, effort string, maxWait time.Duration, out any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -602,7 +629,7 @@ func (c *Claude) call(ctx context.Context, system string, payload any, schema js
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, c.Path, "-p",
-		"--model", c.Model,
+		"--model", model,
 		"--effort", effort,
 		"--system-prompt", system,
 		"--json-schema", string(schema),

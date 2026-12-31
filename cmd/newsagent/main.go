@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -122,6 +123,9 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			return fmt.Errorf("backup: %w", err)
 		}
 		slog.Info("backup written", "path", dst)
+		if err := pruneBackups(cfg.BackupDir, filepath.Base(dst), cfg.BackupKeep); err != nil {
+			return fmt.Errorf("backup written, but deleting old ones failed: %w", err)
+		}
 		return nil
 	}
 
@@ -130,6 +134,11 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	defer st.Close()
+	if cmd == "poll" {
+		if err := st.QuickCheck(ctx); err != nil {
+			return err
+		}
+	}
 	hc := sources.NewClient()
 	tg := &telegram.Client{HTTP: cmp.Or(tgHTTP, hc), BaseURL: tgURL, Token: cfg.Secrets.TelegramToken, ChatID: cfg.Telegram.ChatID}
 	var fb *app.Feedback
@@ -172,6 +181,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		HomeDir:      cfg.LLM.HomeDir,
 		OAuthToken:   cfg.Secrets.ClaudeOAuthToken,
 		Model:        cfg.LLM.Model,
+		ScoreModel:   cfg.LLM.ScoreModel,
 		ScoreEffort:  cfg.LLM.ScoreEffort,
 		DigestEffort: cfg.LLM.DigestEffort,
 		Interests:    cfg.LLM.Interests,
@@ -212,6 +222,9 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		SourceFailures:   cfg.Alarms.SourceFailures,
 		XMaxPerDay:       cfg.X.MaxPerDay,
 		XSearchMaxPerDay: cfg.XSearch.MaxPerDay,
+	}
+	if q := cfg.Thresholds.QuietHours; q != (config.QuietHours{}) {
+		a.Quiet = func(t time.Time) bool { return q.Contains(t.In(loc)) }
 	}
 	if cfg.Alarms.HeartbeatURL != "" {
 		url := cfg.Alarms.HeartbeatURL
@@ -265,6 +278,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			Mentions:       cfg.X.Mentions,
 			Accounts:       cfg.X.Accounts,
 			Alarms:         a,
+			Feeds:          noteFeeds(a, "x"),
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "x", Fetch: withProgress(st, x.Fetch)})
 	}
@@ -283,6 +297,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			MinInterval:    time.Duration(cfg.XSearch.MinInterval),
 			MaxPerDay:      cfg.XSearch.MaxPerDay,
 			Alarms:         a,
+			Feeds:          noteFeeds(a, "xsearch"),
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "xsearch", Fetch: withProgress(st, xs.Fetch)})
 	}
@@ -383,6 +398,41 @@ func (d detachedKV) DeleteBefore(ctx context.Context, prefix, bound string) erro
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kvTimeout)
 	defer cancel()
 	return d.kv.DeleteBefore(ctx, prefix, bound)
+}
+
+func noteFeeds(a *app.App, source string) sources.Feeds {
+	return func(ctx context.Context, outcomes map[string]error) { a.NoteFeeds(ctx, source, outcomes) }
+}
+
+// backupName matches the names newsagent backup gives its files.
+var backupName = regexp.MustCompile(`^newsagent-backup-[0-9]{8}-[0-9]{6}(-[0-9]+)?\.db$`)
+
+// pruneBackups deletes the oldest backups in dir (by the time in their name)
+// so that keep are left, newest included (0: all are kept). It never deletes
+// newest, the backup just written, or any other kind of file.
+func pruneBackups(dir, newest string, keep int) error {
+	if keep <= 0 {
+		return nil
+	}
+	entries, err := os.ReadDir(dir) // sorted by name: oldest first
+	if err != nil {
+		return err
+	}
+	var old []string
+	for _, e := range entries {
+		if e.Type().IsRegular() && backupName.MatchString(e.Name()) && e.Name() != newest {
+			old = append(old, e.Name())
+		}
+	}
+	var errs []error
+	for _, name := range old[:max(0, len(old)-(keep-1))] {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		slog.Info("old backup deleted", "file", name)
+	}
+	return errors.Join(errs...)
 }
 
 type fetchFunc = func(context.Context) ([]store.Item, func(context.Context) error, error)

@@ -61,6 +61,13 @@ func (c *Client) SendID(ctx context.Context, html string, kb *InlineKeyboard) (i
 	return id, nil
 }
 
+type silentKey struct{}
+
+// Silent returns a context whose messages arrive without a sound.
+func Silent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, silentKey{}, true)
+}
+
 // maxRetryAfter is the longest rate-limit wait Send sits out; a longer one
 // fails, and the caller retries on its next run.
 const maxRetryAfter = 60 * time.Second
@@ -95,6 +102,9 @@ func (c *Client) post(ctx context.Context, text, parseMode string, kb *InlineKey
 	}
 	if parseMode != "" {
 		msg["parse_mode"] = parseMode
+	}
+	if ctx.Value(silentKey{}) != nil {
+		msg["disable_notification"] = true
 	}
 	if kb != nil {
 		msg["reply_markup"] = kb

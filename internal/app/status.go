@@ -3,12 +3,16 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/al-maisan/newsagent/internal/llm"
 	newssources "github.com/al-maisan/newsagent/internal/sources"
 )
 
@@ -20,9 +24,11 @@ const (
 	kvLastError       = "status:last_error"
 	kvPollFailing     = "status:poll_failing_since"
 	kvDigestFailing   = "status:digest_failing_since"
+	kvModelFailing    = "status:model_failing_since"
 	kvSourceStatus    = "status:source:"
 	AlarmPoll         = "poll_stale"
 	AlarmDigest       = "digest_stale"
+	AlarmModel        = "model_failing"
 	AlarmSourcePrefix = "source:"
 	alarmRepeat       = 6 * time.Hour
 	statusTimeout     = 30 * time.Second
@@ -39,6 +45,8 @@ type sourceStatus struct {
 	LastError   string `json:"last_error,omitempty"`
 	LastErrorAt int64  `json:"last_error_at,omitempty"`
 	LastOK      int64  `json:"last_ok,omitempty"`
+	// Feeds are the parts of a source that is read in several (see NoteFeeds).
+	Feeds map[string]sourceStatus `json:"feeds,omitempty"`
 }
 
 // finishRun records a poll, digest or feedback run's outcome in kv and
@@ -58,9 +66,14 @@ func (a *App) finishRun(ctx context.Context, run string, err error) {
 		}
 		return
 	}
-	if err == nil {
+	if run == "poll" && modelBusy(err) {
+		a.recordError(wctx, run, now, err)
+		a.markRunSuccess(wctx, kvLastPoll, kvPollFailing, AlarmPoll, now)
+		a.checkModel(wctx, now, err)
+	} else if err == nil {
 		switch run {
 		case "poll":
+			a.modelWorks(wctx)
 			a.markRunSuccess(wctx, kvLastPoll, kvPollFailing, AlarmPoll, now)
 		case "digest":
 			a.markRunSuccess(wctx, kvLastDigest, kvDigestFailing, AlarmDigest, now)
@@ -79,6 +92,56 @@ func (a *App) finishRun(ctx context.Context, run string, err error) {
 		}
 	}
 	a.checkStale(wctx, now)
+}
+
+// modelBusy reports whether err consists only of temporary model failures
+// (usage limit, overload, timeout, CLI crash).
+func modelBusy(err error) bool {
+	switch e := err.(type) {
+	case *llm.TransientError:
+		return true
+	case interface{ Unwrap() []error }:
+		for _, err := range e.Unwrap() {
+			if !modelBusy(err) {
+				return false
+			}
+		}
+		return len(e.Unwrap()) > 0
+	case interface{ Unwrap() error }:
+		return modelBusy(e.Unwrap())
+	}
+	return false
+}
+
+// checkModel alarms when polls could not use the model for PollAfter. The
+// usage limit has its own alarm.
+func (a *App) checkModel(ctx context.Context, now time.Time, err error) {
+	if a.PollAfter <= 0 || llm.IsUsageLimit(err) {
+		return
+	}
+	a.setFailingSince(ctx, kvModelFailing, now)
+	v, gerr := a.Store.Get(ctx, kvModelFailing)
+	if gerr != nil {
+		slog.Warn("status: read model failing since", "err", gerr)
+		return
+	}
+	since := time.Unix(parseUnix(v), 0)
+	if v == "" || now.Sub(since) < a.PollAfter {
+		return
+	}
+	a.Raise(ctx, AlarmModel, "Claude keeps failing",
+		fmt.Sprintf("No scoring for %s; new items are kept and retried. Last error: %s", now.Sub(since).Round(time.Minute), clip(err.Error(), 300)), alarmRepeat)
+}
+
+// modelWorks ends an episode of checkModel.
+func (a *App) modelWorks(ctx context.Context) {
+	if v, err := a.Store.Get(ctx, kvModelFailing); err != nil || v == "" {
+		return
+	}
+	if err := a.Store.Set(ctx, kvModelFailing, ""); err != nil {
+		slog.Warn("status: clear model failing since", "err", err)
+	}
+	a.Clear(ctx, AlarmModel)
 }
 
 func (a *App) heartbeat(ctx context.Context) {
@@ -145,37 +208,83 @@ func (a *App) recordError(ctx context.Context, run string, now time.Time, err er
 func (a *App) noteSource(ctx context.Context, name string, now time.Time, fetchErr error) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
 	defer cancel()
-	key := kvSourceStatus + name
-	st := sourceStatus{}
-	if raw, err := a.Store.Get(wctx, key); err == nil && raw != "" {
+	st := a.sourceStatus(wctx, name)
+	recovered := st.note(now, fetchErr)
+	a.saveSourceStatus(wctx, name, st)
+	a.sourceAlarm(wctx, name, st, recovered)
+}
+
+// NoteFeeds does the same for the feeds of a source that was read only in
+// part (see sources.Feeds). A feed that was not tried keeps its count, one
+// that is no longer configured is forgotten.
+func (a *App) NoteFeeds(ctx context.Context, source string, outcomes map[string]error) {
+	now := a.Now()
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
+	defer cancel()
+	st := a.sourceStatus(wctx, source)
+	old := st.Feeds
+	st.Feeds = map[string]sourceStatus{}
+	recovered := map[string]bool{}
+	for feed, err := range outcomes {
+		fs := old[feed]
+		if !errors.Is(err, newssources.ErrSkipped) {
+			recovered[feed] = fs.note(now, err)
+		}
+		st.Feeds[feed] = fs
+	}
+	a.saveSourceStatus(wctx, source, st)
+	for feed, fs := range st.Feeds {
+		if !errors.Is(outcomes[feed], newssources.ErrSkipped) {
+			a.sourceAlarm(wctx, source+"/"+feed, fs, recovered[feed])
+		}
+	}
+	for feed := range old {
+		if _, ok := outcomes[feed]; !ok {
+			a.Clear(wctx, AlarmSourcePrefix+source+"/"+feed)
+		}
+	}
+}
+
+// note counts a fetch and reports whether it ended a row of failures.
+func (st *sourceStatus) note(now time.Time, err error) (recovered bool) {
+	if err != nil {
+		st.Failures++
+		st.LastError = clip(err.Error(), 300)
+		st.LastErrorAt = now.Unix()
+		return false
+	}
+	recovered = st.Failures > 0
+	st.Failures, st.LastError, st.LastErrorAt = 0, "", 0
+	st.LastOK = now.Unix()
+	return recovered
+}
+
+func (a *App) sourceStatus(ctx context.Context, name string) sourceStatus {
+	var st sourceStatus
+	if raw, err := a.Store.Get(ctx, kvSourceStatus+name); err == nil && raw != "" {
 		if err := json.Unmarshal([]byte(raw), &st); err != nil {
-			st = sourceStatus{}
+			return sourceStatus{}
 		}
 	}
-	if fetchErr == nil {
-		hadFailures := st.Failures > 0
-		st.Failures, st.LastError, st.LastErrorAt = 0, "", 0
-		st.LastOK = now.Unix()
-		if b, err := json.Marshal(st); err == nil {
-			if err := a.Store.Set(wctx, key, string(b)); err != nil {
-				slog.Warn("status: save source", "source", name, "err", err)
-			}
-		}
-		if hadFailures {
-			a.Clear(wctx, AlarmSourcePrefix+name)
-		}
-		return
+	return st
+}
+
+func (a *App) saveSourceStatus(ctx context.Context, name string, st sourceStatus) {
+	b, err := json.Marshal(st)
+	if err == nil {
+		err = a.Store.Set(ctx, kvSourceStatus+name, string(b))
 	}
-	st.Failures++
-	st.LastError = clip(fetchErr.Error(), 300)
-	st.LastErrorAt = now.Unix()
-	if b, err := json.Marshal(st); err == nil {
-		if err := a.Store.Set(wctx, key, string(b)); err != nil {
-			slog.Warn("status: save source", "source", name, "err", err)
-		}
+	if err != nil {
+		slog.Warn("status: save source", "source", name, "err", err)
+	}
+}
+
+func (a *App) sourceAlarm(ctx context.Context, name string, st sourceStatus, recovered bool) {
+	if recovered {
+		a.Clear(ctx, AlarmSourcePrefix+name)
 	}
 	if a.SourceFailures > 0 && st.Failures >= a.SourceFailures {
-		a.Raise(wctx, AlarmSourcePrefix+name, "Source keeps failing: "+name,
+		a.Raise(ctx, AlarmSourcePrefix+name, "Source keeps failing: "+name,
 			fmt.Sprintf("Fetch failed %d times in a row: %s", st.Failures, st.LastError), alarmRepeat)
 	}
 }
@@ -301,16 +410,20 @@ func (a *App) Status(ctx context.Context) (string, error) {
 	ok, failing := 0, 0
 	var sourceLines []string
 	for _, src := range a.Sources {
-		var st sourceStatus
-		if raw := get(kvSourceStatus + src.Name); raw != "" {
-			if err := json.Unmarshal([]byte(raw), &st); err != nil {
-				st = sourceStatus{}
+		st := a.sourceStatus(ctx, src.Name)
+		n := len(sourceLines)
+		add := func(name string, st sourceStatus) {
+			if st.Failures > 0 {
+				sourceLines = append(sourceLines, fmt.Sprintf("  %s: %d failures in a row, last error %s: %s",
+					name, st.Failures, formatWhen(st.LastErrorAt, now, loc), st.LastError))
 			}
 		}
-		if st.Failures > 0 {
+		add(src.Name, st)
+		for _, feed := range slices.Sorted(maps.Keys(st.Feeds)) {
+			add(src.Name+"/"+feed, st.Feeds[feed])
+		}
+		if len(sourceLines) > n {
 			failing++
-			sourceLines = append(sourceLines, fmt.Sprintf("  %s: %d failures in a row, last error %s: %s",
-				src.Name, st.Failures, formatWhen(st.LastErrorAt, now, loc), st.LastError))
 		} else {
 			ok++
 		}

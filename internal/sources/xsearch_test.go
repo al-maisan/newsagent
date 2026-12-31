@@ -373,3 +373,24 @@ func TestXSearchFetchDeadline(t *testing.T) {
 		t.Fatalf("counters not saved: %v", kv.memKV)
 	}
 }
+
+func TestXSearchFeedOutcomes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("query"), "account_0000000") {
+			http.Error(w, `{"message":"busy"}`, 503)
+			return
+		}
+		fmt.Fprint(w, `{"tweets":[],"next_cursor":null}`)
+	}))
+	defer srv.Close()
+	var accounts []string
+	for i := range 40 {
+		accounts = append(accounts, fmt.Sprintf("account_%07d", i))
+	}
+	var got map[string]error
+	x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: accounts, MinInterval: time.Minute, MaxPerDay: 100,
+		Feeds: func(_ context.Context, o map[string]error) { got = o }}
+	if _, _, err := x.Fetch(context.Background(), memKV{}, time.Now()); err != nil || len(got) != len(x.queries()) || got["search 1"] == nil || got["search 2"] != nil {
+		t.Fatalf("err %v, outcomes %v", err, got)
+	}
+}
