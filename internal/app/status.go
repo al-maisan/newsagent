@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/al-maisan/newsagent/internal/llm"
 	newssources "github.com/al-maisan/newsagent/internal/sources"
 )
 
@@ -20,9 +21,11 @@ const (
 	kvLastError       = "status:last_error"
 	kvPollFailing     = "status:poll_failing_since"
 	kvDigestFailing   = "status:digest_failing_since"
+	kvModelFailing    = "status:model_failing_since"
 	kvSourceStatus    = "status:source:"
 	AlarmPoll         = "poll_stale"
 	AlarmDigest       = "digest_stale"
+	AlarmModel        = "model_failing"
 	AlarmSourcePrefix = "source:"
 	alarmRepeat       = 6 * time.Hour
 	statusTimeout     = 30 * time.Second
@@ -58,9 +61,14 @@ func (a *App) finishRun(ctx context.Context, run string, err error) {
 		}
 		return
 	}
-	if err == nil {
+	if run == "poll" && modelBusy(err) {
+		a.recordError(wctx, run, now, err)
+		a.markRunSuccess(wctx, kvLastPoll, kvPollFailing, AlarmPoll, now)
+		a.checkModel(wctx, now, err)
+	} else if err == nil {
 		switch run {
 		case "poll":
+			a.modelWorks(wctx)
 			a.markRunSuccess(wctx, kvLastPoll, kvPollFailing, AlarmPoll, now)
 		case "digest":
 			a.markRunSuccess(wctx, kvLastDigest, kvDigestFailing, AlarmDigest, now)
@@ -79,6 +87,56 @@ func (a *App) finishRun(ctx context.Context, run string, err error) {
 		}
 	}
 	a.checkStale(wctx, now)
+}
+
+// modelBusy reports whether err consists only of temporary model failures
+// (usage limit, overload, timeout, CLI crash).
+func modelBusy(err error) bool {
+	switch e := err.(type) {
+	case *llm.TransientError:
+		return true
+	case interface{ Unwrap() []error }:
+		for _, err := range e.Unwrap() {
+			if !modelBusy(err) {
+				return false
+			}
+		}
+		return len(e.Unwrap()) > 0
+	case interface{ Unwrap() error }:
+		return modelBusy(e.Unwrap())
+	}
+	return false
+}
+
+// checkModel alarms when polls could not use the model for PollAfter. The
+// usage limit has its own alarm.
+func (a *App) checkModel(ctx context.Context, now time.Time, err error) {
+	if a.PollAfter <= 0 || llm.IsUsageLimit(err) {
+		return
+	}
+	a.setFailingSince(ctx, kvModelFailing, now)
+	v, gerr := a.Store.Get(ctx, kvModelFailing)
+	if gerr != nil {
+		slog.Warn("status: read model failing since", "err", gerr)
+		return
+	}
+	since := time.Unix(parseUnix(v), 0)
+	if v == "" || now.Sub(since) < a.PollAfter {
+		return
+	}
+	a.Raise(ctx, AlarmModel, "Claude keeps failing",
+		fmt.Sprintf("No scoring for %s; new items are kept and retried. Last error: %s", now.Sub(since).Round(time.Minute), clip(err.Error(), 300)), alarmRepeat)
+}
+
+// modelWorks ends an episode of checkModel.
+func (a *App) modelWorks(ctx context.Context) {
+	if v, err := a.Store.Get(ctx, kvModelFailing); err != nil || v == "" {
+		return
+	}
+	if err := a.Store.Set(ctx, kvModelFailing, ""); err != nil {
+		slog.Warn("status: clear model failing since", "err", err)
+	}
+	a.Clear(ctx, AlarmModel)
 }
 
 func (a *App) heartbeat(ctx context.Context) {

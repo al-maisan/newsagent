@@ -144,10 +144,19 @@ const digestCandidates = 400
 // time, so small hourly updates can use what earlier digests left.
 const quotaWindow = 24 * time.Hour
 
-// Poll fetches all sources, scores new items and sends urgent pings.
+// Poll fetches all sources, scores new items and sends urgent pings. If only
+// the model was not available (see modelBusy), the poll still succeeds: the
+// new items are stored and wait. The usage-limit and AlarmModel alarms and
+// newsagent status report it.
 func (a *App) Poll(ctx context.Context) (err error) {
 	now := a.Now()
-	defer func() { a.finishRun(ctx, "poll", err) }()
+	defer func() {
+		a.finishRun(ctx, "poll", err)
+		if modelBusy(err) {
+			slog.Warn("poll done, but the model is not available, items wait", "err", err)
+			err = nil
+		}
+	}()
 	var errs []error
 	failed := 0
 	for _, src := range a.Sources {
@@ -894,6 +903,7 @@ func (a *App) usageLimitAlarm(ctx context.Context, err error) {
 	switch {
 	case err == nil:
 		a.Clear(ctx, AlarmClaudeLimit)
+		a.modelWorks(ctx)
 	case llm.IsUsageLimit(err):
 		a.Raise(ctx, AlarmClaudeLimit, "Claude usage limit hit",
 			strings.TrimPrefix(err.Error(), "claude cli: ")+"\nScoring and digests pause until it resets; new items are kept and retried.", limitRepeat)
