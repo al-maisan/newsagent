@@ -130,7 +130,7 @@ A ⚠️ Telegram message when something stops newsagent:
 - a daily read cap reached (`x.max_posts_per_day` or `xsearch.max_posts_per_day`);
 - no poll succeeded for `alarms.poll_after` (default `1h`) or no daily digest succeeded for `alarms.digest_after` (default `26h`); hourly updates keep their own timestamp and don't hide a broken daily digest;
 - Claude calls failing for `alarms.poll_after` for other reasons than the usage limit;
-- a source's fetch failed `alarms.source_failures` times in a row (default `3`).
+- a source's fetch failed `alarms.source_failures` times in a row (default `3`). The parts of X are counted one by one too, so one that keeps failing next to working ones is noticed: `x/accounts`, `x/mentions`, `x/home`, and `xsearch/search 1`, `search 2`, … (one search covers up to about 30 accounts).
 
 While a problem lasts the alarm is repeated every 6 hours (the daily cap once per day). It ends when things work again. Set an alarm's duration or count to `0` to turn it off.
 
