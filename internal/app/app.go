@@ -84,6 +84,8 @@ type App struct {
 	// MaxPingAge: items published (undated: fetched) longer ago never ping;
 	// they can still reach the digest (0: no limit).
 	MaxPingAge time.Duration
+	// Quiet, if set, reports whether pings sent at that time make no sound.
+	Quiet func(time.Time) bool
 	// RescoreHN and RescoreX are the HN points and X likes at which an item
 	// that scored below DigestScore is scored once more (see
 	// store.RescoreRising; 0: off).
@@ -145,10 +147,19 @@ const digestCandidates = 400
 // time, so small hourly updates can use what earlier digests left.
 const quotaWindow = 24 * time.Hour
 
-// Poll fetches all sources, scores new items and sends urgent pings.
+// Poll fetches all sources, scores new items and sends urgent pings. If only
+// the model was not available (see modelBusy), the poll still succeeds: the
+// new items are stored and wait. The usage-limit and AlarmModel alarms and
+// newsagent status report it.
 func (a *App) Poll(ctx context.Context) (err error) {
 	now := a.Now()
-	defer func() { a.finishRun(ctx, "poll", err) }()
+	defer func() {
+		a.finishRun(ctx, "poll", err)
+		if modelBusy(err) {
+			slog.Warn("poll done, but the model is not available, items wait", "err", err)
+			err = nil
+		}
+	}()
 	var errs []error
 	failed := 0
 	for _, src := range a.Sources {
@@ -510,7 +521,11 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 			continue
 		}
 		q.pings--
-		_, err = a.sendItems(ctx, a.renderUrgent(it), store.Sent{Items: []int64{it.ID}})
+		sctx, silent := ctx, a.Quiet != nil && a.Quiet(a.Now())
+		if silent {
+			sctx = telegram.Silent(ctx)
+		}
+		_, err = a.sendItems(sctx, a.renderUrgent(it), store.Sent{Items: []int64{it.ID}})
 		rejected := telegram.IsRejected(err)
 		if err != nil && !rejected {
 			return true, errors.Join(append(errs, fmt.Errorf("send urgent: %w", err))...)
@@ -519,7 +534,7 @@ func (a *App) sendUrgent(ctx context.Context, now time.Time, q *urgentQuota) (bo
 			slog.Error("urgent rejected, skipped", "id", it.ID, "source", it.Source, "err", err)
 			errs = append(errs, fmt.Errorf("urgent %d rejected: %w", it.ID, err))
 		} else {
-			slog.Info("urgent sent", "id", it.ID, "source", it.Source, "score", it.Score)
+			slog.Info("urgent sent", "id", it.ID, "source", it.Source, "score", it.Score, "silent", silent)
 		}
 		if err := a.markUrgent(ctx, it.ID, now, rejected); err != nil {
 			return true, errors.Join(append(errs, fmt.Errorf("mark urgent: %w", err))...)
@@ -926,6 +941,7 @@ func (a *App) usageLimitAlarm(ctx context.Context, err error) {
 	switch {
 	case err == nil:
 		a.Clear(ctx, AlarmClaudeLimit)
+		a.modelWorks(ctx)
 	case llm.IsUsageLimit(err):
 		a.Raise(ctx, AlarmClaudeLimit, "Claude usage limit hit",
 			strings.TrimPrefix(err.Error(), "claude cli: ")+"\nScoring and digests pause until it resets; new items are kept and retried.", limitRepeat)
@@ -1081,7 +1097,7 @@ func (a *App) links(it store.Item) string {
 func esc(s string) string { return html.EscapeString(s) }
 
 // plain escapes fetched or model-written text (titles, summaries, digest
-// entries) and defangs URLs in it, so Telegram doesn't turn them into links.
+// entries) and defangs URLs and @names in it, so Telegram doesn't turn them into links.
 func plain(s string) string { return esc(defang(s)) }
 
 // dots are the full stops Telegram may treat as dots in names.
@@ -1098,7 +1114,12 @@ var (
 	zwDot = regexp.MustCompile(`[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*([` + dots + `])[\x{00AD}\x{200B}-\x{200D}\x{2060}\x{FEFF}]*`)
 )
 
-// defang breaks URLs and names Telegram would link: "://" and the dots of the
+// tag matches @name, #tag, $TAG and a /command at the start of a word, split
+// after the sign.
+var tag = regexp.MustCompile(`((?:^|[^\p{L}\p{N}_])(?:@|#[\p{N}_]*|\$)|(?:^|\s)/)([\p{L}_])`)
+
+// defang breaks URLs and names Telegram would link: @name, #tag, $TAG and
+// /command with an invisible zero-width space after the sign, "://" and the dots of the
 // host after it always ("https://x.example" -> "https[:]//x[.]example"), other
 // dotted names if linkable. "Node.js", "e.g." or "v1.2" stay as they are.
 func defang(s string) string {
@@ -1106,12 +1127,13 @@ func defang(s string) string {
 	s = schemeHost.ReplaceAllStringFunc(s, func(h string) string {
 		return "[:]//" + dot.ReplaceAllString(h[3:], "[.]")
 	})
-	return hostLike.ReplaceAllStringFunc(s, func(h string) string {
+	s = hostLike.ReplaceAllStringFunc(s, func(h string) string {
 		if !linkable(h) {
 			return h
 		}
 		return dot.ReplaceAllString(h, "[.]")
 	})
+	return tag.ReplaceAllString(s, "${1}\u200b${2}")
 }
 
 // linkable reports whether h is an IPv4 address or may end in an ICANN

@@ -293,7 +293,7 @@ func TestCallMaxWait(t *testing.T) {
 	}
 	c := &Claude{Path: bin, HomeDir: dir, Model: "m", ScoreEffort: "low", Timeout: time.Hour}
 	var out struct{}
-	err := c.call(context.Background(), "s", nil, checkSchema, "low", 200*time.Millisecond, &out)
+	err := c.call(context.Background(), "m", "s", nil, checkSchema, "low", 200*time.Millisecond, &out)
 	if err == nil || !IsTransient(err) || !strings.Contains(err.Error(), "no answer within 200ms") {
 		t.Fatalf("want the shorter timeout, got %v", err)
 	}
@@ -456,5 +456,43 @@ func TestScorePassesReaderFeedback(t *testing.T) {
 	}
 	if !strings.Contains(read(t, filepath.Join(dir, "args")), `"reader_feedback" lists titles`) {
 		t.Fatal("prompt lacks the reader_feedback paragraph")
+	}
+}
+
+func TestScoreText(t *testing.T) {
+	long := strings.Repeat("word ", 100)
+	for name, tc := range map[string]struct{ source, title, text, want string }{
+		"short post":     {"x", "@a: hi there", "hi there (likes 3, reposts 1, replies 2)", "(likes 3, reposts 1, replies 2)"},
+		"quote":          {"x", "@a: Yup.", "Yup. [quoting @b: big news] (likes 3)", "[quoting @b: big news] (likes 3)"},
+		"repost":         {"x", "@a reposted @b: news", "news (likes 3)", "(likes 3)"},
+		"long post":      {"x", "@a: " + long[:200] + "…", long + "(likes 3)", "…" + long[200:] + "(likes 3)"},
+		"ends in dots":   {"x", "@a: wait…", "wait… (likes 3)", "(likes 3)"},
+		"unknown author": {"x", "hi there", "hi there (likes 3)", "(likes 3)"},
+		"colon in post":  {"x", "@a: news: more", "news: more (likes 3)", "(likes 3)"},
+		"other text":     {"x", "@a: hi", "something else", "something else"},
+		"web item":       {"hn", "Title", "Title and text", "Title and text"},
+	} {
+		if got := scoreText(store.Item{Source: tc.source, Title: tc.title, Text: tc.text}); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestScoreModelOnlyForScoring(t *testing.T) {
+	for scoreModel, want := range map[string]string{"": "big", "small": "small"} {
+		c, dir := fakeCLI(t, `{"subtype":"success","structured_output":{"items":[]}}`, 0)
+		c.Model, c.ScoreModel = "big", scoreModel
+		model := func() string {
+			_, after, _ := strings.Cut(read(t, filepath.Join(dir, "args")), "--model\n")
+			m, _, _ := strings.Cut(after, "\n")
+			return m
+		}
+		if _, err := c.Score(context.Background(), []store.Item{{ID: 1}}, nil); err != nil || model() != want {
+			t.Errorf("score_model %q: scored with %q, %v", scoreModel, model(), err)
+		}
+		c.CheckUrgent(context.Background(), store.Item{ID: 1}) // fails: no check output
+		if model() != "big" {
+			t.Errorf("score_model %q: checked with %q", scoreModel, model())
+		}
 	}
 }

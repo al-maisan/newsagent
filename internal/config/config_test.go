@@ -340,3 +340,37 @@ func TestNearMissesNeedFeedback(t *testing.T) {
 		}
 	}
 }
+
+func TestQuietHours(t *testing.T) {
+	at := func(s string) time.Time {
+		c, err := time.Parse("15:04:05", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	night, noon := QuietHours{"23:00", "07:30"}, QuietHours{"12:00", "13:00"}
+	for _, tc := range []struct {
+		q    QuietHours
+		at   string
+		want bool
+	}{
+		{night, "22:59:59", false}, {night, "23:00:00", true}, {night, "00:00:00", true}, {night, "07:29:59", true}, {night, "07:30:00", false},
+		{noon, "11:59:59", false}, {noon, "12:00:00", true}, {noon, "12:59:59", true}, {noon, "13:00:00", false}, {noon, "00:00:00", false},
+		{QuietHours{}, "00:00:00", false},
+	} {
+		if got := tc.q.Contains(at(tc.at)); got != tc.want {
+			t.Errorf("%+v at %s: %v", tc.q, tc.at, got)
+		}
+	}
+	for q, want := range map[string]bool{
+		`{"from":"23:00","to":"07:00"}`: true, `{}`: true,
+		`{"from":"23:00"}`: false, `{"to":"07:00"}`: false, `{"from":"24:00","to":"07:00"}`: false,
+		`{"from":"7 pm","to":"07:00"}`: false, `{"from":"07:00","to":"07:00"}`: false,
+	} {
+		_, err := Load(write(t, `{"thresholds":{"quiet_hours":`+q+`},"llm":{"interests":"x"},"telegram":{"chat_id":"1"}}`), env(baseEnv))
+		if (err == nil) != want {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
