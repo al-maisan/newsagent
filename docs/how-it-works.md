@@ -142,7 +142,7 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 - items without a model score: filtered (`filter.drop`), merged with the same story from another source, given up (scoring failed too often or the item got too old), still waiting;
 - items shown in digests, pings, your votes, and when the newest item was published.
 
-Below that, each account of `x.accounts` and `xsearch.accounts` with its posts and the time of the newest, accounts without any post first. A post seen by both a search and your mentions counts once. It sends nothing and changes no items.
+Below that, each account of `x.accounts` and `xsearch.accounts` with its posts and the time of the newest, accounts without any post first. A repost counts only for the first account that shared it, so accounts that mostly repost can look silent. It sends nothing and changes no items.
 
 **Run status.** Each poll, daily digest, hourly digest and feedback run records its last success, last error and source failures in the database. `newsagent status` shows those, the pending scoring/ping/digest backlog, and today's X and SocialData read counts. If `alarms.heartbeat_url` is set, newsagent sends a GET request there after every successful poll or digest, for an external host-down monitor. The URL is fetched through the same network checks as feeds (public addresses only). `newsagent watchdog` runs every 15 minutes to check the stale-run alarms, so a stopped poll or daily digest timer is detected even when no poll or digest runs; it sends no heartbeat.
 
