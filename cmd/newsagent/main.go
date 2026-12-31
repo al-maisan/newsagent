@@ -256,6 +256,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			Mentions:       cfg.X.Mentions,
 			Accounts:       cfg.X.Accounts,
 			Alarms:         a,
+			Feeds:          noteFeeds(a, "x"),
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "x", Fetch: withProgress(st, x.Fetch)})
 	}
@@ -274,6 +275,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			MinInterval:    time.Duration(cfg.XSearch.MinInterval),
 			MaxPerDay:      cfg.XSearch.MaxPerDay,
 			Alarms:         a,
+			Feeds:          noteFeeds(a, "xsearch"),
 		}
 		a.Sources = append(a.Sources, app.Source{Name: "xsearch", Fetch: withProgress(st, xs.Fetch)})
 	}
@@ -350,6 +352,10 @@ func heartbeat(ctx context.Context, client *http.Client, rawURL string) error {
 		return fmt.Errorf("heartbeat: URL answered %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func noteFeeds(a *app.App, source string) sources.Feeds {
+	return func(ctx context.Context, outcomes map[string]error) { a.NoteFeeds(ctx, source, outcomes) }
 }
 
 type fetchFunc = func(context.Context) ([]store.Item, func(context.Context) error, error)
