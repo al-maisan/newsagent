@@ -53,7 +53,8 @@
     "exclude_replies": true,
     "include_reposts": true,
     "min_interval": "15m",
-    "max_posts_per_day": 2000
+    "max_posts_per_day": 2000,
+    "max_articles_per_day": 50
   },
   "llm": {
     "claude_path": "claude",

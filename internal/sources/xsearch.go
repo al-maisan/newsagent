@@ -43,8 +43,13 @@ type XSearch struct {
 	IncludeReposts bool // plain reposts (native retweets) of the accounts
 	MinInterval    time.Duration
 	MaxPerDay      int    // safety cap on posts read per UTC day
+	MaxArticles    int    // cap on X Articles read per UTC day, $0.002 each (0: none)
 	Alarms         Alarms // optional
 	Feeds          Feeds  // optional: "search 1", "search 2", …
+
+	// StoredText returns the text of the stored post with this id, if any.
+	// Optional; without it, articles of known posts are read again.
+	StoredText func(ctx context.Context, id string) (text string, ok bool, err error)
 
 	fetchTimeout time.Duration // 0: xsFetchTimeout
 }
@@ -143,13 +148,14 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	httpCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	outcomes := map[string]error{}
+	posts := map[string]xsPost{} // by id: those that are only a link
 	for i, q := range x.queries() {
 		name := searchName(i)
 		if b.left() <= 0 {
 			outcomes[name] = ErrSkipped
 			continue
 		}
-		got, newest, err := x.search(ctx, httpCtx, kv, b, q, now)
+		got, newest, err := x.search(ctx, httpCtx, kv, b, q, now, posts)
 		outcomes[name] = err
 		items = append(items, got...)
 		if newest != "" {
@@ -171,6 +177,14 @@ func (x *XSearch) Fetch(ctx context.Context, kv KV, now time.Time) ([]store.Item
 	}
 	if b.left() <= 0 { // used up by this poll: alarm now, the next poll may be on the next day
 		x.raiseDailyCap(ctx, b)
+	}
+	if !credits && authStatus == 0 {
+		var he *HTTPError
+		if err := x.readArticles(ctx, kv, now, items, posts); errors.As(err, &he) {
+			if credits = he.Status == http.StatusPaymentRequired; !credits {
+				authStatus = he.Status
+			}
+		}
 	}
 	// Decided once per poll, so one failing query next to working ones
 	// can't raise and clear the same alarm on every poll.
@@ -247,8 +261,9 @@ func (x *XSearch) queries() []xsQuery {
 // search runs one query, following pages up to xsMaxPages, and returns the
 // posts with the query's new since id ("" if unchanged). The since id moves
 // forward only when every page was read; after an error the next poll asks
-// again (the store dedupes what was already returned).
-func (x *XSearch) search(ctx, httpCtx context.Context, kv KV, b *budget, q xsQuery, now time.Time) ([]store.Item, string, error) {
+// again (the store dedupes what was already returned). Posts that are only a
+// link are added to posts.
+func (x *XSearch) search(ctx, httpCtx context.Context, kv KV, b *budget, q xsQuery, now time.Time, posts map[string]xsPost) ([]store.Item, string, error) {
 	since, err := kv.Get(ctx, kvXSSince+q.key)
 	if err != nil {
 		return nil, "", err
@@ -288,9 +303,12 @@ func (x *XSearch) search(ctx, httpCtx context.Context, kv KV, b *budget, q xsQue
 			if newerID(t.ID, newest) {
 				newest = t.ID
 			}
-			it := xsItem(t.xsPost, nil)
+			it, post := xsItem(t.xsPost, nil), t.xsPost
 			if o := t.Original; o != nil && o.ID != "" && o.Author.UserName != "" {
-				it = xsItem(t.xsPost, o)
+				it, post = xsItem(t.xsPost, o), *o
+			}
+			if linkOnly.MatchString(plain(post.Text)) {
+				posts[post.ID] = post
 			}
 			if digest[strings.ToLower(t.Author.UserName)] {
 				it.Priority = store.PriorityDigest

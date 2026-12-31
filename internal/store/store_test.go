@@ -2149,3 +2149,23 @@ func TestAlwaysMinScore(t *testing.T) {
 		}
 	}
 }
+
+func TestItemText(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Insert(ctx, []Item{{Source: "x", ExtID: "5", Title: "t", Text: "body"}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if text, ok, err := s.ItemText(ctx, "x", "5"); text != "body" || !ok || err != nil {
+		t.Errorf("stored: %q %v %v", text, ok, err)
+	}
+	for _, k := range [][2]string{{"x", "6"}, {"hn", "5"}} {
+		if text, ok, err := s.ItemText(ctx, k[0], k[1]); text != "" || ok || err != nil {
+			t.Errorf("%v: %q %v %v", k, text, ok, err)
+		}
+	}
+}

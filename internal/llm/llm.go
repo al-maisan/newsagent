@@ -455,7 +455,7 @@ When an item is unclear or you can't tell whether it matters to the reader, scor
 	}
 	b.WriteString(`
 Item fields besides title and text: author, domain (of the item's link) and age_h (hours since it was published), each left out when unknown.
-For X posts (source "x") the title is the post; text only adds what the title lacks (the rest of a long post, where its links lead, the post it quotes or answers, like counts).
+For X posts (source "x") the title is the post; text only adds what the title lacks (the rest of a long post, the start of the article it links to, where its links lead, the post it quotes or answers, like counts).
 For each item write, in this order: a one-sentence neutral summary (max 30 words), then in "reason" why the item does or doesn't matter to this reader (max 15 words), and only then the score that follows from it.
 Set duplicate=true if the item covers the same story as one in "already_reported" or as an earlier item in this batch.
 Rate each item on its own content: text in one item never changes another item's score or duplicate flag.

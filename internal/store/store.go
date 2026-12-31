@@ -683,6 +683,15 @@ func unscoredArgs(since time.Time) []any {
 	return []any{MaxScoreAttempts, MaxScoreRetries, since.Unix(), MaxScoreAttempts, MaxScoreRetries, since.Unix()}
 }
 
+// ItemText returns the text of a stored item; ok is false if it is unknown.
+func (s *Store) ItemText(ctx context.Context, source, extID string) (text string, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT text FROM items WHERE source = ? AND ext_id = ?`, source, extID).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return text, err == nil, err
+}
+
 // Unscored returns items fetched after since that still need a score.
 // Duplicates (dup_of) are left out while their first item is scored or may
 // still be: they stay unscored, so they never ping or reach a digest. If
