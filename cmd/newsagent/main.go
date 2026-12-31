@@ -40,6 +40,8 @@ const (
 	scoreMargin = time.Minute
 	checkMargin = 90 * time.Second
 	checkBudget = llm.CheckTimeout + checkMargin
+	// digestMargin is left after a digest's model call for sending its parts.
+	digestMargin = 2 * time.Minute
 )
 
 // feedbackTimeout bounds one feedback run. It runs every minute, so it ends
@@ -190,6 +192,8 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		MaxUrgentPoll:    cfg.Thresholds.MaxUrgentPoll,
 		ScoreBudget:      llm.DefaultTimeout + scoreMargin + checkBudget,
 		CheckBudget:      checkBudget,
+		DigestBudget:     llm.DefaultTimeout + digestMargin,
+		DigestRetryWait:  30 * time.Second,
 		ScoreBatch:       cfg.LLM.ScoreBatch,
 		Drop:             drop,
 		DailyRecap:       !cfg.Digest.EachItemOnce,
