@@ -258,6 +258,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		XMaxPerDay:       cfg.X.MaxPerDay,
 		XSearchMaxPerDay: cfg.XSearch.MaxPerDay,
 	}
+	claude.OnCall = a.RecordCall
 	if q := cfg.Thresholds.QuietHours; q != (config.QuietHours{}) {
 		a.Quiet = func(t time.Time) bool { return q.Contains(t.In(loc)) }
 	}

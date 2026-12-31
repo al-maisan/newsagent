@@ -147,7 +147,23 @@ CREATE TABLE IF NOT EXISTS feedback (
 	duplicate    INTEGER,
 	steering     INTEGER,
 	near_miss_at INTEGER
-);`
+);
+CREATE TABLE IF NOT EXISTS runs (
+	id            INTEGER PRIMARY KEY,
+	kind          TEXT    NOT NULL,
+	started_at    INTEGER NOT NULL,
+	duration_ms   INTEGER NOT NULL,
+	result        TEXT    NOT NULL,
+	new_items     INTEGER NOT NULL,
+	scored        INTEGER NOT NULL,
+	waiting       INTEGER NOT NULL,
+	held          INTEGER NOT NULL,
+	calls         INTEGER NOT NULL,
+	input_tokens  INTEGER NOT NULL,
+	output_tokens INTEGER NOT NULL,
+	cost_usd      REAL    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS runs_started ON runs (started_at);`
 
 // voteItem are the item's columns a vote keeps, as they were when the reader
 // voted, so it can be replayed after the item was pruned. Except for title
@@ -1164,6 +1180,76 @@ func (s *Store) XPosts(ctx context.Context, since time.Time) (map[string]Account
 		}
 		st.Newest = time.Unix(newest, 0)
 		out[author] = st
+	}
+	return out, rows.Err()
+}
+
+// Run is the record of one poll or digest. It holds numbers only: no item
+// text and no error text.
+type Run struct {
+	Kind     string // "poll", "digest" (daily) or "hourly"
+	Start    time.Time
+	Duration time.Duration
+	Result   string // RunOK, RunBusy or RunFailed
+	New      int    // items stored for the first time
+	Scored   int
+	Waiting  int // unscored items left at the end; set by SaveRun
+	Held     int // world items the digest's BRICS quota held back
+	// Claude calls that returned a result, and what the CLI reported for them.
+	Calls, InputTokens, OutputTokens int
+	CostUSD                          float64
+}
+
+// Results of a Run.
+const (
+	RunOK     = "ok"
+	RunBusy   = "busy" // the model was not available for a while
+	RunFailed = "failed"
+)
+
+// RunRetention is how long run records are kept.
+const RunRetention = 90 * 24 * time.Hour
+
+// SaveRun stores r with the number of items still waiting for a score, and
+// deletes records older than RunRetention. waitSince is the start of the
+// scoring window (see Unscored).
+func (s *Store) SaveRun(ctx context.Context, r Run, waitSince time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	args := append([]any{r.Kind, r.Start.Unix(), r.Duration.Milliseconds(), r.Result, r.New, r.Scored, r.Held,
+		r.Calls, r.InputTokens, r.OutputTokens, r.CostUSD}, unscoredArgs(waitSince)...)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO runs (kind, started_at, duration_ms, result, new_items, scored, held,
+		calls, input_tokens, output_tokens, cost_usd, waiting)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COUNT(*) FROM items WHERE `+unscored+`))`, args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM runs WHERE started_at < ?`, r.Start.Add(-RunRetention).Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Runs returns the records of runs started after since, oldest first.
+func (s *Store) Runs(ctx context.Context, since time.Time) ([]Run, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, started_at, duration_ms, result, new_items, scored, waiting, held,
+		calls, input_tokens, output_tokens, cost_usd FROM runs WHERE started_at > ? ORDER BY started_at, id`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		var r Run
+		var start, ms int64
+		if err := rows.Scan(&r.Kind, &start, &ms, &r.Result, &r.New, &r.Scored, &r.Waiting, &r.Held,
+			&r.Calls, &r.InputTokens, &r.OutputTokens, &r.CostUSD); err != nil {
+			return nil, err
+		}
+		r.Start, r.Duration = time.Unix(start, 0), time.Duration(ms)*time.Millisecond
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

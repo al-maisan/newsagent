@@ -2070,3 +2070,22 @@ func TestApplyVotesLinesOnly(t *testing.T) {
 		t.Fatalf("liked %q, disliked %q, %v", liked, disliked, err)
 	}
 }
+
+func TestSaveRunDeletesOldOnes(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Unix(1_800_000_000, 0)
+	for _, start := range []time.Time{now.Add(-RunRetention - time.Second), now.Add(-RunRetention), now} {
+		if err := s.SaveRun(ctx, Run{Kind: "poll", Start: start, Duration: 1500 * time.Millisecond, Result: RunOK}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := s.Runs(ctx, time.Unix(0, 0))
+	if err != nil || len(runs) != 2 || !runs[0].Start.Equal(now.Add(-RunRetention)) || runs[1].Duration != 1500*time.Millisecond {
+		t.Fatalf("%+v %v", runs, err)
+	}
+}

@@ -74,6 +74,7 @@ type App struct {
 	// Drop matches items to leave out of scoring (see DropPattern); nil:
 	// none. Mentions and digest items are never dropped.
 	Drop  *regexp.Regexp
+	run   store.Run                     // the record of the current poll or digest (see saveRun)
 	until func(time.Time) time.Duration // time left until a deadline; nil: time.Until (tests)
 	// DailyRecap makes daily digests repeat what hourly updates showed since
 	// the last daily; off, every item appears in one message only.
@@ -163,8 +164,10 @@ const quotaWindow = 24 * time.Hour
 // newsagent status report it.
 func (a *App) Poll(ctx context.Context) (err error) {
 	now := a.Now()
+	a.run = store.Run{Start: now}
 	defer func() {
 		a.finishRun(ctx, "poll", err)
+		a.saveRun(ctx, "poll", err)
 		if modelBusy(err) {
 			slog.Warn("poll done, but the model is not available, items wait", "err", err)
 			err = nil
@@ -224,6 +227,7 @@ func (a *App) Poll(ctx context.Context) (err error) {
 			return fmt.Errorf("store %s: %w", src.Name, err)
 		}
 		slog.Info("fetched", "source", src.Name, "items", len(items), "new", n)
+		a.run.New += n
 		if commit != nil {
 			// The items are stored: at worst the next poll reads them again.
 			if err := commit(ctx); err != nil {
@@ -364,6 +368,7 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 			return fmt.Errorf("save scores: %w", err)
 		}
 		slog.Info("scored", "items", len(items), "scored", len(scores))
+		a.run.Scored += len(scores)
 		scored := make(map[int64]bool, len(scores))
 		for _, sc := range scores {
 			scored[sc.ID] = true
@@ -672,7 +677,11 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	if kind == store.Hourly {
 		run = "hourly"
 	}
-	defer func() { a.finishRun(ctx, run, err) }()
+	a.run = store.Run{Start: now}
+	defer func() {
+		a.finishRun(ctx, run, err)
+		a.saveRun(ctx, run, err)
+	}()
 	recap := kind == store.Daily && a.DailyRecap
 	limit := digestMaxItems
 	if a.quota() {
@@ -697,6 +706,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 		}
 	}
 	items, held := a.bricsQuota(items, digestMaxItems, sentBRICS, sentWorld)
+	a.run.Held = held
 	if held > 0 {
 		slog.Info("digest: BRICS quota holds back world items, they stay pending", "held", held, "brics_share", a.BRICSShare)
 	}

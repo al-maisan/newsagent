@@ -25,7 +25,7 @@ newsagent [-config path] [-days n] poll|digest|hourly|feedback|backup|eval|watch
 | `backup` | write a copy of the database to `backup_dir` | `newsagent-backup.timer` (optional), daily at 03:30 |
 | `watchdog` | alarm if polls or digests have stopped, e.g. because a timer is off | `newsagent-watchdog.timer`, every 15 minutes |
 | `status` | print the last successful runs, the backlog, today's X and SocialData reads, failing sources and the last error | you |
-| `stats` | print what each source and X account brought (see [What a source brings](#what-a-source-brings)) | you |
+| `stats` | print what each source and X account brought, and each day's runs and Claude usage (see [What a source brings](#what-a-source-brings)) | you |
 | `eval` | score stored items again to compare models or settings; sends nothing (see [Eval](how-it-works.md#eval)) | you |
 | `check` | check the config and the secrets, print `config OK` or the errors (no database, no network) | you |
 
@@ -71,6 +71,13 @@ It prints one line per source, for the items fetched in that time:
 - items shown in digests, pings, your votes, and when the newest item was published.
 
 Below that, each account of `x.accounts` and `xsearch.accounts` with its posts and the time of the newest, accounts without any post first. A repost counts only for the first account that shared it, so accounts that mostly repost can look silent. It sends nothing and changes no items.
+
+Between the two, one line per day sums up its polls and digests:
+- how many ran, how many found Claude busy or failed, and how long the longest took;
+- new and scored items, the most items waiting for a score, and the most world items held back by the BRICS quota;
+- Claude's calls, tokens and cost estimate. The estimate is the CLI's price at API rates, not what your plan costs. Calls that ended without a result are not in it.
+
+These records hold numbers only and are deleted after 90 days.
 
 ## Schedule
 
