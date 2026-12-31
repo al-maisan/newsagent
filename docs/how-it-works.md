@@ -72,6 +72,8 @@ Items scoring 9 or higher are sent right away, at most 3 per poll, with repeats 
 - Each check gets at most 90 seconds, and a check starts only while 3 minutes are left in the run. A timeout or crash ends the run's checks; unchecked items wait for the next poll.
 - Vetoed items don't count against the 3 pings per poll, but at most 6 items are checked per poll.
 
+**Quiet hours.** With `thresholds.quiet_hours` set, pings in that time still arrive at once, but without a sound.
+
 **Never pinged** (they can still reach the digest):
 - items from sources in `thresholds.never_ping`;
 - old news: items published more than 12 hours ago (`thresholds.max_ping_age`). X reposts count from when the original was posted, items without a publish date from when they were fetched.
@@ -154,7 +156,7 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 ## Reliability
 
 - **Config:** `newsagent-apply-config` validates a candidate with `newsagent check` and the live secrets before atomically replacing `/etc/newsagent/config.json` (keeping a timestamped backup), so an invalid edit does not stop the services.
-- **Database:** `newsagent` runs `PRAGMA quick_check` on open and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
+- **Database:** `newsagent` runs `PRAGMA quick_check` before each poll and a full `PRAGMA integrity_check` before migrations and backups, and saves a `newsagent.db.pre-migrate-<timestamp>-<random>` snapshot (mode 0600) before applying schema migrations. Concurrent opens serialize schema setup and migration with a lock file next to the database. `newsagent backup` writes a consistent online copy with `VACUUM INTO`, mode 0600; see [Backup and restore](setup.md#backup-and-restore).
 - **Usage limit:** items stay unscored and are retried on later polls for up to 48 hours.
 - **Other temporary failures** (CLI crash, overload, timeout) count against 24 tries (about 6 hours). Other errors count against 3 tries.
 - **One bad item:** items whose batch failed are scored after all newer ones, and in smaller batches after each failure, down to one item. So only an item that fails by itself is given up.

@@ -1,11 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -507,13 +509,64 @@ func TestIntegrityCheckRefusesCorruptDB(t *testing.T) {
 	if err := os.WriteFile(path, []byte("this is not a sqlite database, just garbage bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "integrity") {
-		t.Fatalf("corrupt db opened: %v", err)
+	if _, err := Open(path); err == nil {
+		t.Fatal("corrupt db opened")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := OpenContext(ctx, filepath.Join(t.TempDir(), "new.db")); err == nil {
 		t.Fatal("canceled context opened a database")
+	}
+}
+
+func TestQuickCheckFindsDamage(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "t.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []Item
+	for i := range 200 {
+		items = append(items, Item{Source: "a", ExtID: strconv.Itoa(i), Title: strings.Repeat("t", 200), URL: "https://e.com/" + strconv.Itoa(i)})
+	}
+	if _, err := s.Insert(ctx, items, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.QuickCheck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var page, size int64 // an index page: opening the database doesn't read it
+	if err := s.db.QueryRow(`SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_master WHERE name = 'items_canon'`).Scan(&page, &size); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0xff}, int(size)), (page-1)*size); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.QuickCheck(ctx); err == nil {
+		t.Fatal("damaged database passed the check")
+	}
+}
+
+func TestNewDatabaseTakesNoSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "new.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if snaps, _ := filepath.Glob(path + ".pre-migrate-*"); len(snaps) != 0 {
+		t.Fatalf("snapshot of an empty database: %v", snaps)
 	}
 }
 

@@ -197,9 +197,10 @@ func OpenContext(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("lock db: %w", err)
 	}
 	defer unlock()
-	if err := checkIntegrity(ctx, db, `PRAGMA quick_check`); err != nil {
+	var tables int // 0: a new database, which needs no snapshot
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master`).Scan(&tables); err != nil {
 		db.Close()
-		return nil, err
+		return nil, fmt.Errorf("read db: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()
@@ -215,9 +216,11 @@ func OpenContext(ctx context.Context, path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
-		if err := snapshotBeforeMigrate(ctx, db, path); err != nil {
-			db.Close()
-			return nil, err
+		if tables > 0 {
+			if err := snapshotBeforeMigrate(ctx, db, path); err != nil {
+				db.Close()
+				return nil, err
+			}
 		}
 		if err := migrate(ctx, db); err != nil {
 			db.Close()
@@ -254,6 +257,12 @@ func lockDB(ctx context.Context, path string) (func(), error) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+// QuickCheck runs SQLite's PRAGMA quick_check, a faster IntegrityCheck. It
+// reads the whole database, so it is not part of every open.
+func (s *Store) QuickCheck(ctx context.Context) error {
+	return checkIntegrity(ctx, s.db, `PRAGMA quick_check`)
 }
 
 // IntegrityCheck runs SQLite's full PRAGMA integrity_check.

@@ -2,8 +2,11 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -155,6 +158,27 @@ func TestPollUrgentOnce(t *testing.T) {
 	}
 	if len(*sent) != 1 || m.scoreCall != 1 {
 		t.Fatalf("re-sent or re-scored: sent=%d scoreCalls=%d", len(*sent), m.scoreCall)
+	}
+}
+
+func TestPingSilentInQuietHours(t *testing.T) {
+	for _, quiet := range []bool{false, true} {
+		m := &fakeModel{scores: map[string]int{"Huge": 10}}
+		a, _ := newApp(t, m, []store.Item{item("1", "Huge")})
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewDecoder(r.Body).Decode(&body)
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+		}))
+		defer srv.Close()
+		a.Send = (&telegram.Client{HTTP: srv.Client(), BaseURL: srv.URL, Token: "t", ChatID: "1"}).Send
+		a.Quiet = func(at time.Time) bool { return quiet && at.Equal(now) }
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if silent := body["disable_notification"] == true; body["text"] == nil || silent != quiet {
+			t.Fatalf("quiet %v: sent %v", quiet, body)
+		}
 	}
 }
 
@@ -436,7 +460,7 @@ func TestDigestKeepsFollowedAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := (*sent)[len(*sent)-1]
-	if !strings.Contains(msg, "From accounts you follow") || !strings.Contains(msg, "@esr: low") {
+	if !strings.Contains(msg, "From accounts you follow") || !strings.Contains(msg, "@\u200besr: low") {
 		t.Fatalf("followed account dropped: %q", msg)
 	}
 }
@@ -1407,6 +1431,9 @@ func TestDefang(t *testing.T) {
 		"family 👨\u200d👩\u200d👧":                          "family 👨\u200d👩\u200d👧",
 		"evil\u00ad.\u00adcom":                            "evil[.]com",
 		"main.go, file.txt":                               "main.go, file.txt",
+		"@bob: hi (@al_1), @_x":                           "@\u200bbob: hi (@\u200bal_1), @\u200b_x",
+		"#ai #2026vote $BTC\n/start now":                  "#\u200bai #2026\u200bvote $\u200bBTC\n/\u200bstart now",
+		"C# and/or 24/7, $100, #1, a@b, 5 @ 3":            "C# and/or 24/7, $100, #1, a@b, 5 @ 3",
 	} {
 		if got := defang(in); got != want {
 			t.Errorf("defang(%q) = %q, want %q", in, got, want)
@@ -1935,7 +1962,7 @@ func TestSameStoryAccountPostStillInDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := (*sent)[len(*sent)-1]
-	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@acct: big") || !strings.Contains(d, "about Big") {
+	if !strings.Contains(d, "From accounts you follow") || !strings.Contains(d, "@\u200bacct: big") || !strings.Contains(d, "about Big") {
 		t.Fatalf("account post must reach the digest: %q", d)
 	}
 }

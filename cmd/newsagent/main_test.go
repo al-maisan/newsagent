@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -265,5 +266,45 @@ func TestCheck(t *testing.T) {
 	}
 	if err := run([]string{"-config", bad, "check"}, getenv, "http://127.0.0.1:1", nil); err == nil || !strings.Contains(err.Error(), "parse config") {
 		t.Errorf("broken JSON: err=%v", err)
+	}
+}
+
+func TestPruneBackups(t *testing.T) {
+	const newest = "newsagent-backup-20261201-000000.db" // the clock went back: not the last by name
+	files := []string{
+		"newsagent-backup-20261205-033000.db", newest, "newsagent-backup-20261203-033000-17.db", "newsagent-backup-20261204-033000.db",
+		"newsagent-backup-20261101-033000.db.gz", "my-newsagent-backup-20261101-033000.db", "newsagent.db", "notes.txt",
+	}
+	for _, tc := range []struct {
+		keep int
+		gone []string
+	}{
+		{0, nil},
+		{4, nil},
+		{3, []string{"newsagent-backup-20261203-033000-17.db"}},
+		{1, []string{"newsagent-backup-20261203-033000-17.db", "newsagent-backup-20261204-033000.db", "newsagent-backup-20261205-033000.db"}},
+	} {
+		dir := t.TempDir()
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Mkdir(filepath.Join(dir, "newsagent-backup-20260101-000000.db"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := pruneBackups(dir, newest, tc.keep); err != nil {
+			t.Fatal(err)
+		}
+		var gone []string
+		for _, f := range files {
+			if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+				gone = append(gone, f)
+			}
+		}
+		slices.Sort(gone)
+		if _, err := os.Stat(filepath.Join(dir, "newsagent-backup-20260101-000000.db")); err != nil || !slices.Equal(gone, tc.gone) {
+			t.Errorf("keep %d: deleted %q, want %q (directory: %v)", tc.keep, gone, tc.gone, err)
+		}
 	}
 }
