@@ -93,6 +93,9 @@ type App struct {
 	// BRICS and world items of a digest (0 or no World sources: no quota).
 	BRICS, World map[string]bool
 	BRICSShare   int
+	// NearMisses is how many items that scored just below DigestScore a daily
+	// digest shows for voting (0: none; needs Feedback).
+	NearMisses int
 	// Feedback, if set, lets ReadFeedback read the reader's votes and adds
 	// vote buttons and line numbers to pings and digests (off by default;
 	// see Feedback).
@@ -668,7 +671,8 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	if kind == store.Hourly {
 		title = "🕐 <b>Hourly update</b>"
 	}
-	msg, ids, spans := a.renderDigest(title, sections, items, now)
+	near := a.nearMisses(ctx, kind, now)
+	msg, ids, spans := a.renderDigest(title, sections, items, near, now)
 	if len(ids) == 0 {
 		if len(repeats) > 0 {
 			slog.Info("digest: only repeats of earlier digests, nothing sent", "repeats", len(repeats))
@@ -699,15 +703,49 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 			digest = mid
 		}
 	}
+	nearIDs := make([]int64, len(near))
+	for i, it := range near {
+		nearIDs[i] = it.ID
+	}
 	if len(errs) > 0 {
-		ids = delivered(ids, spans, parts, sent)
+		ids, nearIDs = delivered(ids, spans, parts, sent), delivered(nearIDs, spans, parts, sent)
 	}
 	shown := len(ids)
 	if err := a.markDigest(ctx, kind, ids, repeats, now); err != nil {
 		return errors.Join(append(errs, fmt.Errorf("mark digest: %w", err))...)
 	}
-	slog.Info("digest sent", "items", shown, "repeats", len(repeats), "sections", len(sections))
+	if err := a.markNearMisses(ctx, nearIDs, now); err != nil {
+		errs = append(errs, fmt.Errorf("mark near misses: %w", err))
+	}
+	slog.Info("digest sent", "items", shown, "near_misses", len(nearIDs), "repeats", len(repeats), "sections", len(sections))
 	return errors.Join(errs...)
+}
+
+// nearMisses returns the items a digest shows for voting: only daily digests
+// do, with items fetched since the last one. An error only costs the votes.
+func (a *App) nearMisses(ctx context.Context, kind store.DigestKind, now time.Time) []store.Item {
+	if a.NearMisses <= 0 || a.Feedback == nil || kind != store.Daily {
+		return nil
+	}
+	since := now.Add(-digestWindow)
+	last, err := a.Store.Get(ctx, kvLastDigest)
+	if err == nil {
+		if t := time.Unix(parseUnix(last), 0); t.After(since) {
+			since = t
+		}
+		var items []store.Item
+		if items, err = a.Store.NearMisses(ctx, a.DigestScore, since, a.NearMisses); err == nil {
+			return items
+		}
+	}
+	slog.Warn("digest: near misses left out", "err", err)
+	return nil
+}
+
+func (a *App) markNearMisses(ctx context.Context, ids []int64, now time.Time) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
+	defer cancel()
+	return a.Store.MarkNearMisses(ctx, ids, now)
 }
 
 // retryDigest reports whether the digest's model call, which ended with err,
@@ -948,9 +986,10 @@ func (a *App) renderUrgent(it store.Item) string {
 }
 
 // renderDigest returns the message, the ids of the items it shows and where
-// each item line is in the message. With Feedback, each line starts with
+// each item line is in the message. The ids don't include near, the near
+// misses shown at the end. With Feedback, each line starts with
 // its number instead of the bullet.
-func (a *App) renderDigest(title string, sections []llm.Section, items []store.Item, now time.Time) (string, []int64, []span) {
+func (a *App) renderDigest(title string, sections []llm.Section, items, near []store.Item, now time.Time) (string, []int64, []span) {
 	byID := make(map[int64]store.Item, len(items))
 	for _, it := range items {
 		byID[it.ID] = it
@@ -1018,6 +1057,11 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 		}
 	}
 	block("From accounts you follow", missed)
+	var close []line
+	for _, it := range near {
+		close = append(close, line{plain(clip(cmp.Or(it.Summary, it.Title), 300)) + " " + a.links(it), []int64{it.ID}})
+	}
+	block("Just missed (please vote)", close)
 	return b.String(), ids, spans
 }
 

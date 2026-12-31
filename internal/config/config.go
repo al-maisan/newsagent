@@ -128,6 +128,9 @@ type Config struct {
 		// over the rest stay pending. Applies only if a feed is in the
 		// world region.
 		BRICSShare int `json:"brics_share"`
+		// NearMisses is how many items that scored just below
+		// thresholds.digest a daily digest shows for voting (0: none).
+		NearMisses int `json:"near_misses"`
 	} `json:"digest"`
 	Thresholds struct {
 		Urgent        int `json:"urgent"`
@@ -302,6 +305,8 @@ func (c *Config) validate() error {
 		regions[f.Region]++
 	}
 	check(c.Digest.BRICSShare >= 1 && c.Digest.BRICSShare <= 100, "digest.brics_share must be 1..100")
+	check(c.Digest.NearMisses >= 0 && c.Digest.NearMisses <= 10, "digest.near_misses must be 0..10 (0: off)")
+	check(c.Digest.NearMisses == 0 || c.Telegram.Feedback, "digest.near_misses needs telegram.feedback")
 	// Without BRICS items the quota would hold back every world item.
 	check(regions[RegionWorld] == 0 || regions[RegionBRICS] > 0, `feeds: a "world" region needs at least one "brics" feed`)
 	if c.X.Enabled {

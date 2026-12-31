@@ -200,6 +200,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		Labels:           map[string]string{"hn": "HN", "x": "X"},
 		Feedback:         fb,
 		BRICSShare:       cfg.Digest.BRICSShare,
+		NearMisses:       cfg.Digest.NearMisses,
 		BRICS:            map[string]bool{},
 		World:            map[string]bool{},
 		PollAfter:        time.Duration(cfg.Alarms.PollAfter),

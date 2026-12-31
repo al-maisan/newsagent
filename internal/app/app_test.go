@@ -967,7 +967,7 @@ func TestRenderDigestSpans(t *testing.T) {
 		if marks[0] == "1. " {
 			withFeedback(a)
 		}
-		msg, ids, spans := a.renderDigest("T", sections, items, now)
+		msg, ids, spans := a.renderDigest("T", sections, items, nil, now)
 		if fmt.Sprint(ids) != "[1 2 3]" || len(spans) != 3 {
 			t.Fatalf("ids %v spans %v", ids, spans)
 		}
