@@ -1259,6 +1259,22 @@ func TestPollNoScoringNearDeadline(t *testing.T) {
 	}
 }
 
+// A batch emptied by filter.drop is no scoring: still an error.
+func TestPollNoScoringAfterDroppedBatch(t *testing.T) {
+	m := &fakeModel{}
+	a, _ := newApp(t, m, []store.Item{item("1", "giveaway"), item("2", "News")})
+	var err error
+	if a.Drop, err = DropPattern([]string{"giveaway"}); err != nil {
+		t.Fatal(err)
+	}
+	a.ScoreBatch, a.ScoreBudget = 1, time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := a.Poll(ctx); err == nil || !strings.Contains(err.Error(), "no time left to score") || m.scoreCall != 0 {
+		t.Fatalf("err %v, %d calls", err, m.scoreCall)
+	}
+}
+
 func TestPollFetchesInParallelUntilDeadline(t *testing.T) {
 	m := &fakeModel{scores: map[string]int{}}
 	a, _ := newApp(t, m, nil)

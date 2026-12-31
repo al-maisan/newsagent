@@ -278,7 +278,8 @@ func (a *App) fetchAll(ctx context.Context) []fetchResult {
 
 func (a *App) score(ctx context.Context, now time.Time) error {
 	batch := cmp.Or(a.ScoreBatch, scoreBatch)
-	for done, first := 0, true; done < maxScoreItems; first = false {
+	called := false // some batch went to the model
+	for done := 0; done < maxScoreItems; {
 		items, err := a.Store.ScoreBatch(ctx, now.Add(-scoreWindow), min(batch, maxScoreItems-done))
 		if err != nil || len(items) == 0 {
 			return err
@@ -294,12 +295,13 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		done += len(items)
 		if left, ok := a.timeLeft(ctx); ok && a.ScoreBudget > 0 && left < a.ScoreBudget {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
-			if first {
+			if !called {
 				// If every poll ended here, nothing would ever be scored.
 				return errors.New("no time left to score any item")
 			}
 			return nil
 		}
+		called = true
 		reported, err := a.ScoreReportedTitles(ctx, now)
 		if err != nil {
 			return err
