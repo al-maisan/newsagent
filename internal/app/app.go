@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -52,6 +53,9 @@ type App struct {
 	UrgentScore   int
 	DigestScore   int
 	MaxUrgentPoll int
+	// FetchTimeout bounds fetching all sources together (0: only the
+	// context's deadline does).
+	FetchTimeout time.Duration
 	// ScoreBudget is the time a scoring batch may take: a batch starts only
 	// while at least this much is left before the context's deadline, so
 	// pings and pruning still get to run (0: no check).
@@ -122,6 +126,7 @@ const (
 	maxEntryRunes   = 600
 	maxClockSkew    = 24 * time.Hour // publish dates later than now+this are ignored
 	markTimeout     = 10 * time.Second
+	maxFetches      = 8 // sources fetched at the same time
 	checksPerPing   = 2 // checks per poll: this times max_urgent_per_poll
 	// maxURLBytes caps an item's links (HTML-escaped, as sent), so one link
 	// tag always fits into a Telegram message part. Clipping would break the
@@ -144,8 +149,11 @@ func (a *App) Poll(ctx context.Context) (err error) {
 	defer func() { a.finishRun(ctx, "poll", err) }()
 	var errs []error
 	failed := 0
-	for _, src := range a.Sources {
-		items, commit, err := src.Fetch(ctx)
+	results := a.fetchAll(ctx)
+	// Stored one after another, in the order of Sources: of a story two
+	// sources report, the first one's item counts.
+	for i, src := range a.Sources {
+		items, commit, err := results[i].items, results[i].commit, results[i].err
 		if errors.Is(err, newssources.ErrSkipped) {
 			continue // says nothing about the source: keep its failure count and alarm
 		}
@@ -237,9 +245,40 @@ func (a *App) Poll(ctx context.Context) (err error) {
 	return errors.Join(errs...)
 }
 
+type fetchResult struct {
+	items  []store.Item
+	commit func(context.Context) error
+	err    error
+}
+
+// fetchAll fetches all sources, up to maxFetches at once, and returns their
+// results in the order of Sources. Sources not done after FetchTimeout fail.
+func (a *App) fetchAll(ctx context.Context) []fetchResult {
+	if a.FetchTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, a.FetchTimeout)
+		defer cancel()
+	}
+	out := make([]fetchResult, len(a.Sources))
+	slots := make(chan struct{}, maxFetches)
+	var wg sync.WaitGroup
+	for i, src := range a.Sources {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			r := &out[i]
+			r.items, r.commit, r.err = src.Fetch(ctx)
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
 func (a *App) score(ctx context.Context, now time.Time) error {
 	batch := cmp.Or(a.ScoreBatch, scoreBatch)
-	for done := 0; done < maxScoreItems; {
+	for done, first := 0, true; done < maxScoreItems; first = false {
 		items, err := a.Store.ScoreBatch(ctx, now.Add(-scoreWindow), min(batch, maxScoreItems-done))
 		if err != nil || len(items) == 0 {
 			return err
@@ -255,6 +294,10 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		done += len(items)
 		if left, ok := a.timeLeft(ctx); ok && a.ScoreBudget > 0 && left < a.ScoreBudget {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
+			if first {
+				// If every poll ended here, nothing would ever be scored.
+				return errors.New("no time left to score any item")
+			}
 			return nil
 		}
 		reported, err := a.ScoreReportedTitles(ctx, now)
