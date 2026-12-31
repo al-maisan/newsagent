@@ -346,7 +346,7 @@ func (a *App) sendItems(ctx context.Context, html string, m store.Sent) (int64, 
 	if err != nil {
 		return 0, err
 	}
-	if mid != 0 && len(m.Items) > 0 {
+	if mid != 0 && len(m.Items)+len(m.Lines) > 0 {
 		m.MessageID = mid
 		if m.Parts > 0 && m.Digest == 0 {
 			m.Digest = mid

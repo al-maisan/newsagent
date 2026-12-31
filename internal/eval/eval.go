@@ -68,6 +68,8 @@ type Report struct {
 	FeedbackVotes  int
 	Liked          int
 	Disliked       int
+	NearLiked      int // of Liked: shown as near misses
+	NearDisliked   int
 	OldAgree       float64
 	NewAgree       float64
 	OldLikedAvg    float64
@@ -226,6 +228,9 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		newSurfaced := digestCandidate(it.Item, newScore, opts.DigestScore)
 		if it.Vote > 0 {
 			rep.Liked++
+			if it.NearMiss {
+				rep.NearLiked++
+			}
 			oldLikedSum += float64(oldScore)
 			newLikedSum += float64(newScore)
 			if oldSurfaced {
@@ -236,6 +241,9 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 			}
 		} else {
 			rep.Disliked++
+			if it.NearMiss {
+				rep.NearDisliked++
+			}
 			oldDislikedSum += float64(oldScore)
 			newDislikedSum += float64(newScore)
 			if !oldSurfaced {
@@ -368,6 +376,9 @@ func (r Report) String() string {
 		fmt.Fprintf(&b, "feedback: %d liked, %d disliked; agreement old %.0f%% new %.0f%% (old avg liked %.1f, disliked %.1f; new avg liked %.1f, disliked %.1f)\n",
 			r.Liked, r.Disliked, r.OldAgree*100, r.NewAgree*100,
 			r.OldLikedAvg, r.OldDislikedAvg, r.NewLikedAvg, r.NewDislikedAvg)
+		if n := r.NearLiked + r.NearDisliked; n > 0 {
+			fmt.Fprintf(&b, "near misses: %d liked, %d disliked (part of the feedback above)\n", r.NearLiked, r.NearDisliked)
+		}
 	}
 	fmt.Fprintf(&b, "pings: stored %d; old threshold %d, new threshold %d, both %d\n",
 		r.StoredPings, r.OldPings, r.NewPings, r.BothPings)
