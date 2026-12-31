@@ -166,6 +166,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		HomeDir:      cfg.LLM.HomeDir,
 		OAuthToken:   cfg.Secrets.ClaudeOAuthToken,
 		Model:        cfg.LLM.Model,
+		ScoreModel:   cfg.LLM.ScoreModel,
 		ScoreEffort:  cfg.LLM.ScoreEffort,
 		DigestEffort: cfg.LLM.DigestEffort,
 		Interests:    cfg.LLM.Interests,

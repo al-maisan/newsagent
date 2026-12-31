@@ -105,6 +105,7 @@ type Config struct {
 		ClaudePath   string `json:"claude_path"`
 		HomeDir      string `json:"home_dir"`
 		Model        string `json:"model"`
+		ScoreModel   string `json:"score_model"` // for scoring only; empty: model
 		ScoreEffort  string `json:"score_effort"`
 		DigestEffort string `json:"digest_effort"`
 		Interests    string `json:"interests"`

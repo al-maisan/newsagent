@@ -286,7 +286,8 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | `xsearch.max_posts_per_day` | `2000` | safety cap on posts read per UTC day ($0.20 per 1,000). Searches that find nothing are not counted: 3 per hour are free, the others cost $0.0002 each |
 | `llm.claude_path` | `claude` | Claude Code CLI binary |
 | `llm.home_dir` | `/var/lib/newsagent` | writable HOME for the CLI |
-| `llm.model` | `claude-opus-5-5` | Claude model for scoring and digests |
+| `llm.model` | `claude-opus-5-5` | Claude model for scoring, the check before a ping and digests |
+| `llm.score_model` | `""` | another model for scoring only (most of the calls), e.g. a cheaper one; empty: `llm.model`. Compare with `newsagent eval` before switching |
 | `llm.score_effort` / `llm.digest_effort` | `low` / `medium` | Claude effort levels; the check before each ping uses `score_effort` |
 | `llm.interests` | — (required) | what you care about; Claude scores every item against it |
 | `llm.examples` | `[]` | up to 20 past items with the score you wanted, e.g. `[{"title": "Linux 7.0 released", "score": 7}]`; shown to Claude in every scoring call to calibrate the scale. Scores are on Claude's own scale, before `thresholds.bias`: don't copy stored scores of a biased source, or the bias counts twice. Titles: 1–200 characters, no control characters; scores 0–10 |
