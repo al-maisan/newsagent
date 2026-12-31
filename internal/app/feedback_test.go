@@ -851,6 +851,14 @@ func TestDigestNearMisses(t *testing.T) {
 	if titles, err := a.SentTitles(ctx, false, now.Add(time.Minute)); err != nil || len(titles) != 1 || titles[0] != "Top" {
 		t.Fatalf("sent titles %q %v", titles, err)
 	}
+	// A vote on the whole message is not about its near misses.
+	b.pages[0] = []telegram.Update{react(1, b.nextID, reader, "", "👍"), press(2, b.nextID, reader, dataDislike)}
+	if err := a.ReadFeedback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if liked, disliked, err := a.Store.Feedback(ctx, 10); err != nil || len(liked) != 0 || len(disliked) != 1 || disliked[0] != "Top" || b.kbs[b.nextID] == nil {
+		t.Fatalf("whole message: liked %q, disliked %q, %v, buttons %s", liked, disliked, err, buttons(b.kbs[b.nextID]))
+	}
 	// A vote on a line counts for that item.
 	b.pages[0] = []telegram.Update{reply(1, b.nextID, reader, "/good 3")}
 	if err := a.ReadFeedback(ctx); err != nil {

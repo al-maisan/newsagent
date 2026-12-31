@@ -1081,7 +1081,7 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
 // records it.
 type Sent struct {
 	MessageID int64
-	Items     []int64 // the items the message shows
+	Items     []int64 // the items a vote on the whole message counts for
 	// Lines are the items of each numbered line of the message: Lines[i] is
 	// line LinesBefore+i+1.
 	Lines       [][]int64
@@ -1216,6 +1216,12 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]V
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_messages WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
 			return nil, 0, err
 		}
+		if n == 0 && len(v.Lines) > 0 {
+			// A message with near misses only has lines, but no items.
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_lines WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
+				return nil, 0, err
+			}
+		}
 		if n == 0 {
 			continue
 		}
@@ -1294,7 +1300,8 @@ func applyLines(ctx context.Context, tx *sql.Tx, v Vote) (VoteResult, int, error
 		return 0, 0, fmt.Errorf("apply votes: bad line vote %d", v.Value)
 	}
 	var digest sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT digest_id FROM sent_messages WHERE message_id = ? LIMIT 1`, v.MessageID).Scan(&digest); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT digest_id FROM sent_messages WHERE message_id = ?1
+		UNION ALL SELECT digest_id FROM sent_lines WHERE message_id = ?1 LIMIT 1`, v.MessageID).Scan(&digest); err != nil {
 		return 0, 0, err
 	}
 	where, key := `l.message_id = ?`, v.MessageID

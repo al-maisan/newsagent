@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -700,10 +701,17 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	// split from the numbered text and never exceed chunkLimit.
 	parts := telegram.SplitParts(msg, chunkLimit)
 	sent := make([]bool, len(parts))
+	nearIDs := make([]int64, len(near))
+	for i, it := range near {
+		nearIDs[i] = it.ID
+	}
 	var digest int64 // the first sent message's id: groups the digest's messages
 	for i, part := range parts {
 		before, lines := partLines(spans, part)
-		m := store.Sent{Items: partIDs(spans, part), Lines: lines, LinesBefore: before, Parts: len(parts), Digest: digest}
+		// A vote on the whole message is not about its near misses: only
+		// votes on their lines count.
+		voted := slices.DeleteFunc(partIDs(spans, part), func(id int64) bool { return slices.Contains(nearIDs, id) })
+		m := store.Sent{Items: voted, Lines: lines, LinesBefore: before, Parts: len(parts), Digest: digest}
 		mid, err := a.sendItems(ctx, part.Text, m)
 		if err != nil {
 			if !telegram.IsRejected(err) {
@@ -717,10 +725,6 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 		if digest == 0 {
 			digest = mid
 		}
-	}
-	nearIDs := make([]int64, len(near))
-	for i, it := range near {
-		nearIDs[i] = it.ID
 	}
 	if len(errs) > 0 {
 		ids, nearIDs = delivered(ids, spans, parts, sent), delivered(nearIDs, spans, parts, sent)

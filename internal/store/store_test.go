@@ -1917,3 +1917,33 @@ func TestDigestSources(t *testing.T) {
 		t.Fatalf("shown and repeat not counted as shown: %v", got)
 	}
 }
+
+// A digest part that shows only near misses has lines but no items: votes on
+// its lines count, a vote on the whole message does not.
+func TestApplyVotesLinesOnly(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "1", Title: "one", URL: "https://e/1"}, {Source: "a", ExtID: "2", Title: "near", URL: "https://e/2"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []Sent{
+		{MessageID: 10, Items: []int64{1}, Lines: [][]int64{{1}}, Parts: 2, Digest: 10},
+		{MessageID: 11, Lines: [][]int64{{2}}, LinesBefore: 1, Parts: 2, Digest: 10},
+	} {
+		if err := s.RecordMessage(ctx, m, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now}, {MessageID: 11, Value: -1, At: now, Lines: []int{1, 2}}}, 3)
+	if err != nil || res[0] != VoteUnknown || res[1] != VoteApplied {
+		t.Fatalf("%v %v", res, err)
+	}
+	if liked, disliked, err := s.Feedback(ctx, 10); err != nil || len(liked) != 0 || len(disliked) != 2 {
+		t.Fatalf("liked %q, disliked %q, %v", liked, disliked, err)
+	}
+}
