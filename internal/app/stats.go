@@ -13,7 +13,7 @@ import (
 )
 
 // Stats returns what each source and X account brought in the last days
-// days. Sources and accounts (the configured ones) are listed even if they
+// days, and the totals of each day's runs. Sources and accounts (the configured ones) are listed even if they
 // brought nothing. It only reads the database.
 func (a *App) Stats(ctx context.Context, days int, sources, accounts []string) (string, error) {
 	now := a.Now()
@@ -26,6 +26,10 @@ func (a *App) Stats(ctx context.Context, days int, sources, accounts []string) (
 	posts, err := a.Store.XPosts(ctx, since)
 	if err != nil {
 		return "", fmt.Errorf("X account stats: %w", err)
+	}
+	runs, err := a.Store.Runs(ctx, since)
+	if err != nil {
+		return "", fmt.Errorf("runs: %w", err)
 	}
 	for _, name := range sources {
 		if !slices.ContainsFunc(stats, func(s store.SourceStat) bool { return s.Source == name }) {
@@ -61,6 +65,12 @@ func (a *App) Stats(ctx context.Context, days int, sources, accounts []string) (
 	}
 	if err := w.Flush(); err != nil {
 		return "", err
+	}
+	if len(runs) > 0 {
+		b.WriteByte('\n')
+		if err := writeDays(&b, runs, a.Loc); err != nil {
+			return "", err
+		}
 	}
 	if len(accounts) == 0 {
 		return b.String(), nil

@@ -350,3 +350,35 @@ func TestStatsCommand(t *testing.T) {
 		}
 	}
 }
+
+// A poll records its Claude calls and their cost.
+func TestPollRecordsCalls(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "n.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if _, err := st.Insert(ctx, []store.Item{{Source: "hn", ExtID: "1", Title: "One", URL: "https://e.com/1"}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "claude")
+	script := "#!/bin/sh\ncat > /dev/null\n" + `echo '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"items":[{"id":1,"score":3,"summary":"s","duplicate":false,"steering":false}]},"usage":{"input_tokens":100,"output_tokens":20},"total_cost_usd":0.005}'` + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "c.json")
+	c := fmt.Sprintf(`{"db_path":%q,"hn":{"enabled":false},"llm":{"claude_path":%q,"home_dir":%q,"interests":"tech"},"telegram":{"chat_id":"%d"}}`, db, bin, dir, reader)
+	if err := os.WriteFile(cfg, []byte(c), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"-config", cfg, "poll"}, getenv, "http://127.0.0.1:1", nil); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := st.Runs(ctx, time.Unix(0, 0))
+	if err != nil || len(runs) != 1 || runs[0].Scored != 1 || runs[0].Calls != 1 || runs[0].InputTokens != 100 || runs[0].OutputTokens != 20 || runs[0].CostUSD != 0.005 {
+		t.Fatalf("%+v %v", runs, err)
+	}
+}
