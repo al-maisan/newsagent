@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS items (
 	canon_url      TEXT    NOT NULL DEFAULT '',
 	dup_of         INTEGER,
 	steering       INTEGER NOT NULL DEFAULT 0,
+	near_miss_at   INTEGER,
 	UNIQUE (source, ext_id)
 );
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at);
@@ -288,6 +289,7 @@ var migrationColumns = []struct{ table, name, def string }{
 	{"items", "steering", "INTEGER NOT NULL DEFAULT 0"},
 	{"items", "digest_repeat", "INTEGER NOT NULL DEFAULT 0"},
 	{"items", "hourly_repeat", "INTEGER NOT NULL DEFAULT 0"},
+	{"items", "near_miss_at", "INTEGER"},
 	{"sent_messages", "parts", "INTEGER"},
 	{"sent_messages", "digest_id", "INTEGER"},
 	{"sent_lines", "digest_id", "INTEGER"},
@@ -726,7 +728,7 @@ type Rising struct {
 // for one more score (the model then sees the new numbers in Text). Each
 // item is re-scored at most once, and never pings afterwards (see
 // PingRules.where): by then the story may be hours old. Items scored before
-// their points were stored are left alone. It returns how many items were
+// their points were stored and shown near misses are left alone. It returns how many items were
 // queued.
 func (s *Store) RescoreRising(ctx context.Context, r Rising, since time.Time) (int64, error) {
 	var conds []string
@@ -742,7 +744,7 @@ func (s *Store) RescoreRising(ctx context.Context, r Rising, since time.Time) (i
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE items SET score = NULL, score_attempts = 0, score_retries = 0, rescored = 1
 		WHERE rescored = 0 AND score >= 0 AND score < ? AND priority = '' AND fetched_at > ?
-			AND urgent_sent_at IS NULL AND digest_sent_at IS NULL AND hourly_sent_at IS NULL
+			AND urgent_sent_at IS NULL AND digest_sent_at IS NULL AND hourly_sent_at IS NULL AND near_miss_at IS NULL
 			AND (`+strings.Join(conds, " OR ")+`)`, append([]any{r.MinScore, since.Unix()}, args...)...)
 	if err != nil {
 		return 0, err
@@ -870,7 +872,7 @@ const (
 // digest items keeps a few busy accounts from crowding out all other news;
 // the ones over the cap stay pending for the next digest.
 // With recap set (a daily digest in recap mode), items hourly updates already
-// showed are included again.
+// showed are included again. Shown near misses (see NearMisses) are not.
 func (s *Store) PendingDigest(ctx context.Context, recap bool, minScore int, since time.Time, limit, maxDigest int) ([]Item, error) {
 	notSent := "digest_sent_at IS NULL AND hourly_sent_at IS NULL"
 	if recap {
@@ -881,12 +883,38 @@ func (s *Store) PendingDigest(ctx context.Context, recap bool, minScore int, sin
 	if err != nil {
 		return nil, err
 	}
-	rest, err := s.query(ctx, `WHERE priority != 'digest' AND score >= ? AND `+notSent+` AND fetched_at > ?
+	rest, err := s.query(ctx, `WHERE priority != 'digest' AND score >= ? AND near_miss_at IS NULL AND `+notSent+` AND fetched_at > ?
 		ORDER BY score DESC, id LIMIT ?`, minScore, since.Unix(), limit-len(digest))
 	if err != nil {
 		return nil, err
 	}
 	return append(digest, rest...), nil
+}
+
+// NearMisses returns up to limit random items fetched after since that scored
+// one or two points below minScore and were never shown, for the reader to
+// vote on. Random, not the best: the votes are to be a fair sample. Mentions,
+// duplicates and items flagged as steering are left out.
+func (s *Store) NearMisses(ctx context.Context, minScore int, since time.Time, limit int) ([]Item, error) {
+	return s.query(ctx, `WHERE score BETWEEN ? AND ? AND fetched_at > ? AND priority != 'digest'
+		AND mention = 0 AND duplicate = 0 AND steering = 0 AND dup_of IS NULL
+		AND urgent_sent_at IS NULL AND digest_sent_at IS NULL AND hourly_sent_at IS NULL AND near_miss_at IS NULL
+		ORDER BY RANDOM() LIMIT ?`, max(0, minScore-2), minScore-1, since.Unix(), limit)
+}
+
+// MarkNearMisses records that a digest showed these items as near misses.
+// They don't count as digest items: not for DigestSources, and not for
+// RecentDigestTitles.
+func (s *Store) MarkNearMisses(ctx context.Context, ids []int64, now time.Time) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	args := []any{now.Unix()}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE items SET near_miss_at = ? WHERE id IN (`+placeholders(len(ids))+`)`, args...)
+	return err
 }
 
 // RecentDigestTitles returns the titles of items that went out in any digest
@@ -976,6 +1004,97 @@ func (s *Store) Counts(ctx context.Context, r PingRules, digestMin int, now time
 	return c, nil
 }
 
+// SourceStat is what one source brought. An item has a score (Low to
+// Urgent), was filtered, or has none: Merged, GivenUp or Waiting.
+type SourceStat struct {
+	Source string
+	Items  int
+	// Low scored 3 or more below the digest threshold, Near 1 or 2 below,
+	// Digest reached it, and Urgent reached the ping threshold.
+	Low, Near, Digest, Urgent int
+	Filtered                  int // by filter.drop
+	Merged                    int // the same story as an item of another source
+	GivenUp                   int // scoring failed too often, or the item got too old
+	Waiting                   int
+	Shown                     int // in at least one digest
+	Pings                     int
+	Liked, Disliked           int
+	Newest                    time.Time // by publish time; undated items: fetch time
+}
+
+// newestItem is when the newest item of a group was published (undated:
+// fetched).
+const newestItem = `MAX(COALESCE(NULLIF(published_at, 0), fetched_at))`
+
+// SourceStats returns the stats of each source with items fetched after
+// since. waitSince is the start of the scoring window (see Unscored).
+func (s *Store) SourceStats(ctx context.Context, digestMin, urgentMin int, since, waitSince time.Time) ([]SourceStat, error) {
+	args := []any{digestMin - 2, digestMin - 2, digestMin, digestMin, urgentMin, urgentMin}
+	args = append(args, unscoredArgs(waitSince)...) // merged
+	args = append(args, unscoredArgs(waitSince)...) // waiting
+	rows, err := s.db.QueryContext(ctx, `SELECT source, COUNT(*),
+		COUNT(*) FILTER (WHERE score >= 0 AND score < ?),
+		COUNT(*) FILTER (WHERE score >= 0 AND score >= ? AND score < ?),
+		COUNT(*) FILTER (WHERE score >= ? AND score < ?),
+		COUNT(*) FILTER (WHERE score >= ?),
+		COUNT(*) FILTER (WHERE score = `+filteredSQL+`),
+		COUNT(*) FILTER (WHERE score IS NULL AND dup_of IS NOT NULL AND NOT (`+unscored+`)),
+		COUNT(*) FILTER (WHERE `+unscored+`),
+		COUNT(*) FILTER (WHERE score IS NULL),
+		COUNT(*) FILTER (WHERE (digest_sent_at IS NOT NULL AND digest_repeat = 0) OR (hourly_sent_at IS NOT NULL AND hourly_repeat = 0)),
+		COUNT(*) FILTER (WHERE urgent_sent_at IS NOT NULL AND urgent_rejected = 0),
+		COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM feedback f WHERE f.item_id = items.id AND f.vote = 1)),
+		COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM feedback f WHERE f.item_id = items.id AND f.vote = -1)),
+		`+newestItem+` FROM items WHERE fetched_at > ? GROUP BY source`, append(args, since.Unix())...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SourceStat
+	for rows.Next() {
+		var st SourceStat
+		var unscoredItems int
+		var newest int64
+		if err := rows.Scan(&st.Source, &st.Items, &st.Low, &st.Near, &st.Digest, &st.Urgent, &st.Filtered, &st.Merged, &st.Waiting,
+			&unscoredItems, &st.Shown, &st.Pings, &st.Liked, &st.Disliked, &newest); err != nil {
+			return nil, err
+		}
+		st.GivenUp = unscoredItems - st.Merged - st.Waiting
+		st.Newest = time.Unix(newest, 0)
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// AccountStat is what one X account brought.
+type AccountStat struct {
+	Posts  int
+	Newest time.Time
+}
+
+// XPosts returns the stats of each author (in lower case) of X posts fetched
+// after since.
+func (s *Store) XPosts(ctx context.Context, since time.Time) (map[string]AccountStat, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT lower(author), COUNT(*), `+newestItem+` FROM items
+		WHERE source = 'x' AND fetched_at > ? GROUP BY 1`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]AccountStat{}
+	for rows.Next() {
+		var author string
+		var st AccountStat
+		var newest int64
+		if err := rows.Scan(&author, &st.Posts, &newest); err != nil {
+			return nil, err
+		}
+		st.Newest = time.Unix(newest, 0)
+		out[author] = st
+	}
+	return out, rows.Err()
+}
+
 // MarkDigestSent records that items went out in a digest of the given kind.
 func (s *Store) MarkDigestSent(ctx context.Context, kind DigestKind, ids []int64, now time.Time) error {
 	return s.MarkDigest(ctx, kind, ids, nil, now)
@@ -1053,7 +1172,7 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
 // records it.
 type Sent struct {
 	MessageID int64
-	Items     []int64 // the items the message shows
+	Items     []int64 // the items a vote on the whole message counts for
 	// Lines are the items of each numbered line of the message: Lines[i] is
 	// line LinesBefore+i+1.
 	Lines       [][]int64
@@ -1188,6 +1307,12 @@ func (s *Store) ApplyVotes(ctx context.Context, votes []Vote, maxItems int) ([]V
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_messages WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
 			return nil, 0, err
 		}
+		if n == 0 && len(v.Lines) > 0 {
+			// A message with near misses only has lines, but no items.
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sent_lines WHERE message_id = ?`, v.MessageID).Scan(&n); err != nil {
+				return nil, 0, err
+			}
+		}
 		if n == 0 {
 			continue
 		}
@@ -1266,7 +1391,8 @@ func applyLines(ctx context.Context, tx *sql.Tx, v Vote) (VoteResult, int, error
 		return 0, 0, fmt.Errorf("apply votes: bad line vote %d", v.Value)
 	}
 	var digest sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT digest_id FROM sent_messages WHERE message_id = ? LIMIT 1`, v.MessageID).Scan(&digest); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT digest_id FROM sent_messages WHERE message_id = ?1
+		UNION ALL SELECT digest_id FROM sent_lines WHERE message_id = ?1 LIMIT 1`, v.MessageID).Scan(&digest); err != nil {
 		return 0, 0, err
 	}
 	where, key := `l.message_id = ?`, v.MessageID
@@ -1331,7 +1457,8 @@ type EvalItem struct {
 	Steering   bool
 	UrgentSent bool
 	DigestSent bool
-	Vote       int // 1 liked, -1 disliked, 0 none
+	Vote       int  // 1 liked, -1 disliked, 0 none
+	NearMiss   bool // shown as a near miss (see NearMisses), not as a digest item
 }
 
 // EvalItems returns up to limit scored items (newest first in the database,
@@ -1342,7 +1469,7 @@ func (s *Store) EvalItems(ctx context.Context, limit int) ([]EvalItem, error) {
 		i.published_at, i.fetched_at, COALESCE(i.score, 0), i.summary, i.priority, i.mention, i.points IS NOT NULL,
 		COALESCE(i.points, 0), COALESCE(i.comments, 0), COALESCE(i.reposts, 0),
 		i.duplicate, i.steering, (i.urgent_sent_at IS NOT NULL AND i.urgent_rejected = 0),
-		(i.digest_sent_at IS NOT NULL OR i.hourly_sent_at IS NOT NULL), COALESCE(f.vote, 0)
+		(i.digest_sent_at IS NOT NULL OR i.hourly_sent_at IS NOT NULL), i.near_miss_at IS NOT NULL, COALESCE(f.vote, 0)
 		FROM items i LEFT JOIN feedback f ON f.item_id = i.id
 		WHERE i.score >= 0 ORDER BY i.id DESC LIMIT ?`, limit)
 	if err != nil {
@@ -1356,7 +1483,7 @@ func (s *Store) EvalItems(ctx context.Context, limit int) ([]EvalItem, error) {
 		var mention, dup, steering, urgent, digest, vote int
 		if err := rows.Scan(&ev.ID, &ev.Source, &ev.ExtID, &ev.Title, &ev.URL, &ev.DiscussURL, &ev.Author, &ev.Text,
 			&pub, &fetched, &ev.Score, &ev.Summary, &ev.Priority, &mention, &ev.Metrics,
-			&ev.Points, &ev.Comments, &ev.Reposts, &dup, &steering, &urgent, &digest, &vote); err != nil {
+			&ev.Points, &ev.Comments, &ev.Reposts, &dup, &steering, &urgent, &digest, &ev.NearMiss, &vote); err != nil {
 			return nil, err
 		}
 		ev.Mention = mention != 0

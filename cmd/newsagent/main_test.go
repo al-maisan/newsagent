@@ -308,3 +308,45 @@ func TestPruneBackups(t *testing.T) {
 		}
 	}
 }
+
+// stats prints the configured sources and accounts, also with an empty
+// database, and sends nothing.
+func TestStatsCommand(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "c.json")
+	c := fmt.Sprintf(`{"db_path":%q,"hn":{"enabled":true},"feeds":[{"name":"lwn","url":"https://lwn.net/rss"}],
+		"xsearch":{"enabled":true,"accounts":["Bell"]},"llm":{"interests":"tech"},"telegram":{"chat_id":"%d"}}`, filepath.Join(dir, "n.db"), reader)
+	if err := os.WriteFile(cfg, []byte(c), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(k string) string {
+		if k == "SOCIALDATA_API_KEY" {
+			return "k"
+		}
+		return getenv(k)
+	}
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	runErr := run([]string{"-config", cfg, "-days", "7", "stats"}, env, "http://127.0.0.1:1", nil)
+	w.Close()
+	os.Stdout = old
+	out, _ := io.ReadAll(r)
+	r.Close()
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+	for _, want := range []string{"last 7 days", "\nhn ", "\nx ", "\nlwn ", "\nBell "} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, days := range []string{"0", "31"} {
+		if err := run([]string{"-config", cfg, "-days", days, "stats"}, env, "http://127.0.0.1:1", nil); err == nil || !strings.Contains(err.Error(), "-days") {
+			t.Errorf("-days %s: %v", days, err)
+		}
+	}
+}

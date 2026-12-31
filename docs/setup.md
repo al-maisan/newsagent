@@ -83,7 +83,7 @@ make build && scp newsagent deploy/* myhost:/tmp/
 
 For Linux amd64, static, with signed checksums; no Go needed.
 
-**Release v0.9.1 is older than this page.** It has no `backup`, `eval`, `watchdog` and `status` commands, no alert units and no `newsagent-apply-config`, so step 4 fails with it. It also reads `xsearch` through twitterapi.io, which has shut down. Build from source, or use v0.9.1 with [its own setup page](https://github.com/al-maisan/newsagent/blob/v0.9.1/docs/setup.md). In general, use a release with the docs of its tag.
+**Release v0.9.1 is older than this page.** It has no `backup`, `eval`, `watchdog`, `status` and `stats` commands, no alert units and no `newsagent-apply-config`, so step 4 fails with it. It also reads `xsearch` through twitterapi.io, which has shut down. Build from source, or use v0.9.1 with [its own setup page](https://github.com/al-maisan/newsagent/blob/v0.9.1/docs/setup.md). In general, use a release with the docs of its tag.
 
 Download the three files of the [release](https://github.com/al-maisan/newsagent/releases/latest) (`newsagent-<version>-linux-amd64`, `SHA256SUMS`, `SHA256SUMS.asc`) into a checkout of this repository. Import the maintainer's public key once:
 

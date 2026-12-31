@@ -4,6 +4,7 @@ Running newsagent on a host set up as in [Setup](setup.md).
 
 - [Commands](#commands)
 - [Everyday tasks](#everyday-tasks)
+- [What a source brings](#what-a-source-brings)
 - [Schedule](#schedule)
 - [Backup and restore](#backup-and-restore)
 - [Troubleshooting](#troubleshooting)
@@ -12,7 +13,7 @@ Running newsagent on a host set up as in [Setup](setup.md).
 ## Commands
 
 ```
-newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status|check
+newsagent [-config path] [-days n] poll|digest|hourly|feedback|backup|eval|watchdog|status|stats|check
 ```
 
 | Command | What it does | Run by |
@@ -24,10 +25,13 @@ newsagent [-config path] poll|digest|hourly|feedback|backup|eval|watchdog|status
 | `backup` | write a copy of the database to `backup_dir` | `newsagent-backup.timer` (optional), daily at 03:30 |
 | `watchdog` | alarm if polls or digests have stopped, e.g. because a timer is off | `newsagent-watchdog.timer`, every 15 minutes |
 | `status` | print the last successful runs, the backlog, today's X and SocialData reads, failing sources and the last error | you |
+| `stats` | print what each source and X account brought (see [What a source brings](#what-a-source-brings)) | you |
 | `eval` | score stored items again to compare models or settings; sends nothing (see [Eval](how-it-works.md#eval)) | you |
 | `check` | check the config and the secrets, print `config OK` or the errors (no database, no network) | you |
 
-- `-config` is the only flag. Default: `/etc/newsagent/config.json`.
+- `-config`: the config file. Default: `/etc/newsagent/config.json`.
+- `-days`: how many days `stats` shows, 1 to 30. Default: 30, as long as items are kept.
+- Flags go before the command.
 - Each run does one command and exits; the timers do the scheduling.
 - Exit code `0` on success, `1` on any error. A poll that only could not score because Claude is busy or at its usage limit counts as a success. Logs go to stderr (the journal under systemd).
 
@@ -52,6 +56,21 @@ sudo systemctl start newsagent-digest.service
 ```
 
 Once a year, renew the Claude token: run `claude setup-token` on a machine with a browser and put the new `CLAUDE_CODE_OAUTH_TOKEN` into `/etc/newsagent/secrets.env`. With an expired token, polls log `claude cli` errors and you get an [alarm](how-it-works.md#alarms).
+
+## What a source brings
+
+`newsagent stats` helps you decide which feeds and accounts to keep. This shows the last 7 days (without `-days 7`: the last 30):
+
+```sh
+sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent -days 7 stats
+```
+
+It prints one line per source, for the items fetched in that time:
+- how many items it brought, and the percent of the scored ones in each score range; the ranges follow `thresholds.digest` and `thresholds.urgent` (by default 0-3, 4-5, 6-8, 9-10);
+- items without a model score: filtered (`filter.drop`), merged with the same story from another source, given up (scoring failed too often or the item got too old), still waiting;
+- items shown in digests, pings, your votes, and when the newest item was published.
+
+Below that, each account of `x.accounts` and `xsearch.accounts` with its posts and the time of the newest, accounts without any post first. A repost counts only for the first account that shared it, so accounts that mostly repost can look silent. It sends nothing and changes no items.
 
 ## Schedule
 

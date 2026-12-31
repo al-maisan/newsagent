@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -52,6 +54,9 @@ type App struct {
 	UrgentScore   int
 	DigestScore   int
 	MaxUrgentPoll int
+	// FetchTimeout bounds fetching all sources together (0: only the
+	// context's deadline does).
+	FetchTimeout time.Duration
 	// ScoreBudget is the time a scoring batch may take: a batch starts only
 	// while at least this much is left before the context's deadline, so
 	// pings and pruning still get to run (0: no check).
@@ -95,6 +100,9 @@ type App struct {
 	// BRICS and world items of a digest (0 or no World sources: no quota).
 	BRICS, World map[string]bool
 	BRICSShare   int
+	// NearMisses is how many items that scored just below DigestScore a daily
+	// digest shows for voting (0: none; needs Feedback).
+	NearMisses int
 	// Feedback, if set, lets ReadFeedback read the reader's votes and adds
 	// vote buttons and line numbers to pings and digests (off by default;
 	// see Feedback).
@@ -128,6 +136,7 @@ const (
 	maxEntryRunes   = 600
 	maxClockSkew    = 24 * time.Hour // publish dates later than now+this are ignored
 	markTimeout     = 10 * time.Second
+	maxFetches      = 8 // sources fetched at the same time
 	checksPerPing   = 2 // checks per poll: this times max_urgent_per_poll
 	// maxURLBytes caps an item's links (HTML-escaped, as sent), so one link
 	// tag always fits into a Telegram message part. Clipping would break the
@@ -159,8 +168,11 @@ func (a *App) Poll(ctx context.Context) (err error) {
 	}()
 	var errs []error
 	failed := 0
-	for _, src := range a.Sources {
-		items, commit, err := src.Fetch(ctx)
+	results := a.fetchAll(ctx)
+	// Stored one after another, in the order of Sources: of a story two
+	// sources report, the first one's item counts.
+	for i, src := range a.Sources {
+		items, commit, err := results[i].items, results[i].commit, results[i].err
 		if errors.Is(err, newssources.ErrSkipped) {
 			continue // says nothing about the source: keep its failure count and alarm
 		}
@@ -252,8 +264,40 @@ func (a *App) Poll(ctx context.Context) (err error) {
 	return errors.Join(errs...)
 }
 
+type fetchResult struct {
+	items  []store.Item
+	commit func(context.Context) error
+	err    error
+}
+
+// fetchAll fetches all sources, up to maxFetches at once, and returns their
+// results in the order of Sources. Sources not done after FetchTimeout fail.
+func (a *App) fetchAll(ctx context.Context) []fetchResult {
+	if a.FetchTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, a.FetchTimeout)
+		defer cancel()
+	}
+	out := make([]fetchResult, len(a.Sources))
+	slots := make(chan struct{}, maxFetches)
+	var wg sync.WaitGroup
+	for i, src := range a.Sources {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			r := &out[i]
+			r.items, r.commit, r.err = src.Fetch(ctx)
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
 func (a *App) score(ctx context.Context, now time.Time) error {
 	batch := cmp.Or(a.ScoreBatch, scoreBatch)
+	called := false // some batch went to the model
 	for done := 0; done < maxScoreItems; {
 		items, err := a.Store.ScoreBatch(ctx, now.Add(-scoreWindow), min(batch, maxScoreItems-done))
 		if err != nil || len(items) == 0 {
@@ -270,8 +314,13 @@ func (a *App) score(ctx context.Context, now time.Time) error {
 		done += len(items)
 		if left, ok := a.timeLeft(ctx); ok && a.ScoreBudget > 0 && left < a.ScoreBudget {
 			slog.Warn("scoring stopped: too little time left, the rest waits for the next poll", "next_batch", len(items), "left", left.Round(time.Second), "need", a.ScoreBudget)
+			if !called {
+				// If every poll ended here, nothing would ever be scored.
+				return errors.New("no time left to score any item")
+			}
 			return nil
 		}
+		called = true
 		reported, err := a.ScoreReportedTitles(ctx, now)
 		if err != nil {
 			return err
@@ -683,7 +732,8 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	if kind == store.Hourly {
 		title = "🕐 <b>Hourly update</b>"
 	}
-	msg, ids, spans := a.renderDigest(title, sections, items, now)
+	near := a.nearMisses(ctx, kind, now)
+	msg, ids, spans := a.renderDigest(title, sections, items, near, now)
 	if len(ids) == 0 {
 		if len(repeats) > 0 {
 			slog.Info("digest: only repeats of earlier digests, nothing sent", "repeats", len(repeats))
@@ -696,10 +746,17 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	// split from the numbered text and never exceed chunkLimit.
 	parts := telegram.SplitParts(msg, chunkLimit)
 	sent := make([]bool, len(parts))
+	nearIDs := make([]int64, len(near))
+	for i, it := range near {
+		nearIDs[i] = it.ID
+	}
 	var digest int64 // the first sent message's id: groups the digest's messages
 	for i, part := range parts {
 		before, lines := partLines(spans, part)
-		m := store.Sent{Items: partIDs(spans, part), Lines: lines, LinesBefore: before, Parts: len(parts), Digest: digest}
+		// A vote on the whole message is not about its near misses: only
+		// votes on their lines count.
+		voted := slices.DeleteFunc(partIDs(spans, part), func(id int64) bool { return slices.Contains(nearIDs, id) })
+		m := store.Sent{Items: voted, Lines: lines, LinesBefore: before, Parts: len(parts), Digest: digest}
 		mid, err := a.sendItems(ctx, part.Text, m)
 		if err != nil {
 			if !telegram.IsRejected(err) {
@@ -715,14 +772,44 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 		}
 	}
 	if len(errs) > 0 {
-		ids = delivered(ids, spans, parts, sent)
+		ids, nearIDs = delivered(ids, spans, parts, sent), delivered(nearIDs, spans, parts, sent)
 	}
 	shown := len(ids)
 	if err := a.markDigest(ctx, kind, ids, repeats, now); err != nil {
 		return errors.Join(append(errs, fmt.Errorf("mark digest: %w", err))...)
 	}
-	slog.Info("digest sent", "items", shown, "repeats", len(repeats), "sections", len(sections))
+	if err := a.markNearMisses(ctx, nearIDs, now); err != nil {
+		errs = append(errs, fmt.Errorf("mark near misses: %w", err))
+	}
+	slog.Info("digest sent", "items", shown, "near_misses", len(nearIDs), "repeats", len(repeats), "sections", len(sections))
 	return errors.Join(errs...)
+}
+
+// nearMisses returns the items a digest shows for voting: only daily digests
+// do, with items fetched since the last one. An error only costs the votes.
+func (a *App) nearMisses(ctx context.Context, kind store.DigestKind, now time.Time) []store.Item {
+	if a.NearMisses <= 0 || a.Feedback == nil || kind != store.Daily {
+		return nil
+	}
+	since := now.Add(-digestWindow)
+	last, err := a.Store.Get(ctx, kvLastDigest)
+	if err == nil {
+		if t := time.Unix(parseUnix(last), 0); t.After(since) {
+			since = t
+		}
+		var items []store.Item
+		if items, err = a.Store.NearMisses(ctx, a.DigestScore, since, a.NearMisses); err == nil {
+			return items
+		}
+	}
+	slog.Warn("digest: near misses left out", "err", err)
+	return nil
+}
+
+func (a *App) markNearMisses(ctx context.Context, ids []int64, now time.Time) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
+	defer cancel()
+	return a.Store.MarkNearMisses(ctx, ids, now)
 }
 
 // retryDigest reports whether the digest's model call, which ended with err,
@@ -964,9 +1051,10 @@ func (a *App) renderUrgent(it store.Item) string {
 }
 
 // renderDigest returns the message, the ids of the items it shows and where
-// each item line is in the message. With Feedback, each line starts with
+// each item line is in the message. The ids don't include near, the near
+// misses shown at the end. With Feedback, each line starts with
 // its number instead of the bullet.
-func (a *App) renderDigest(title string, sections []llm.Section, items []store.Item, now time.Time) (string, []int64, []span) {
+func (a *App) renderDigest(title string, sections []llm.Section, items, near []store.Item, now time.Time) (string, []int64, []span) {
 	byID := make(map[int64]store.Item, len(items))
 	for _, it := range items {
 		byID[it.ID] = it
@@ -1034,6 +1122,11 @@ func (a *App) renderDigest(title string, sections []llm.Section, items []store.I
 		}
 	}
 	block("From accounts you follow", missed)
+	var close []line
+	for _, it := range near {
+		close = append(close, line{plain(clip(cmp.Or(it.Summary, it.Title), 300)) + " " + a.links(it), []int64{it.ID}})
+	}
+	block("Just missed (please vote)", close)
 	return b.String(), ids, spans
 }
 
