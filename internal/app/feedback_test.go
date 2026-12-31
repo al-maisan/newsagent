@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -798,5 +799,106 @@ func TestPartLines(t *testing.T) {
 		if before != c.before || fmt.Sprint(lines) != c.lines {
 			t.Errorf("part %d-%d: %d %v", c.p.Start, c.p.End, before, lines)
 		}
+	}
+}
+
+func TestDigestNearMisses(t *testing.T) {
+	ctx := context.Background()
+	m := &fakeModel{scores: map[string]int{"Top": 8, "Five": 5, "Four": 4, "Five2": 5, "Three": 3, "Dup": 5, "Steer": 5, "Old": 5},
+		duplicates: map[string]bool{"Dup": true}, steering: map[string]bool{"Steer": true}}
+	mention := item("m", "Mention")
+	mention.Mention = true
+	m.scores["Mention"] = 5
+	var items []store.Item
+	for i, title := range []string{"Top", "Five", "Four", "Five2", "Three", "Dup", "Steer"} {
+		items = append(items, item(strconv.Itoa(i), title))
+	}
+	a, _ := newApp(t, m, append(items, mention))
+	b := withFeedback(a)
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	last := func() string { return b.sent[b.nextID] }
+	count := func(s string) int { // near misses shown in s
+		_, near, ok := strings.Cut(s, "Just missed")
+		if !ok {
+			return 0
+		}
+		return strings.Count(near, "sum F")
+	}
+
+	// Off by default, and never in an hourly update.
+	msg, _, _ := a.renderDigest("T", nil, nil, a.nearMisses(ctx, store.Daily, now), now)
+	a.NearMisses = 2
+	hourly, _, _ := a.renderDigest("T", nil, nil, a.nearMisses(ctx, store.Hourly, now), now)
+	if count(msg) != 0 || count(hourly) != 0 {
+		t.Fatalf("near misses shown: %q %q", msg, hourly)
+	}
+
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	first := last()
+	_, near, _ := strings.Cut(first, "Just missed")
+	if count(first) != 2 || !strings.Contains(near, "\n2. sum F") || !strings.Contains(near, "\n3. sum F") || strings.Contains(near, "sum Dup") {
+		t.Fatalf("want 2 numbered near misses: %q", first)
+	}
+	// They are neither quota items nor sent stories.
+	srcs, err := a.Store.DigestSources(ctx, false, now.Add(-time.Hour))
+	if err != nil || srcs["feed"] != 1 {
+		t.Fatalf("digest sources %v %v", srcs, err)
+	}
+	if titles, err := a.SentTitles(ctx, false, now.Add(time.Minute)); err != nil || len(titles) != 1 || titles[0] != "Top" {
+		t.Fatalf("sent titles %q %v", titles, err)
+	}
+	// A vote on the whole message is not about its near misses.
+	b.pages[0] = []telegram.Update{react(1, b.nextID, reader, "", "👍"), press(2, b.nextID, reader, dataDislike)}
+	if err := a.ReadFeedback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if liked, disliked, err := a.Store.Feedback(ctx, 10); err != nil || len(liked) != 0 || len(disliked) != 1 || disliked[0] != "Top" || b.kbs[b.nextID] == nil {
+		t.Fatalf("whole message: liked %q, disliked %q, %v, buttons %s", liked, disliked, err, buttons(b.kbs[b.nextID]))
+	}
+	// A vote on a line counts for that item.
+	b.pages[0] = []telegram.Update{reply(1, b.nextID, reader, "/good 3")}
+	if err := a.ReadFeedback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	liked, _, err := a.Store.Feedback(ctx, 10)
+	if err != nil || len(liked) != 1 || !strings.Contains(near, "3. sum "+liked[0]+" ") {
+		t.Fatalf("liked %q %v, digest %q", liked, err, near)
+	}
+
+	// Without other items nothing is sent; then only the third one is left.
+	sentBefore := b.nextID
+	if err := a.Digest(ctx, store.Daily); err != nil || b.nextID != sentBefore {
+		t.Fatalf("digest of near misses only: %v", err)
+	}
+	if err := a.Store.Set(ctx, kvLastDigest, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.Insert(ctx, []store.Item{item("new", "New")}, now); err != nil {
+		t.Fatal(err)
+	}
+	m.scores["New"] = 8
+	if err := a.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if count(last()) != 1 {
+		t.Fatalf("want the one left: %q", last())
+	}
+	_, rest, _ := strings.Cut(last(), "Just missed")
+	for _, title := range []string{"Five ", "Four ", "Five2 "} {
+		if strings.Contains(near, "sum "+title) == strings.Contains(rest, "sum "+title) {
+			t.Errorf("%s: shown twice or never: %q then %q", title, near, rest)
+		}
+	}
+	// Shown ones stay out of the digest, whatever its threshold becomes.
+	a.DigestScore = 4
+	if pending, err := a.Store.PendingDigest(ctx, false, 4, now.Add(-time.Hour), 50, 10); err != nil || slices.ContainsFunc(pending, func(it store.Item) bool { return strings.HasPrefix(it.Title, "F") }) {
+		t.Fatalf("near miss pending again: %+v %v", pending, err)
 	}
 }

@@ -622,13 +622,23 @@ func TestMigrateSnapshot(t *testing.T) {
 	}
 }
 
+// oldFeedback returns the schema from before votes kept their item.
+func oldFeedback(t *testing.T) string {
+	t.Helper()
+	old, _, ok := strings.Cut(schema, ",\n	source       TEXT,\n	url          TEXT")
+	if !ok {
+		t.Fatal("test setup: feedback's item columns not found in schema")
+	}
+	return old + "\n);"
+}
+
 func TestMigrateAddsPriority(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := strings.Replace(schema, "priority       TEXT    NOT NULL DEFAULT '',\n", "", 1)
+	old := strings.Replace(oldFeedback(t), "priority       TEXT    NOT NULL DEFAULT '',\n", "", 1)
 	old = strings.Replace(old, "mention        INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	old = strings.Replace(old, "hourly_sent_at INTEGER,\n", "", 1)
 	old = strings.Replace(old, "score_retries  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
@@ -1940,5 +1950,123 @@ func TestSaveScoresKeepsReason(t *testing.T) {
 		if err := s.db.QueryRow(`SELECT score_reason FROM items WHERE id = 1`).Scan(&got); err != nil || got != want {
 			t.Fatalf("reason %q, want %q: %v", got, want, err)
 		}
+	}
+}
+
+// votedItem returns the copy of an item kept with its vote.
+func votedItem(t *testing.T, s *Store, title string) (vote int, copied string) {
+	t.Helper()
+	if err := s.db.QueryRow(`SELECT vote, COALESCE(source || '|' || url || '|' || author || '|' || text || '|' || published_at || '|' || fetched_at ||
+		'|' || priority || '|' || mention || '|' || score || '|' || duplicate || '|' || steering || '|' || COALESCE(near_miss_at, 0), 'none') FROM feedback WHERE title = ?`, title).Scan(&vote, &copied); err != nil {
+		t.Fatal(err)
+	}
+	return vote, copied
+}
+
+func TestVoteKeepsItem(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Unix(1_800_000_000, 0)
+	it := Item{Source: "x", ExtID: "1", Title: "T", URL: "https://x.com/a/1", Author: "a", Text: "text (likes 1)", Published: now.Add(-time.Hour), Mention: true, Metrics: true, Points: 1}
+	if _, err := s.Insert(ctx, []Item{it}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveScores(ctx, []int64{1}, []Score{{ID: 1, Score: 7, Duplicate: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordMessage(ctx, Sent{MessageID: 5, Items: []int64{1}, Lines: [][]int64{{1}}, Parts: 1, Digest: 5}, now); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(v Vote) {
+		t.Helper()
+		if _, _, err := s.ApplyVotes(ctx, []Vote{v}, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.MarkNearMisses(ctx, []int64{1}, now); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("x|https://x.com/a/1|a|text (likes 1)|%d|%d||1|7|1|0|%d", now.Add(-time.Hour).Unix(), now.Unix(), now.Unix())
+	apply(Vote{MessageID: 5, Value: 1, At: now})
+	if v, got := votedItem(t, s, "T"); v != 1 || got != want {
+		t.Fatalf("vote %d, copy %q, want %q", v, got, want)
+	}
+	// The item changes, then a new vote on its line: only the vote changes.
+	it.Text, it.Points = "text (likes 9)", 9
+	if _, err := s.Insert(ctx, []Item{it}, now); err != nil {
+		t.Fatal(err)
+	}
+	apply(Vote{MessageID: 5, Value: -1, Lines: []int{1}, At: now})
+	if v, got := votedItem(t, s, "T"); v != -1 || got != want {
+		t.Fatalf("after a second vote: %d, copy %q", v, got)
+	}
+	if n, err := s.Prune(ctx, now.Add(Retention+time.Hour)); err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v", n, err)
+	}
+	if v, got := votedItem(t, s, "T"); v != -1 || got != want {
+		t.Fatalf("after pruning the item: %d, copy %q", v, got)
+	}
+}
+
+func TestMigrateFillsVotedItems(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		oldFeedback(t),
+		`INSERT INTO items (id, source, ext_id, title, url, fetched_at, score) VALUES (1, 'hn', '1', 'here', 'https://e', 9, 6)`,
+		`INSERT INTO feedback (item_id, title, vote, voted_at) VALUES (1, 'here', 1, 10), (2, 'gone', -1, 10)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if v, got := votedItem(t, s, "here"); v != 1 || got != "hn|https://e|||0|9||0|6|0|0|0" {
+		t.Errorf("vote %d, copy %q", v, got)
+	}
+	if v, got := votedItem(t, s, "gone"); v != -1 || got != "none" {
+		t.Errorf("vote %d, copy %q", v, got)
+	}
+}
+
+// A digest part that shows only near misses has lines but no items: votes on
+// its lines count, a vote on the whole message does not.
+func TestApplyVotesLinesOnly(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "1", Title: "one", URL: "https://e/1"}, {Source: "a", ExtID: "2", Title: "near", URL: "https://e/2"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []Sent{
+		{MessageID: 10, Items: []int64{1}, Lines: [][]int64{{1}}, Parts: 2, Digest: 10},
+		{MessageID: 11, Lines: [][]int64{{2}}, LinesBefore: 1, Parts: 2, Digest: 10},
+	} {
+		if err := s.RecordMessage(ctx, m, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now}, {MessageID: 11, Value: -1, At: now, Lines: []int{1, 2}}}, 3)
+	if err != nil || res[0] != VoteUnknown || res[1] != VoteApplied {
+		t.Fatalf("%v %v", res, err)
+	}
+	if liked, disliked, err := s.Feedback(ctx, 10); err != nil || len(liked) != 0 || len(disliked) != 2 {
+		t.Fatalf("liked %q, disliked %q, %v", liked, disliked, err)
 	}
 }

@@ -226,6 +226,7 @@ These feeds add a few hundred items a day, so scoring uses more of your plan; `f
 
 - Logs: `sudo journalctl -u newsagent-poll -u newsagent-digest -u newsagent-hourly -u newsagent-feedback -u newsagent-backup -u newsagent-watchdog -f`
 - Status: `sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsagent/secrets.env /usr/local/bin/newsagent status` (last successful runs including separate daily/hourly digest times, pending backlog, today's X and SocialData reads, source failures, last error)
+- What each source and X account brings: the same command with `stats` instead of `status`; see [Alarms](how-it-works.md#alarms)
 - Failed units: every `newsagent-*.service` has `OnFailure=newsagent-alert@%n.service`, which runs `newsagent-notify-failure`: a Telegram alert with host, unit, result and time (no log text), repeated at most every 6 hours per unit. It reads the bot token from `secrets.env` and `telegram.chat_id` directly from `config.json`, so it also alerts when a broken config stops the services; requires `curl`.
 - Send a digest now: `sudo systemctl start newsagent-digest.service`
 - Evaluate scoring/digest changes offline: point `db_path` at a copy of `/var/lib/newsagent/newsagent.db` (or a fixture database) and run `newsagent eval`; it replays the newest 200 scored items with their original age and stored ping/digest context, without reader feedback, and prints feedback agreement, ping/digest overlap, duplicate misses, and call/latency/cost estimates (no messages are sent). Use a fake CLI via `llm.claude_path` to run without a Claude plan (the test suite does this).
@@ -296,6 +297,7 @@ Add `newsagent-hourly.timer` if hourly mode is on, and leave out `newsagent-feed
 | `filter.drop` | `[]` | words or phrases (any case, whole words, at most 200, 2..100 characters each) whose items are never sent to Claude; they are stored with score -1 and never ping or reach the digest. Never applies to mentions or to posts that always go into the digest |
 | `digest.each_item_once` | `true` | every item appears in one message only; `false`: the 08:00/18:00 digests also repeat what hourly updates showed since the previous daily |
 | `digest.brics_share` | `70` | 1..100: minimum percent of BRICS items among the items of `brics` and `world` feeds that digests showed in the last 24 hours (the next digest included); world items over the rest stay pending. Only applies when a feed has `"region": "world"` (see [World news](#world-news-optional)) |
+| `digest.near_misses` | `0` | 0..10: how many items that scored 1-2 points below `thresholds.digest` each daily digest shows at its end, picked at random, for you to vote on (`/good 14`). Needs `telegram.feedback`; `0`: off |
 | `thresholds.urgent` / `thresholds.digest` | `9` / `6` | minimum score for a ping / a digest line |
 | `thresholds.max_urgent_per_poll` | `3` | cap on pings per poll; items vetoed by the check before pinging don't count, but at most twice this many items are checked per poll |
 | `thresholds.never_ping` | `[]` | sources whose items reach the digest but never ping: `hn`, `x` (both X sources) or a feed name |
