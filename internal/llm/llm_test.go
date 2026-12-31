@@ -131,7 +131,7 @@ func TestScoreSteeringItemIsNoDuplicateAnchor(t *testing.T) {
 
 func TestScoreValidates(t *testing.T) {
 	c, dir := fakeCLI(t, success(`{"items":[
-		{"id":1,"score":15,"summary":"a","duplicate":false,"steering":true},
+		{"id":1,"score":15,"summary":"a","reason":" `+strings.Repeat("r", 300)+` ","duplicate":false,"steering":true},
 		{"id":1,"score":3,"summary":"repeat","duplicate":false,"steering":false},
 		{"id":99,"score":10,"summary":"invented","duplicate":false,"steering":false},
 		{"id":2,"score":-4,"summary":"b","duplicate":true,"steering":false}]}`), 0)
@@ -139,7 +139,8 @@ func TestScoreValidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(scores) != 2 || scores[0].Score != 10 || !scores[0].Steering || scores[1].Score != 0 || !scores[1].Duplicate || scores[1].Steering {
+	if len(scores) != 2 || scores[0].Score != 10 || !scores[0].Steering || scores[1].Score != 0 || !scores[1].Duplicate || scores[1].Steering ||
+		scores[0].Reason != strings.Repeat("r", 200)+"…" || scores[1].Reason != "" {
 		t.Fatalf("bad scores %+v", scores)
 	}
 
@@ -159,6 +160,23 @@ func TestScoreValidates(t *testing.T) {
 	env := read(t, filepath.Join(dir, "env"))
 	if strings.Contains(env, "must-not-leak") || !strings.Contains(env, "CLAUDE_CODE_OAUTH_TOKEN=tok") {
 		t.Fatalf("bad env:\n%s", env)
+	}
+}
+
+// The model writes the fields in schema order: the reason must come before
+// the score, in the schema and in the prompt.
+func TestScoreReasonFirst(t *testing.T) {
+	for what, s := range map[string]string{"schema": string(scoreSchema), "prompt": (&Claude{UrgentScore: 9, DigestScore: 6}).scoreSystem()} {
+		_, s, _ = strings.Cut(s, map[string]string{"schema": `"properties": {
+          "id"`, "prompt": "in this order:"}[what])
+		last := -1
+		for _, f := range []string{"summary", "reason", "score"} {
+			i := strings.Index(s, f)
+			if i <= last {
+				t.Errorf("%s: %q missing or out of order", what, f)
+			}
+			last = i
+		}
 	}
 }
 

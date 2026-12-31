@@ -639,11 +639,12 @@ func TestMigrateAddsPriority(t *testing.T) {
 	}
 	old = strings.Replace(old, "canon_url      TEXT    NOT NULL DEFAULT '',\n", "", 1)
 	old = strings.Replace(old, "dup_of         INTEGER,\n", "", 1)
+	old = strings.Replace(old, "score_reason   TEXT    NOT NULL DEFAULT '',\n", "", 1)
 	old = strings.Replace(old, "digest_repeat  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	old = strings.Replace(old, "hourly_repeat  INTEGER NOT NULL DEFAULT 0,\n", "", 1)
 	if strings.Contains(old, "priority ") || strings.Contains(old, "mention ") || strings.Contains(old, "hourly_sent_at") || strings.Contains(old, "score_retries") || strings.Contains(old, "urgent_rejected") || strings.Contains(old, "ping_checks") ||
 		strings.Contains(old, "points") || strings.Contains(old, "comments") || strings.Contains(old, "reposts") || strings.Contains(old, "scored_points") || strings.Contains(old, "rescored") || strings.Contains(old, "canon_url") || strings.Contains(old, "dup_of") ||
-		strings.Contains(old, "_repeat") {
+		strings.Contains(old, "_repeat") || strings.Contains(old, "score_reason") {
 		t.Fatal("test setup: a migrated column was not found in schema")
 	}
 	if _, err := db.Exec(old); err != nil {
@@ -664,6 +665,9 @@ func TestMigrateAddsPriority(t *testing.T) {
 	}
 	if _, err := s.DigestSources(context.Background(), false, time.Unix(0, 0)); err != nil {
 		t.Fatalf("repeat columns after migration: %v", err)
+	}
+	if err := s.SaveScores(context.Background(), nil, []Score{{ID: 99, Reason: "r"}}); err != nil {
+		t.Fatalf("score_reason column after migration: %v", err)
 	}
 	un, err := s.Unscored(context.Background(), time.Unix(0, 0), 1)
 	if err != nil || len(un) != 1 || !un[0].Mention || un[0].Priority != PriorityDigest {
@@ -1915,5 +1919,26 @@ func TestDigestSources(t *testing.T) {
 	}
 	if got, _ := s.DigestSources(ctx, true, since); got["a"] != 2 {
 		t.Fatalf("shown and repeat not counted as shown: %v", got)
+	}
+}
+
+func TestSaveScoresKeepsReason(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "1", Title: "one", URL: "https://e/1"}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"first", "second"} { // a new score brings its own reason
+		if err := s.SaveScores(ctx, []int64{1}, []Score{{ID: 1, Score: 5, Reason: want}}); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := s.db.QueryRow(`SELECT score_reason FROM items WHERE id = 1`).Scan(&got); err != nil || got != want {
+			t.Fatalf("reason %q, want %q: %v", got, want, err)
+		}
 	}
 }
