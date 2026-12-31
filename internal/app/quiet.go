@@ -13,6 +13,7 @@ import (
 
 const (
 	kvQuiet    = "status:quiet_sources"
+	kvSeen     = "status:seen_authors"
 	quietEvery = 24 * time.Hour
 	// A source needs this much history to be watched: quietMinArrivals
 	// polls that brought something, over at least quietMinSpan.
@@ -41,6 +42,78 @@ type quietState struct {
 	// Warned maps a name to its newest arrival when it was reported, so it is
 	// reported again only after new items arrived.
 	Warned map[string]int64 `json:"warned,omitempty"`
+}
+
+// seenState is when the watched X accounts last posted or reposted. The stored
+// items don't tell: one belongs to the first account that brought it.
+type seenState struct {
+	Since int64            `json:"since"` // start of the record
+	Last  map[string]int64 `json:"last"`  // by account, in lower case
+}
+
+func (a *App) seen(ctx context.Context) (seenState, error) {
+	var st seenState
+	raw, err := a.Store.Get(ctx, kvSeen)
+	if err != nil {
+		return st, err
+	}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			slog.Warn("quiet sources: bad record of accounts, starting over", "err", err)
+			st = seenState{}
+		}
+	}
+	return st, nil
+}
+
+// noteSeen records the watched X accounts among the authors of fetched items,
+// stored before or not. Problems are only logged.
+func (a *App) noteSeen(ctx context.Context, items []store.Item, now time.Time) {
+	watched := map[store.Origin]bool{}
+	for _, w := range a.Watch {
+		if w.Items.Author != "" {
+			watched[w.Items] = true
+		}
+	}
+	if len(watched) == 0 {
+		return
+	}
+	st, err := a.seen(ctx)
+	if err != nil {
+		slog.Warn("quiet sources: read accounts", "err", err)
+		return
+	}
+	changed := st.Since == 0
+	if changed {
+		st.Since = now.Unix()
+	}
+	last := map[string]int64{} // without accounts no longer watched
+	for o := range watched {
+		if at := st.Last[o.Author]; at != 0 {
+			last[o.Author] = at
+		}
+	}
+	for _, it := range items {
+		o := store.Origin{Source: it.Source, Author: strings.ToLower(it.Author)}
+		at := now.Unix()
+		if !it.Published.IsZero() {
+			at = min(at, it.Published.Unix())
+		}
+		if watched[o] && at > last[o.Author] {
+			last[o.Author], changed = at, true
+		}
+	}
+	if !changed {
+		return
+	}
+	st.Last = last
+	b, err := json.Marshal(st)
+	if err == nil {
+		err = a.Store.Set(ctx, kvSeen, string(b))
+	}
+	if err != nil {
+		slog.Warn("quiet sources: save accounts", "err", err)
+	}
 }
 
 // checkQuiet sends one message, at most once a day, naming the feeds and X
@@ -72,6 +145,11 @@ func (a *App) checkQuiet(ctx context.Context, now time.Time) {
 		slog.Warn("quiet sources: read arrivals", "err", err)
 		return
 	}
+	seen, err := a.seen(ctx)
+	if err != nil {
+		slog.Warn("quiet sources: read accounts", "err", err)
+		return
+	}
 	st := quietState{Checked: now.Unix(), Warned: map[string]int64{}}
 	var lines []string
 	for _, w := range a.Watch {
@@ -80,6 +158,11 @@ func (a *App) checkQuiet(ctx context.Context, now time.Time) {
 			continue
 		}
 		newest := times[len(times)-1]
+		if w.Items.Author != "" {
+			if at := time.Unix(seen.Last[w.Items.Author], 0); at.After(newest) {
+				newest = at
+			}
+		}
 		if old.Warned[w.Name] == newest.Unix() { // reported, still quiet
 			st.Warned[w.Name] = newest.Unix()
 			continue
@@ -92,8 +175,15 @@ func (a *App) checkQuiet(ctx context.Context, now time.Time) {
 		if w.Part != "" {
 			status = status.Feeds[w.Part]
 		}
-		// Only time in which its fetches worked counts.
+		if status.OKSince == 0 { // unknown: saved by an older version, not read since
+			continue
+		}
+		// Only time in which its fetches worked counts, and for an account
+		// only since its posts are recorded.
 		from := newest
+		if since := time.Unix(seen.Since, 0); w.Items.Author != "" && since.After(from) {
+			from = since
+		}
 		if since := time.Unix(status.OKSince, 0); since.After(from) {
 			from = since
 		}

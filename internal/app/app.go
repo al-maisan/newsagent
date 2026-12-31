@@ -230,6 +230,7 @@ func (a *App) Poll(ctx context.Context) (err error) {
 			return fmt.Errorf("store %s: %w", src.Name, err)
 		}
 		slog.Info("fetched", "source", src.Name, "items", len(items), "new", n)
+		a.noteSeen(ctx, fresh, now)
 		a.run.New += n
 		if commit != nil {
 			// The items are stored: at worst the next poll reads them again.
@@ -272,6 +273,7 @@ func (a *App) Poll(ctx context.Context) (err error) {
 	} else if n > 0 {
 		slog.Info("pruned old items", "count", n)
 	}
+	a.noteSeen(ctx, nil, now) // starts the record even if every X source was skipped
 	a.checkQuiet(ctx, now)
 	return errors.Join(errs...)
 }

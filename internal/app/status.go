@@ -362,11 +362,19 @@ func formatWhen(ts int64, now time.Time, loc *time.Location) string {
 		return "never"
 	}
 	t := time.Unix(ts, 0)
-	age := now.Sub(t)
-	if age < 0 {
-		age = 0
+	return t.In(loc).Format("2006-01-02 15:04 MST") + " (" + formatAge(now.Sub(t)) + " ago)"
+}
+
+// formatAge returns "5m", "3h5m" or, from 2 days on, "12 days".
+func formatAge(age time.Duration) string {
+	switch m := int(max(age, 0).Round(time.Minute) / time.Minute); {
+	case m < 60:
+		return fmt.Sprintf("%dm", m)
+	case m < 48*60:
+		return fmt.Sprintf("%dh%dm", m/60, m%60)
+	default:
+		return fmt.Sprintf("%d days", m/(24*60))
 	}
-	return t.In(loc).Format("2006-01-02 15:04 MST") + " (" + age.Round(time.Minute).String() + " ago)"
 }
 
 func parseUnix(s string) int64 {
