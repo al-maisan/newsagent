@@ -510,6 +510,67 @@ func TestPollStatusAndHeartbeat(t *testing.T) {
 	}
 }
 
+// Fetched and stored, but the model is busy: the poll succeeds, only the
+// model's own alarm goes out.
+func TestPollModelBusyIsSuccess(t *testing.T) {
+	overload := &llm.TransientError{Err: errors.New("overloaded")}
+	limit := &llm.TransientError{Err: errors.New("weekly limit, resets Mon"), UsageLimit: true}
+	for name, tc := range map[string]struct {
+		err   error
+		ok    bool
+		alarm string // after PollAfter
+	}{
+		"overload":    {overload, true, "Claude keeps failing"},
+		"usage limit": {limit, true, "Claude usage limit hit"},
+		"other error": {errors.New("bad request"), false, "No successful poll"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m := &fakeModel{scoreErr: tc.err, scores: map[string]int{"A": 3}}
+			a, sent := newApp(t, m, []store.Item{item("1", "A")})
+			clock, beats := now, 0
+			a.Now = func() time.Time { return clock }
+			a.PollAfter = time.Hour
+			a.Heartbeat = func(context.Context) error { beats++; return nil }
+			for range 2 {
+				if err := a.Poll(ctx); (err == nil) != tc.ok {
+					t.Fatalf("poll: %v", err)
+				}
+				clock = clock.Add(time.Hour)
+			}
+			if (beats == 2) != tc.ok || len(*sent) != 1 || !strings.Contains((*sent)[0], tc.alarm) {
+				t.Fatalf("heartbeats %d, alarms %q", beats, *sent)
+			}
+			if out, err := a.Status(ctx); err != nil || !strings.Contains(out, tc.err.Error()) {
+				t.Fatalf("status lacks the error: %v\n%s", err, out)
+			}
+			m.scoreErr = nil
+			if err := a.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{kvModelFailing, kvAlarm + AlarmModel, kvAlarm + AlarmClaudeLimit} {
+				if v, _ := a.Store.Get(ctx, key); v != "" {
+					t.Errorf("%s not cleared: %q", key, v)
+				}
+			}
+		})
+	}
+}
+
+func TestModelBusy(t *testing.T) {
+	busy, hard := error(&llm.TransientError{Err: errors.New("x")}), errors.New("disk full")
+	for want, errs := range map[bool][]error{
+		true:  {busy, fmt.Errorf("score: %w", busy), errors.Join(busy, fmt.Errorf("check: %w", busy))},
+		false: {nil, hard, errors.Join(busy, hard), errors.Join(fmt.Errorf("a: %w", errors.Join(busy, hard)))},
+	} {
+		for _, err := range errs {
+			if modelBusy(err) != want {
+				t.Errorf("modelBusy(%v) = %v", err, !want)
+			}
+		}
+	}
+}
+
 func TestStalePollAlarm(t *testing.T) {
 	ctx := context.Background()
 	clock := now
@@ -1494,8 +1555,8 @@ func TestUrgentCheckUsageLimitWaits(t *testing.T) {
 		checkErr: &llm.TransientError{Err: errors.New("limit · resets 5pm"), UsageLimit: true}}
 	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big")})
 	for range store.MaxPingChecks + 1 {
-		if err := a.Poll(context.Background()); err == nil {
-			t.Fatal("want error")
+		if err := a.Poll(context.Background()); err != nil {
+			t.Fatal(err)
 		}
 	}
 	// Only the alarm went out; each poll stopped after the first check.
@@ -1542,8 +1603,8 @@ func TestUrgentCheckFailureGivesUp(t *testing.T) {
 func TestUrgentCheckTimeoutStops(t *testing.T) {
 	m := &fakeModel{scores: map[string]int{"Huge": 10, "Big": 10}, checkErr: &llm.TransientError{Err: errors.New("no answer")}}
 	a, sent := newApp(t, m, []store.Item{item("1", "Huge"), item("2", "Big")})
-	if err := a.Poll(context.Background()); err == nil {
-		t.Fatal("want error")
+	if err := a.Poll(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if len(*sent) != 0 || len(m.checked) != 1 {
 		t.Fatalf("want one check and no ping: sent=%q checked=%q", *sent, m.checked)
