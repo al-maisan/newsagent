@@ -512,8 +512,6 @@ func TestSourceFailureAlarm(t *testing.T) {
 	}
 }
 
-// A skipped fetch (min_interval, daily cap) is neither a success nor a
-// failure: failures around it still add up, and it can't clear the alarm.
 func TestNoteFeeds(t *testing.T) {
 	ctx := context.Background()
 	a, sent := newApp(t, &fakeModel{}, nil)
@@ -559,6 +557,8 @@ func TestNoteFeeds(t *testing.T) {
 	}
 }
 
+// A skipped fetch (min_interval, daily cap) is neither a success nor a
+// failure: failures around it still add up, and it can't clear the alarm.
 func TestSkippedFetchKeepsSourceStatus(t *testing.T) {
 	ctx := context.Background()
 	a, sent := newApp(t, &fakeModel{}, nil)
