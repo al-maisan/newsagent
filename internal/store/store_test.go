@@ -1932,7 +1932,7 @@ func TestDigestSources(t *testing.T) {
 func votedItem(t *testing.T, s *Store, title string) (vote int, copied string) {
 	t.Helper()
 	if err := s.db.QueryRow(`SELECT vote, COALESCE(source || '|' || url || '|' || author || '|' || text || '|' || published_at || '|' || fetched_at ||
-		'|' || priority || '|' || mention || '|' || score || '|' || duplicate || '|' || steering, 'none') FROM feedback WHERE title = ?`, title).Scan(&vote, &copied); err != nil {
+		'|' || priority || '|' || mention || '|' || score || '|' || duplicate || '|' || steering || '|' || COALESCE(near_miss_at, 0), 'none') FROM feedback WHERE title = ?`, title).Scan(&vote, &copied); err != nil {
 		t.Fatal(err)
 	}
 	return vote, copied
@@ -1962,7 +1962,10 @@ func TestVoteKeepsItem(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want := fmt.Sprintf("x|https://x.com/a/1|a|text (likes 1)|%d|%d||1|7|1|0", now.Add(-time.Hour).Unix(), now.Unix())
+	if err := s.MarkNearMisses(ctx, []int64{1}, now); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("x|https://x.com/a/1|a|text (likes 1)|%d|%d||1|7|1|0|%d", now.Add(-time.Hour).Unix(), now.Unix(), now.Unix())
 	apply(Vote{MessageID: 5, Value: 1, At: now})
 	if v, got := votedItem(t, s, "T"); v != 1 || got != want {
 		t.Fatalf("vote %d, copy %q, want %q", v, got, want)
@@ -2005,10 +2008,40 @@ func TestMigrateFillsVotedItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v, got := votedItem(t, s, "here"); v != 1 || got != "hn|https://e|||0|9||0|6|0|0" {
+	if v, got := votedItem(t, s, "here"); v != 1 || got != "hn|https://e|||0|9||0|6|0|0|0" {
 		t.Errorf("vote %d, copy %q", v, got)
 	}
 	if v, got := votedItem(t, s, "gone"); v != -1 || got != "none" {
 		t.Errorf("vote %d, copy %q", v, got)
+	}
+}
+
+// A digest part that shows only near misses has lines but no items: votes on
+// its lines count, a vote on the whole message does not.
+func TestApplyVotesLinesOnly(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	if _, err := s.Insert(ctx, []Item{{Source: "a", ExtID: "1", Title: "one", URL: "https://e/1"}, {Source: "a", ExtID: "2", Title: "near", URL: "https://e/2"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []Sent{
+		{MessageID: 10, Items: []int64{1}, Lines: [][]int64{{1}}, Parts: 2, Digest: 10},
+		{MessageID: 11, Lines: [][]int64{{2}}, LinesBefore: 1, Parts: 2, Digest: 10},
+	} {
+		if err := s.RecordMessage(ctx, m, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, _, err := s.ApplyVotes(ctx, []Vote{{MessageID: 11, Value: 1, At: now}, {MessageID: 11, Value: -1, At: now, Lines: []int{1, 2}}}, 3)
+	if err != nil || res[0] != VoteUnknown || res[1] != VoteApplied {
+		t.Fatalf("%v %v", res, err)
+	}
+	if liked, disliked, err := s.Feedback(ctx, 10); err != nil || len(liked) != 0 || len(disliked) != 2 {
+		t.Fatalf("liked %q, disliked %q, %v", liked, disliked, err)
 	}
 }
