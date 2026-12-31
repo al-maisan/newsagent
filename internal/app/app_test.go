@@ -905,7 +905,7 @@ func TestPollOneBadItemOnlyLosesItself(t *testing.T) {
 			if err := a.Poll(ctx); err != nil {
 				t.Fatalf("poll after giving up: %v", err)
 			}
-			c, err := a.Store.Counts(ctx, a.pingRules(now), a.DigestScore, now)
+			c, err := a.Store.Counts(ctx, a.pingRules(now), a.DigestScore, 0, now)
 			if err != nil || c.Unscored != 0 {
 				t.Fatalf("unscored left: %+v %v", c, err)
 			}
@@ -1044,7 +1044,7 @@ func TestDigestSameURLRejectedPart(t *testing.T) {
 		if err := a.Digest(context.Background(), kind); err == nil || len(*sent) == 0 || !strings.Contains((*sent)[len(*sent)-1], "E8 ") {
 			t.Fatalf("kind %v: want E8 sent and E1 rejected, err=%v", kind, err)
 		}
-		pending, err := a.Store.PendingDigest(context.Background(), false, a.DigestScore, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
+		pending, err := a.Store.PendingDigest(context.Background(), false, a.DigestScore, 0, now.Add(-digestWindow), digestMaxItems, digestMaxAlways)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1512,7 +1512,7 @@ func TestPollFetchesInParallelUntilDeadline(t *testing.T) {
 			t.Errorf("read position of %s: %q %v", name, v, err)
 		}
 	}
-	items, err := a.Store.PendingDigest(ctx, false, 0, now.Add(-time.Hour), 10, 10)
+	items, err := a.Store.PendingDigest(ctx, false, 0, 0, now.Add(-time.Hour), 10, 10)
 	if err != nil || len(items) != 1 || items[0].Source != "first" {
 		t.Fatalf("the first source's item must count: %+v %v", items, err)
 	}
@@ -1975,7 +1975,7 @@ func TestPollDropFilter(t *testing.T) {
 	if len(un) != 0 || len(*sent) != 0 {
 		t.Fatalf("all items must be handled, none pinged: unscored=%v sent=%q", un, *sent)
 	}
-	got, _ := a.Store.PendingDigest(context.Background(), false, 0, now.Add(-digestWindow), 10, 10)
+	got, _ := a.Store.PendingDigest(context.Background(), false, 0, 0, now.Add(-digestWindow), 10, 10)
 	for _, it := range got {
 		seen = append(seen, it.Title)
 	}
@@ -2150,7 +2150,7 @@ func steeringModel() *fakeModel {
 // scoresByTitle returns the stored scores of all scored items.
 func scoresByTitle(t *testing.T, a *App) map[string]int {
 	t.Helper()
-	items, err := a.Store.PendingDigest(context.Background(), false, 0, now.Add(-digestWindow), 100, 100)
+	items, err := a.Store.PendingDigest(context.Background(), false, 0, 0, now.Add(-digestWindow), 100, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2425,7 +2425,7 @@ func TestBRICSQuotaSkipsRepeats(t *testing.T) {
 	if err := a.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	pending, _ := a.Store.PendingDigest(context.Background(), false, 0, now.Add(-time.Hour), 10, 10)
+	pending, _ := a.Store.PendingDigest(context.Background(), false, 0, 0, now.Add(-time.Hour), 10, 10)
 	for _, it := range pending[:5] {
 		m.skipped = append(m.skipped, it.ID)
 	}
@@ -2436,5 +2436,29 @@ func TestBRICSQuotaSkipsRepeats(t *testing.T) {
 	add("B7", "W1")
 	if msg := run(store.Hourly); strings.Contains(msg, "https://e.com/W1") {
 		t.Fatalf("repeats counted as shown BRICS items: %q", msg)
+	}
+}
+
+// digest.always_min_score reaches the digest and the backlog of status.
+func TestDigestAlwaysMinScore(t *testing.T) {
+	ctx := context.Background()
+	a, sent := newApp(t, &fakeModel{}, nil)
+	a.AlwaysMinScore = 3
+	low, ok := item("1", "Low"), item("2", "Fine")
+	low.Priority, ok.Priority = store.PriorityDigest, store.PriorityDigest
+	if _, err := a.Store.Insert(ctx, []store.Item{low, ok}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.SaveScores(ctx, nil, []store.Score{{ID: 1, Score: 2, Summary: "low"}, {ID: 2, Score: 3, Summary: "fine"}}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := a.Status(ctx); err != nil || !strings.Contains(out, " 1 digest items") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if err := a.Digest(ctx, store.Daily); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "e.com/2") || strings.Contains((*sent)[0], "e.com/1") {
+		t.Fatalf("sent %q", *sent)
 	}
 }

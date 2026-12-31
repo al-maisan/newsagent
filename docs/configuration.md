@@ -75,7 +75,7 @@ You will most likely change `llm.interests`, `feeds`, `x.*` or `xsearch.*`, `tim
 | `x.exclude_replies` | `false` | skip replies in the home timeline and the `x.accounts` feeds |
 | `xsearch.enabled` | `false` | read X accounts through [SocialData](https://docs.socialdata.tools/reference/get-search-results/) search instead of (or besides) the official API; needs `SOCIALDATA_API_KEY` |
 | `xsearch.accounts` | — | usernames (without `@`) to read, 1..100; one search covers many accounts |
-| `xsearch.always_digest` | `[]` | subset of `xsearch.accounts` whose posts always go into the digest (like `x.accounts`); the others are scored normally. An account can't be in both `x.accounts` and `xsearch.accounts` |
+| `xsearch.always_digest` | `[]` | subset of `xsearch.accounts` whose posts always go into the digest (like `x.accounts`; see `digest.always_min_score`); the others are scored normally. An account can't be in both `x.accounts` and `xsearch.accounts` |
 | `xsearch.exclude_replies` | `false` | skip replies |
 | `xsearch.include_reposts` | `true` | include plain reposts (like bell notifications): shown as "@account reposted @author: …", linked to the original post |
 | `xsearch.min_interval` | `15m` | minimum time between searches |
@@ -92,6 +92,7 @@ You will most likely change `llm.interests`, `feeds`, `x.*` or `xsearch.*`, `tim
 | `digest.each_item_once` | `true` | every item appears in one message only; `false`: the 08:00/18:00 digests also repeat what hourly updates showed since the previous daily |
 | `digest.brics_share` | `70` | 1..100: minimum percent of BRICS items among the items of `brics` and `world` feeds that digests showed in the last 24 hours (the next digest included); world items over the rest stay pending. Only applies when a feed has `"region": "world"` (see [World news](#world-news-optional)) |
 | `digest.near_misses` | `0` | 0..10: how many items that scored 1-2 points below `thresholds.digest` each daily digest shows at its end, picked at random, for you to vote on (`/good 14`). Needs `telegram.feedback`; `0`: off. See [Feedback](how-it-works.md#feedback) |
+| `digest.always_min_score` | `0` | 0..`thresholds.digest`: minimum score for a digest line of a post from `x.accounts` or `xsearch.always_digest`; `0`: none, all of them are shown. Try `4`: Claude gives unclear posts a 3. Above 0, a post waits until it is scored; one that scoring gave up on is shown. Mentions of you and pings are not affected |
 | `thresholds.urgent` / `thresholds.digest` | `9` / `6` | 0..10: minimum score for a ping / a digest line |
 | `thresholds.max_urgent_per_poll` | `3` | cap on pings per poll; items vetoed by the check before pinging don't count, but at most twice this many items are checked per poll |
 | `thresholds.never_ping` | `[]` | sources whose items reach the digest but never ping: `hn`, `x` (both X sources) or a feed name |

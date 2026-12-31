@@ -930,20 +930,33 @@ const (
 	Hourly
 )
 
+// alwaysDigest returns the SQL condition for priority "digest" items that may
+// go into a digest: all, or with alwaysMin above 0 those that scored at least
+// alwaysMin, those scoring gave up on (their worth is unknown) and mentions
+// of the reader. Items still to be scored wait.
+func alwaysDigest(alwaysMin int) (string, []any) {
+	if alwaysMin <= 0 {
+		return `priority = 'digest'`, nil
+	}
+	return `(priority = 'digest' AND (mention = 1 OR score >= ?
+		OR (score IS NULL AND (score_attempts >= ? OR score_retries >= ?))))`, []any{alwaysMin, MaxScoreAttempts, MaxScoreRetries}
+}
+
 // PendingDigest returns the items for the next digest (daily or hourly):
-// at most maxDigest digest items (priority "digest", always shown), then the
+// at most maxDigest digest items (priority "digest", see alwaysDigest), then the
 // best-scored items scoring at least minScore, up to limit in total. Capping
 // digest items keeps a few busy accounts from crowding out all other news;
 // the ones over the cap stay pending for the next digest.
 // With recap set (a daily digest in recap mode), items hourly updates already
 // showed are included again. Shown near misses (see NearMisses) are not.
-func (s *Store) PendingDigest(ctx context.Context, recap bool, minScore int, since time.Time, limit, maxDigest int) ([]Item, error) {
+func (s *Store) PendingDigest(ctx context.Context, recap bool, minScore, alwaysMin int, since time.Time, limit, maxDigest int) ([]Item, error) {
 	notSent := "digest_sent_at IS NULL AND hourly_sent_at IS NULL"
 	if recap {
 		notSent = "digest_sent_at IS NULL"
 	}
-	digest, err := s.query(ctx, `WHERE priority = 'digest' AND `+notSent+` AND fetched_at > ?
-		ORDER BY score DESC, id LIMIT ?`, since.Unix(), min(maxDigest, limit))
+	always, args := alwaysDigest(alwaysMin)
+	digest, err := s.query(ctx, `WHERE `+always+` AND `+notSent+` AND fetched_at > ?
+		ORDER BY score DESC, id LIMIT ?`, append(args, since.Unix(), min(maxDigest, limit))...)
 	if err != nil {
 		return nil, err
 	}
@@ -1044,8 +1057,9 @@ type Counts struct {
 
 // Counts returns the backlog counts: all stored items, unscored items still
 // in the 48-hour scoring window, pending urgent pings in the 24-hour ping
-// window, and items waiting for a digest in the 36-hour digest window.
-func (s *Store) Counts(ctx context.Context, r PingRules, digestMin int, now time.Time) (Counts, error) {
+// window, and items waiting for a digest in the 36-hour digest window (see
+// PendingDigest).
+func (s *Store) Counts(ctx context.Context, r PingRules, digestMin, alwaysMin int, now time.Time) (Counts, error) {
 	var c Counts
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&c.Items); err != nil {
 		return c, err
@@ -1059,10 +1073,11 @@ func (s *Store) Counts(ctx context.Context, r PingRules, digestMin int, now time
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE `+cond+` AND urgent_sent_at IS NULL AND fetched_at > ?`, pargs...).Scan(&c.PendingPings); err != nil {
 		return c, err
 	}
+	always, dargs := alwaysDigest(alwaysMin)
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items
-		WHERE (priority = 'digest' OR (priority != 'digest' AND score >= ?))
+		WHERE (`+always+` OR (priority != 'digest' AND score >= ?))
 		AND digest_sent_at IS NULL AND hourly_sent_at IS NULL AND fetched_at > ?`,
-		digestMin, now.Add(-36*time.Hour).Unix()).Scan(&c.PendingDigests); err != nil {
+		append(dargs, digestMin, now.Add(-36*time.Hour).Unix())...).Scan(&c.PendingDigests); err != nil {
 		return c, err
 	}
 	return c, nil

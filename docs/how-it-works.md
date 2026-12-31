@@ -108,13 +108,13 @@ Twice a day, the items scoring 6 or higher are grouped into short themed section
 
 ## X
 
-**Priorities.** Every post from the accounts in `x.accounts` and `xsearch.always_digest` goes into the digest whatever it scores (at most 30 per digest), and it's pinged when it scores 9 or higher.
+**Priorities.** Every post from the accounts in `x.accounts` and `xsearch.always_digest` goes into the digest whatever it scores (at most 30 per digest; `digest.always_min_score` sets a minimum score), and it's pinged when it scores 9 or higher.
 
 **Mentions** of you are scored as direct messages. They are pinged only when they score 9 or higher, aren't duplicates, and come from someone you follow: an account in `x.accounts` or `xsearch.accounts`, or an author seen in your home timeline or those feeds in the last 30 days. Anyone can write a mention, so mentions from anyone else reach the digest at most.
 
 **Costs (official API).** X bills per post read.
 - Reads are capped per request and per UTC day (`x.max_posts_per_poll`, `x.max_posts_per_day`). Set a spend cap in the X Developer Console as a hard limit.
-- **Quotes, replies, reposts:** a quote or a reply ("Yup.") comes with the post it quotes or replies to, so the summary has context, and a repost comes with the original's full text. The API returns these referenced posts together, and each one is billed and counted by `x.max_posts_per_day`. To keep that cap, a request asks for at most a third of what is left of the day's budget. With `xsearch`, the quoted post comes inside the post and only the post itself is counted.
+- **Quotes, replies, reposts:** a quote or a reply ("Yup.") comes with the post it quotes or replies to, so the summary has context, and a repost comes with the original's full text. The API returns these referenced posts together, and each one is billed and counted by `x.max_posts_per_day`. To keep that cap, a request asks for at most a third of what is left of the day's budget. With `xsearch`, the quoted post comes inside the post and only the post itself is counted. There Claude also sees the full addresses of the links in a post (up to 3), which newsagent never opens.
 - X also bills each user object it returns, so authors' usernames are looked up once and cached for 30 days. These lookups ($0.010 per new author) are not counted by `x.max_posts_per_day`. They are high only while the cache fills (at most three per post read: its author and the authors of the posts it quotes and replies to, so up to ~$6 on a 200-post day) and small after that.
 - The order is accounts, then mentions, then home timeline, so the daily budget goes to the feeds with guaranteed delivery first.
 - Each feed only reads posts newer than its last read. If more posts arrive than the cap allows, the excess is skipped.

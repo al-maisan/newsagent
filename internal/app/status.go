@@ -398,7 +398,7 @@ func (a *App) Status(ctx context.Context) (string, error) {
 	fmt.Fprintf(&b, "last successful digest:   %s\n", formatWhen(parseUnix(get(kvLastDigest)), now, loc))
 	fmt.Fprintf(&b, "last successful hourly:   %s\n", formatWhen(parseUnix(get(kvLastHourly)), now, loc))
 	fmt.Fprintf(&b, "last successful feedback: %s\n", formatWhen(parseUnix(get(kvLastFeedback)), now, loc))
-	counts, err := a.Store.Counts(ctx, a.pingRules(now), a.DigestScore, now)
+	counts, err := a.Store.Counts(ctx, a.pingRules(now), a.DigestScore, a.AlwaysMinScore, now)
 	if err != nil {
 		return "", fmt.Errorf("status counts: %w", err)
 	}

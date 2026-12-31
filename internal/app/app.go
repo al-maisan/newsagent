@@ -96,6 +96,9 @@ type App struct {
 	// that scored below DigestScore is scored once more (see
 	// store.RescoreRising; 0: off).
 	RescoreHN, RescoreX int
+	// AlwaysMinScore is the score posts of always-digest accounts need to
+	// reach a digest (0: none).
+	AlwaysMinScore int
 	// BRICS and World are the sources (feed names) of the digest's BRICS
 	// quota: BRICSShare is the minimum percent of BRICS items among the
 	// BRICS and world items of a digest (0 or no World sources: no quota).
@@ -687,7 +690,7 @@ func (a *App) Digest(ctx context.Context, kind store.DigestKind) (err error) {
 	if a.quota() {
 		limit = digestCandidates
 	}
-	items, err := a.Store.PendingDigest(ctx, recap, a.DigestScore, now.Add(-digestWindow), limit, digestMaxAlways)
+	items, err := a.Store.PendingDigest(ctx, recap, a.DigestScore, a.AlwaysMinScore, now.Add(-digestWindow), limit, digestMaxAlways)
 	if err != nil {
 		return err
 	}

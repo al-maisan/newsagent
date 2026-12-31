@@ -42,6 +42,7 @@ type Options struct {
 	Batch           int // items per scoring call (0: 25)
 	UrgentScore     int
 	DigestScore     int
+	AlwaysMinScore  int // digest.always_min_score
 	DigestMax       int // most digest candidates to pass to Digest (0: 80)
 	DigestMaxAlways int // most priority "digest" items first (0: 30)
 	Bias            map[string]int
@@ -188,8 +189,8 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		oldScore, newScore := it.Item.Score, sc.Score
 		oldPing := oldScore >= opts.UrgentScore && !it.Duplicate && !it.Steering
 		newPing := newScore >= opts.UrgentScore && !sc.Duplicate && !sc.Steering
-		oldDigest := digestCandidate(it.Item, oldScore, opts.DigestScore)
-		newDigest := digestCandidate(it.Item, newScore, opts.DigestScore)
+		oldDigest := digestCandidate(it.Item, oldScore, opts.DigestScore, opts.AlwaysMinScore)
+		newDigest := digestCandidate(it.Item, newScore, opts.DigestScore, opts.AlwaysMinScore)
 		if oldPing {
 			rep.OldPings++
 		}
@@ -224,8 +225,8 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 			continue
 		}
 		rep.FeedbackVotes++
-		oldSurfaced := digestCandidate(it.Item, oldScore, opts.DigestScore)
-		newSurfaced := digestCandidate(it.Item, newScore, opts.DigestScore)
+		oldSurfaced := digestCandidate(it.Item, oldScore, opts.DigestScore, opts.AlwaysMinScore)
+		newSurfaced := digestCandidate(it.Item, newScore, opts.DigestScore, opts.AlwaysMinScore)
 		if it.Vote > 0 {
 			rep.Liked++
 			if it.NearMiss {
@@ -273,9 +274,12 @@ func Run(ctx context.Context, model Model, items []store.EvalItem, opts Options)
 		if !ok {
 			continue
 		}
+		if !digestCandidate(it.Item, sc.Score, opts.DigestScore, opts.AlwaysMinScore) {
+			continue
+		}
 		if it.Item.Priority == store.PriorityDigest {
 			priority = append(priority, it)
-		} else if sc.Score >= opts.DigestScore {
+		} else {
 			rest = append(rest, it)
 		}
 	}
@@ -351,10 +355,14 @@ func excludeTitles(titles []string, skip map[string]bool) []string {
 	return out
 }
 
-// digestCandidate matches PendingDigest: priority "digest" items always count
-// and all others count from DigestScore up, regardless of duplicate/steering.
-func digestCandidate(it store.Item, score, digestScore int) bool {
-	return it.Priority == store.PriorityDigest || score >= digestScore
+// digestCandidate matches PendingDigest: priority "digest" items count from
+// alwaysMin up (mentions always) and all others from digestScore up,
+// regardless of duplicate/steering.
+func digestCandidate(it store.Item, score, digestScore, alwaysMin int) bool {
+	if it.Priority == store.PriorityDigest {
+		return it.Mention || score >= alwaysMin
+	}
+	return score >= digestScore
 }
 
 // String formats a human-readable eval report.

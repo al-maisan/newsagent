@@ -403,3 +403,38 @@ func TestXSearchFeedOutcomes(t *testing.T) {
 		t.Fatalf("err %v, outcomes %v", err, got)
 	}
 }
+
+// The full addresses of links are in the text, also for quoted posts and
+// reposts. Odd entities don't cost the answer.
+func TestXSearchLinks(t *testing.T) {
+	post := func(id, entities, more string) string {
+		return `{"id_str":"` + id + `","full_text":"https://t.co/a","tweet_created_at":"2026-12-12T21:46:41.000000Z","user":{"screen_name":"bell"},"entities":` + entities + more + `}`
+	}
+	urls := func(addrs ...string) string {
+		var us []string
+		for _, a := range addrs {
+			us = append(us, `{"url":"https://t.co/a","expanded_url":"`+a+`","display_url":"d","indices":[0,14]}`)
+		}
+		return `{"urls":[` + strings.Join(us, ",") + `],"hashtags":[]}`
+	}
+	long := "https://e.com/" + strings.Repeat("a", 300)
+	for name, tc := range map[string]struct{ post, want string }{
+		"link":     {post("1", urls(`https:\/\/lwn.net\/a?b=1`), ""), "https://t.co/a [links to https://lwn.net/a?b=1] (likes"},
+		"at most":  {post("1", urls("https://e.com/1", "https://e.com/2", "https://e.com/3", "https://e.com/4"), ""), "https://t.co/a [links to https://e.com/1, https://e.com/2, https://e.com/3] (likes"},
+		"long":     {post("1", urls(long), ""), "https://t.co/a [links to " + long[:200] + "…] (likes"},
+		"no web":   {post("1", urls("javascript:alert(1)", "", "https://u:p@e.com/x"), ""), "https://t.co/a [links to https://e.com/x] (likes"},
+		"none":     {post("1", urls(), ""), "https://t.co/a (likes"},
+		"null":     {post("1", "null", ""), "https://t.co/a (likes"},
+		"odd type": {post("1", "[]", ""), "https://t.co/a (likes"},
+		"quote": {post("1", urls("https://x.com/zoe/status/2"), `,"quoted_status":`+post("2", urls("https://e.com/q"), "")),
+			"https://t.co/a [quoting @bell: https://t.co/a] [quoted post links to https://e.com/q] (likes"},
+		"repost": {post("1", urls(), `,"retweeted_status":`+post("2", urls("https://e.com/r"), "")), "https://t.co/a [links to https://e.com/r] (likes"},
+	} {
+		srv, _ := xsServer(t, map[string]string{"": `{"tweets":[` + tc.post + `],"next_cursor":null}`}, nil)
+		x := &XSearch{Client: srv.Client(), BaseURL: srv.URL, Key: "k", Accounts: []string{"bell"}, IncludeReposts: true, MinInterval: time.Minute, MaxPerDay: 100}
+		items, _, err := x.Fetch(context.Background(), memKV{}, time.Now())
+		if err != nil || len(items) != 1 || !strings.HasPrefix(items[0].Text, tc.want) || strings.Contains(items[0].Title, "links to") {
+			t.Errorf("%s: %v %+v, want text %q", name, err, items, tc.want)
+		}
+	}
+}

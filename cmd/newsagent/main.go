@@ -249,6 +249,7 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		Feedback:         fb,
 		BRICSShare:       cfg.Digest.BRICSShare,
 		NearMisses:       cfg.Digest.NearMisses,
+		AlwaysMinScore:   cfg.Digest.AlwaysMinScore,
 		BRICS:            map[string]bool{},
 		World:            map[string]bool{},
 		PollAfter:        time.Duration(cfg.Alarms.PollAfter),
@@ -368,14 +369,15 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 			return fmt.Errorf("eval sent titles: %w", err)
 		}
 		rep, err := eval.Run(ctx, &evalClaude, items, eval.Options{
-			Batch:       cfg.LLM.ScoreBatch,
-			UrgentScore: cfg.Thresholds.Urgent,
-			DigestScore: cfg.Thresholds.Digest,
-			Bias:        cfg.Thresholds.Bias,
-			Reported:    reported,
-			Sent:        sent,
-			Now:         now,
-			Usage:       &usage,
+			Batch:          cfg.LLM.ScoreBatch,
+			UrgentScore:    cfg.Thresholds.Urgent,
+			DigestScore:    cfg.Thresholds.Digest,
+			AlwaysMinScore: cfg.Digest.AlwaysMinScore,
+			Bias:           cfg.Thresholds.Bias,
+			Reported:       reported,
+			Sent:           sent,
+			Now:            now,
+			Usage:          &usage,
 		})
 		if err != nil {
 			return err
