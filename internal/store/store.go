@@ -141,7 +141,6 @@ const MaxScoreAttempts = 3
 
 // MaxScoreRetries is how often scoring may fail transiently (usage limit,
 // CLI crash) before an item is given up: about 6 hours of 15-minute polls.
-// It keeps one batch that always fails from blocking all newer items.
 const MaxScoreRetries = 24
 
 // MaxPingChecks is how often the check before a ping may fail (other than
@@ -632,12 +631,31 @@ func (s *Store) Unscored(ctx context.Context, since time.Time, limit int) ([]Ite
 // unscored item, so no group waits behind the other. Anyone can write an X
 // post; scoring them apart from web news limits how far text in one item
 // can sway the scores of others.
+//
+// Items whose batch failed come after all others, so they block nobody, and
+// in smaller batches after each failure (see scoreLevel), so the good ones
+// get away from the bad one. The last attempt is always made alone: only an
+// item that failed by itself is given up.
 func (s *Store) ScoreBatch(ctx context.Context, since time.Time, limit int) ([]Item, error) {
 	args := unscoredArgs(since)
-	return s.query(ctx, `WHERE `+unscored+` AND (source = 'x') =
-		(SELECT source = 'x' FROM items WHERE `+unscored+` ORDER BY id LIMIT 1)
-		ORDER BY id LIMIT ?`, append(append(args, args...), limit)...)
+	var x bool
+	var level int
+	err := s.db.QueryRowContext(ctx, `SELECT source = 'x', `+scoreLevel+` FROM items WHERE `+unscored+`
+		ORDER BY 2, id LIMIT 1`, args...).Scan(&x, &level)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.query(ctx, `WHERE `+unscored+` AND (source = 'x') = ? AND `+scoreLevel+` = ?
+		ORDER BY id LIMIT ?`, append(args, x, level, max(1, limit>>level))...)
 }
+
+// scoreLevel is how often an item's scoring batch size was halved: once per
+// transient failure, three times per counted attempt. With MaxScoreAttempts-1
+// attempts it is 6 or more: a batch of one for any size below 128.
+const scoreLevel = `(score_retries + 3 * score_attempts)`
 
 // CountScoreRetry counts a transient scoring failure for every id.
 func (s *Store) CountScoreRetry(ctx context.Context, ids []int64) error {
