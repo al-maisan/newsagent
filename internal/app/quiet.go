@@ -16,8 +16,12 @@ const (
 	quietEvery = 24 * time.Hour
 	// A source needs this much history to be watched: quietMinArrivals
 	// polls that brought something, over at least quietMinSpan.
-	quietMinArrivals = 5
+	quietMinArrivals = 10
 	quietMinSpan     = 14 * 24 * time.Hour
+	// quietGaps times its longest gap so far is how long a source may bring
+	// nothing. With less, or with fewer arrivals, accounts that post at
+	// random are often named by mistake.
+	quietGaps = 3
 	// quietNames caps the names in one message (Telegram allows 4096 characters).
 	quietNames = 30
 )
@@ -121,7 +125,7 @@ func (a *App) checkQuiet(ctx context.Context, now time.Time) {
 }
 
 // quietLimit returns how long a source with these arrivals (oldest first)
-// may bring nothing: twice its longest gap so far, at least atLeast. ok is
+// may bring nothing: quietGaps times its longest gap so far, at least atLeast. ok is
 // false if there is too little history to tell.
 func quietLimit(arrivals []time.Time, atLeast time.Duration) (limit time.Duration, ok bool) {
 	n := len(arrivals)
@@ -130,7 +134,7 @@ func quietLimit(arrivals []time.Time, atLeast time.Duration) (limit time.Duratio
 	}
 	limit = atLeast
 	for i := 1; i < n; i++ {
-		limit = max(limit, 2*arrivals[i].Sub(arrivals[i-1]))
+		limit = max(limit, quietGaps*arrivals[i].Sub(arrivals[i-1]))
 	}
 	return limit, true
 }

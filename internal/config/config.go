@@ -172,8 +172,8 @@ type Config struct {
 		DigestAfter    Duration `json:"digest_after"`
 		SourceFailures int      `json:"source_failures"`
 		// QuietAfter warns about a feed or X account that used to bring items
-		// regularly and has brought none for this long, or for twice its
-		// longest gap if that is more (0: off).
+		// regularly and has brought none for this long, or for three times
+		// its longest gap if that is more (0: off).
 		QuietAfter Duration `json:"quiet_after"`
 		// HeartbeatURL, if set, is requested after every successful poll or
 		// digest for external host-down monitoring.

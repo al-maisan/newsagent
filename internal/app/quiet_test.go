@@ -27,11 +27,11 @@ func TestQuietLimit(t *testing.T) {
 		ok       bool
 	}{
 		"none":           {nil, 0, false},
-		"four polls":     {at(0, 5, 10, 15), 0, false},
-		"a short burst":  {at(0, 0.1, 0.2, 0.3, 3, 4), 0, false},
+		"nine polls":     {at(0, 2, 4, 6, 8, 10, 12, 14, 16), 0, false},
+		"a short burst":  {at(0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 3, 4), 0, false},
 		"daily":          {at(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14), 3 * day, true},
-		"weekend breaks": {at(0, 1, 2, 5, 6, 7, 8, 9, 12, 13, 14), 6 * day, true},
-		"weekly":         {at(0, 7, 14, 21, 28), 14 * day, true},
+		"weekend breaks": {at(0, 1, 2, 5, 6, 7, 8, 9, 12, 13, 14), 9 * day, true},
+		"every 3 days":   {at(0, 3, 6, 9, 12, 15, 18, 21, 24, 27), 9 * day, true},
 	} {
 		if limit, ok := quietLimit(tc.arrivals, 3*day); limit != tc.limit || ok != tc.ok {
 			t.Errorf("%s: %v %v, want %v %v", name, limit, ok, tc.limit, tc.ok)
@@ -134,7 +134,7 @@ func TestCheckQuiet(t *testing.T) {
 	add("lwn", "")
 	for range 12 {
 		step()
-		check("limit is twice the longest gap now")
+		check("limit is three times the longest gap now")
 	}
 	a.QuietAfter = 0
 	check("off")
