@@ -542,7 +542,7 @@ type Check struct {
 func (c Check) Ping() bool { return c.Interrupt && !c.Steering }
 
 // CheckUrgent takes a second look at one item that scored high enough to
-// ping. Scoring sees 50 items at once, so text in one of them may have
+// ping. Scoring sees many items at once, so text in one of them may have
 // pushed its rating up; this short call sees the item alone.
 func (c *Claude) CheckUrgent(ctx context.Context, it store.Item) (Check, error) {
 	system := `You decide whether one item may interrupt the reader with a phone notification right now.

@@ -130,6 +130,11 @@ func run(args []string, getenv func(string) string, tgURL string, tgHTTP *http.C
 		return err
 	}
 	defer st.Close()
+	if cmd == "poll" {
+		if err := st.QuickCheck(ctx); err != nil {
+			return err
+		}
+	}
 	hc := sources.NewClient()
 	tg := &telegram.Client{HTTP: cmp.Or(tgHTTP, hc), BaseURL: tgURL, Token: cfg.Secrets.TelegramToken, ChatID: cfg.Telegram.ChatID}
 	var fb *app.Feedback
