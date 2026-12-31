@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,8 +37,11 @@ type fakeModel struct {
 	// a Score call, the titles in steered get the score given there.
 	steering     map[string]bool
 	steered      map[string]int
+	bad          string // Score fails with badErr while this title is in the call
+	badErr       error
 	scoreErrFrom int        // if > 0, scoreErr applies from this Score call on
 	batches      [][]string // titles per Score call
+	scoredTitles []string   // titles that got a score
 }
 
 func (f *fakeModel) CheckUrgent(_ context.Context, it store.Item) (llm.Check, error) {
@@ -64,6 +68,9 @@ func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []stri
 	if f.scoreErr != nil && f.scoreCall >= f.scoreErrFrom {
 		return nil, f.scoreErr
 	}
+	if f.badErr != nil && slices.Contains(titles, f.bad) {
+		return nil, f.badErr
+	}
 	var out []store.Score
 	for _, it := range items {
 		f.texts = append(f.texts, it.Text)
@@ -72,6 +79,7 @@ func (f *fakeModel) Score(_ context.Context, items []store.Item, reported []stri
 			if !hostile || !ok {
 				score = f.scores[it.Title]
 			}
+			f.scoredTitles = append(f.scoredTitles, it.Title)
 			out = append(out, store.Score{
 				ID:        it.ID,
 				Score:     score,
@@ -653,6 +661,69 @@ func TestHourlyThenDaily(t *testing.T) {
 	}
 }
 
+// One item that always fails its call: the others are scored and pinged, it
+// doesn't hold up newer items, and only it is given up.
+func TestPollOneBadItemOnlyLosesItself(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err   error
+		tries int // failed calls until the bad item is given up
+	}{
+		"hard":      {errors.New("no structured output"), store.MaxScoreAttempts},
+		"transient": {&llm.TransientError{Err: errors.New("timeout")}, store.MaxScoreRetries},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m := &fakeModel{bad: "i12", badErr: tc.err, scores: map[string]int{"i13": 10, "New": 10}}
+			var items []store.Item
+			for i := range 25 {
+				items = append(items, item(fmt.Sprint(i), fmt.Sprintf("i%d", i)))
+			}
+			a, sent := newApp(t, m, items)
+			a.Poll(ctx)
+			if _, err := a.Store.Insert(ctx, []store.Item{item("new", "New")}, now); err != nil {
+				t.Fatal(err)
+			}
+			a.Poll(ctx)
+			if len(*sent) != 1 || !strings.Contains((*sent)[0], "New") {
+				t.Fatalf("a newer item must not wait for the failed batch: %q", *sent)
+			}
+			for range 5 {
+				a.Poll(ctx)
+			}
+			if len(*sent) != 2 || !strings.Contains((*sent)[1], "i13") {
+				t.Fatalf("want the good item next to the bad one pinged: %q", *sent)
+			}
+			for range store.MaxScoreRetries {
+				a.Poll(ctx)
+			}
+			failed := 0
+			var last []string // the bad item's last call
+			for _, b := range m.batches {
+				if slices.Contains(b, "i12") {
+					failed++
+					last = b
+				}
+			}
+			if failed != tc.tries || len(last) != 1 {
+				t.Fatalf("bad item: %d calls (want %d), last call %q", failed, tc.tries, last)
+			}
+			if err := a.Poll(ctx); err != nil {
+				t.Fatalf("poll after giving up: %v", err)
+			}
+			c, err := a.Store.Counts(ctx, a.pingRules(now), a.DigestScore, now)
+			if err != nil || c.Unscored != 0 {
+				t.Fatalf("unscored left: %+v %v", c, err)
+			}
+			for i := range 25 {
+				title := fmt.Sprintf("i%d", i)
+				if title != "i12" && !slices.Contains(m.scoredTitles, title) {
+					t.Errorf("%s was never scored", title)
+				}
+			}
+		})
+	}
+}
+
 func TestPollTransientFailureGivesUpLater(t *testing.T) {
 	m := &fakeModel{scoreErr: &llm.TransientError{Err: errors.New("usage limit")}}
 	a, _ := newApp(t, m, []store.Item{item("1", "X")})
@@ -857,10 +928,16 @@ func TestPollStopsAfterSkippedItems(t *testing.T) {
 	a, _ := newApp(t, m, items)
 	for poll := 1; poll <= store.MaxScoreAttempts; poll++ {
 		a.Poll(context.Background())
-		// One score call per poll: a batch with a skipped item ends the loop,
-		// so the skipped item is not retried within the same poll.
-		if m.scoreCall != poll {
-			t.Fatalf("poll %d: want %d score calls in total, got %d", poll, poll, m.scoreCall)
+		// A batch with a skipped item ends the loop, so the skipped item is
+		// not retried within the same poll.
+		tried := 0
+		for _, b := range m.batches {
+			if slices.Contains(b, "skipped") {
+				tried++
+			}
+		}
+		if tried != poll {
+			t.Fatalf("poll %d: want the skipped item tried %d times in total, got %d", poll, poll, tried)
 		}
 	}
 }
