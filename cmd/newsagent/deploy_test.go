@@ -115,6 +115,28 @@ exit 0
 		}
 	})
 
+	t.Run("symlinked config keeps its target's mode", func(t *testing.T) {
+		dir := t.TempDir()
+		target, live := filepath.Join(dir, "target.json"), filepath.Join(dir, "config.json")
+		candidate := filepath.Join(dir, "candidate.json")
+		for path, mode := range map[string]os.FileMode{target: 0o600, candidate: 0o644} {
+			if err := os.WriteFile(path, []byte("x"), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(target, live); err != nil {
+			t.Fatal(err)
+		}
+		writeScript(t, dir, "systemd-run", "#!/bin/sh\n")
+		env := append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "NEWSAGENT_CONFIG="+live)
+		if out, err := runScript(t, script, env, candidate); err != nil {
+			t.Fatalf("apply failed: %v\n%s", err, out)
+		}
+		if info, err := os.Stat(live); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("live config: %v %v, want mode 0600", info, err)
+		}
+	})
+
 	t.Run("invalid candidate leaves live untouched", func(t *testing.T) {
 		dir := t.TempDir()
 		live := filepath.Join(dir, "config.json")
