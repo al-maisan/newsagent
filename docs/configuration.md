@@ -38,7 +38,7 @@ Edit them with `sudoedit /etc/newsagent/secrets.env`. The next run uses the new 
 Edit a copy:
 
 ```sh
-cp /etc/newsagent/config.json /tmp/newsagent-config.json && ${EDITOR:-nano} /tmp/newsagent-config.json
+sudo install -m 0600 -o "$(id -u)" /etc/newsagent/config.json /tmp/newsagent-config.json && ${EDITOR:-nano} /tmp/newsagent-config.json
 ```
 
 Then apply it:
@@ -48,6 +48,8 @@ sudo /usr/local/sbin/newsagent-apply-config /tmp/newsagent-config.json
 ```
 
 `newsagent-apply-config` runs `newsagent check` on the copy with the live secrets. If the check passes, it saves the old config as `config.json.bak-YYYYMMDD-HHMMSS` and replaces the live one in one step. If not, it prints the errors and leaves the live config as it is. The next run uses the new config; there is nothing to restart.
+
+`config.json` is readable by root only, since it can hold `alarms.heartbeat_url`; systemd gives the services a private copy. `newsagent-apply-config` keeps the mode of an existing file. If yours is still readable by everyone, see [Upgrade](setup.md#upgrade).
 
 ## Config reference
 

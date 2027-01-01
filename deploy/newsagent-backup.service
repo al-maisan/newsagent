@@ -5,8 +5,11 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/newsagent -config /etc/newsagent/config.json backup
+ExecStart=/usr/local/bin/newsagent -config ${CREDENTIALS_DIRECTORY}/config.json backup
 EnvironmentFile=/etc/newsagent/secrets.env
+# A private copy, so the file itself can be readable by root only. Not %d:
+# systemd before 250 (Ubuntu 22.04) does not know it.
+LoadCredential=config.json:/etc/newsagent/config.json
 User=newsagent
 DynamicUser=yes
 StateDirectory=newsagent

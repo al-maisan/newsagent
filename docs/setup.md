@@ -190,6 +190,14 @@ Each item still appears in one message only, so the 08:00 digest then holds the 
 
 **From a version that used twitterapi.io (v0.9.1 or older), with `xsearch.enabled`:** twitterapi.io shut down on 2026-12-19. Add `SOCIALDATA_API_KEY` to `/etc/newsagent/secrets.env` *before* installing the new binary. Without it the config is invalid and no newsagent command runs, digests included. `config.json` stays as it is, and the saved read position is kept. Once the new version works, delete `TWITTERAPI_IO_KEY`.
 
+**From v0.10.0 or older:** the config file was readable by everyone on the host. The new units no longer need that. Once they are installed and a poll has worked, make the file and its backups readable by root only:
+
+```sh
+sudo chmod 0600 /etc/newsagent/config.json*
+```
+
+If you changed `ExecStart=` in a drop-in, pass `-config ${CREDENTIALS_DIRECTORY}/config.json` there first. To go back to older units, first run `sudo chmod 0644 /etc/newsagent/config.json`: they can't read the file otherwise.
+
 **With feedback on, from a version whose polls read the votes:** enable the [feedback timer](feedback.md#turn-it-on), or votes are no longer read.
 
 ## Moving from npm
@@ -209,7 +217,7 @@ sudo npm uninstall -g @anthropic-ai/claude-code; ls -l /usr/bin/claude /usr/loca
 `llm.claude_path` must be unset, `claude` or `/usr/bin/claude`; an npm-era path would break every run. This prints the line if it is set:
 
 ```sh
-grep -n claude_path /etc/newsagent/config.json
+sudo grep -n claude_path /etc/newsagent/config.json
 ```
 
 Then run the key, install and check commands of [step 2](#2-install-the-claude-code-cli-on-the-host). Finally, turn newsagent back on and run one poll inside the services' sandbox:
