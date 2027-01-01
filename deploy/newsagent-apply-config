@@ -23,7 +23,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 1' HUP INT TERM
 
-install -m 0644 "$candidate" "$tmp"
+# An existing config keeps its mode: units older than this script's read the
+# file as an unprivileged user and need 0644.
+mode=0600
+if [ -e "$live" ]; then
+	mode=$(stat -c %a -- "$live")
+fi
+install -m "$mode" "$candidate" "$tmp"
 systemd-run --quiet --pipe --wait --collect -p "EnvironmentFile=$secrets" \
 	"$binary" -config "$tmp" check
 

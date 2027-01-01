@@ -137,6 +137,8 @@ sudo systemd-run --quiet --pipe --wait --collect -p EnvironmentFile=/etc/newsage
 | Message | What to do |
 |---|---|
 | `read config: open /etc/newsagent/config.json: no such file or directory` | create the config, or pass `-config path` |
+| `status=243/CREDENTIALS` in the unit's log | `/etc/newsagent/config.json` is missing |
+| `read config: open /etc/newsagent/config.json: permission denied` | the file is root-only: run the command with `sudo`. In a unit's log: the unit is older than the file's mode, see [Upgrade](setup.md#upgrade) |
 | `parse config: json: unknown field "…"` | a key is misspelled or in the wrong block; compare with the [config reference](configuration.md#config-reference) |
 | `CLAUDE_CODE_OAUTH_TOKEN is missing (run: claude setup-token)` or `TELEGRAM_BOT_TOKEN is missing` | the secret is not in the environment: use the command above, or add it to `/etc/newsagent/secrets.env` |
 | `x is enabled but X_CONSUMER_KEY, … is missing` | add the four X secrets, or set `x.enabled` to `false` |

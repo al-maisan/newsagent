@@ -168,7 +168,7 @@ While a problem lasts the alarm is repeated every 6 hours (the daily cap once pe
 
 **Claude CLI.** It runs with every tool, MCP server and settings file disabled, and with a clean environment (so no `ANTHROPIC_API_KEY` can switch it to API billing).
 
-**Secrets and services.** Secrets come from the environment only, never from the config file. On the host they are in a root-only file. The systemd units run newsagent as an unprivileged dynamic user in a sandbox; only the failure alert runs as root, since it reads that file.
+**Secrets and services.** Secrets come from the environment only, never from the config file. On the host they are in a root-only file, and so is the config; systemd hands each service a private copy of it (`LoadCredential=`). The systemd units run newsagent as an unprivileged dynamic user in a sandbox; only the failure alert runs as root, since it reads those files.
 
 ## Reliability
 

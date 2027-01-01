@@ -73,8 +73,8 @@ exit 0
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o644 {
-			t.Fatalf("live mode = %v, want 0644", info.Mode().Perm())
+		if info.Mode().Perm() != 0o640 { // as before
+			t.Fatalf("live mode = %v, want 0640", info.Mode().Perm())
 		}
 		dirInfo, err := os.Stat(filepath.Dir(live))
 		if err != nil {
@@ -95,6 +95,23 @@ exit 0
 			if !strings.Contains(string(logged), want) {
 				t.Errorf("systemd-run args lack %q:\n%s", want, logged)
 			}
+		}
+	})
+
+	t.Run("first config is readable by root only", func(t *testing.T) {
+		dir := t.TempDir()
+		live := filepath.Join(dir, "config.json")
+		candidate := filepath.Join(dir, "candidate.json")
+		if err := os.WriteFile(candidate, []byte("new"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeScript(t, dir, "systemd-run", "#!/bin/sh\n")
+		env := append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "NEWSAGENT_CONFIG="+live)
+		if out, err := runScript(t, script, env, candidate); err != nil {
+			t.Fatalf("apply failed: %v\n%s", err, out)
+		}
+		if info, err := os.Stat(live); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("live config: %v %v, want mode 0600", info, err)
 		}
 	})
 
@@ -286,5 +303,33 @@ func TestNewsagentUnitsAlertOnFailure(t *testing.T) {
 		if !strings.Contains(string(b), "OnFailure=newsagent-alert@%n.service") {
 			t.Errorf("%s lacks OnFailure=newsagent-alert@%%n.service", filepath.Base(path))
 		}
+	}
+}
+
+// The config is root-only, so every service must get it from systemd.
+func TestServicesLoadConfigCredential(t *testing.T) {
+	units, err := filepath.Glob(filepath.Join("..", "..", "deploy", "newsagent-*.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, unit := range units {
+		if strings.Contains(unit, "@") {
+			continue // the alert runs as root
+		}
+		n++
+		b, err := os.ReadFile(unit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"\nLoadCredential=config.json:/etc/newsagent/config.json\n",
+			"\nExecStart=/usr/local/bin/newsagent -config ${CREDENTIALS_DIRECTORY}/config.json "} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("%s lacks %q", unit, want)
+			}
+		}
+	}
+	if n != 6 {
+		t.Errorf("%d services, want 6", n)
 	}
 }
