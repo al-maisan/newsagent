@@ -33,7 +33,7 @@ newsagent [-config path] [-days n] poll|digest|hourly|feedback|backup|eval|watch
 - `-days`: how many days `stats` shows, 1 to 30. Default: 30, as long as items are kept.
 - Flags go before the command.
 - Each run does one command and exits; the timers do the scheduling.
-- Exit code `0` on success, `1` on any error. A poll that only could not score because Claude is busy or at its usage limit counts as a success. Logs go to stderr (the journal under systemd).
+- Exit code `0` on success, `1` on any error. A poll that only could not score because Claude is busy or at its usage limit counts as a success, and so does a [vote check](feedback.md) during a short Telegram outage. Logs go to stderr (the journal under systemd).
 
 ## Everyday tasks
 

@@ -902,3 +902,71 @@ func TestDigestNearMisses(t *testing.T) {
 		t.Fatalf("near miss pending again: %+v %v", pending, err)
 	}
 }
+
+// A temporary Telegram error fails the run only if no vote check worked for
+// feedbackGrace; it is recorded either way. Other errors always fail it.
+func TestReadFeedbackTemporaryError(t *testing.T) {
+	temporary, conflict := &telegram.APIError{Code: 502}, &telegram.APIError{Code: 409}
+	for name, tc := range map[string]struct {
+		lastOK time.Duration // ago; 0: never
+		err    error
+		fails  bool
+	}{
+		"recent":            {time.Minute, temporary, false},
+		"just in time":      {feedbackGrace - time.Second, temporary, false},
+		"too old":           {feedbackGrace, temporary, true},
+		"never":             {0, temporary, true},
+		"clock was ahead":   {-time.Hour, temporary, true},
+		"conflict":          {time.Minute, conflict, true},
+		"unauthorized":      {time.Minute, &telegram.APIError{Code: 401}, true},
+		"other error":       {time.Minute, errors.New("bad result"), true},
+		"second page fails": {time.Minute, nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := newApp(t, &fakeModel{}, nil)
+			b := withFeedback(a)
+			clock := now.Add(-tc.lastOK)
+			a.Now = func() time.Time { return clock }
+			if tc.lastOK != 0 {
+				if err := a.ReadFeedback(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ok := clock.Unix()
+			clock = now
+			b.err = tc.err
+			if tc.err == nil {
+				a.Feedback.Updates = func(_ context.Context, offset int64) ([]telegram.Update, error) {
+					if offset == 0 {
+						return []telegram.Update{react(1, 101, reader, "", "👍")}, nil
+					}
+					return nil, temporary
+				}
+			}
+			if err := a.ReadFeedback(context.Background()); (err != nil) != tc.fails {
+				t.Fatalf("err %v, want failure %v", err, tc.fails)
+			}
+			last, err := a.Store.Get(context.Background(), kvLastFeedback)
+			if err != nil || tc.lastOK != 0 && parseUnix(last) != ok || tc.lastOK == 0 && last != "" {
+				t.Errorf("last success %q, want unchanged (%v)", last, err)
+			}
+			if rec, err := a.Store.Get(context.Background(), kvLastError); err != nil || !strings.Contains(rec, `"run":"feedback"`) {
+				t.Errorf("error not recorded: %q %v", rec, err)
+			}
+		})
+	}
+}
+
+// Database errors fail the run at once.
+func TestReadFeedbackStoreErrorAfterSuccess(t *testing.T) {
+	a, _ := newApp(t, &fakeModel{}, nil)
+	b := withFeedback(a)
+	if err := a.ReadFeedback(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	b.pages[0] = []telegram.Update{react(1, 101, reader, "", "👍")}
+	a.Store.Close()
+	if err := a.ReadFeedback(context.Background()); err == nil {
+		t.Fatal("want store error")
+	}
+}

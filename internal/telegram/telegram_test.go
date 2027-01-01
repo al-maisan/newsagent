@@ -382,3 +382,37 @@ func TestSilent(t *testing.T) {
 		t.Fatalf("disable_notification: %v", got)
 	}
 }
+
+func TestIsTemporary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer http.HandlerFunc
+		want   bool
+	}{
+		"429":        {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(429); w.Write([]byte(`{"ok":false}`)) }, true},
+		"502":        {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(502); w.Write([]byte(`{"ok":false}`)) }, true},
+		"proxy page": {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(504); w.Write([]byte(`<html>`)) }, true},
+		"timeout":    {func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }, true},
+		"cut off": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "99")
+			w.Write([]byte(`{"ok"`))
+		}, true},
+		"400":          {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(400); w.Write([]byte(`{"ok":false}`)) }, false},
+		"401":          {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401); w.Write([]byte(`{"ok":false}`)) }, false},
+		"409":          {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(409); w.Write([]byte(`{"ok":false}`)) }, false},
+		"no JSON":      {func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`hi`)) }, false},
+		"wrong result": {func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`{"ok":true,"result":1}`)) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.answer)
+			defer srv.Close()
+			c := &Client{HTTP: &http.Client{Timeout: 300 * time.Millisecond}, BaseURL: srv.URL, Token: "SECRET123", ChatID: "1"}
+			_, err := c.Updates(context.Background(), 0)
+			if err == nil || IsTemporary(err) != tc.want || strings.Contains(err.Error(), "SECRET123") {
+				t.Errorf("err %v, temporary %v, want %v", err, IsTemporary(err), tc.want)
+			}
+		})
+	}
+	if IsTemporary(nil) || IsTemporary(errors.New("x")) {
+		t.Error("nil and other errors are not temporary")
+	}
+}

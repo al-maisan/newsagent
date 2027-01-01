@@ -94,6 +94,10 @@ const maxVoteLines = 20
 // countedReaction is set on a numbered vote that counted.
 const countedReaction = "👌"
 
+// feedbackGrace is how long vote checks may fail on temporary Telegram errors
+// before a run fails (and its systemd unit sends an alert).
+const feedbackGrace = 15 * time.Minute
+
 // ReadFeedback applies the reader's new votes (nil Feedback: nothing to do).
 // The feedback command runs it every minute; nothing else may read the
 // bot's updates. Each page of updates is confirmed to Telegram (by asking
@@ -101,13 +105,21 @@ const countedReaction = "👌"
 // loses a vote. Telegram's own confirmation is the read position: update
 // ids may jump after a week without updates, so a stored offset could skip
 // new ones. Button clicks are answered only after their page's votes are
-// stored.
+// stored. A temporary Telegram error is recorded, but only logged as a warning
+// while the last successful check is less than feedbackGrace old: the next run
+// reads the votes.
 func (a *App) ReadFeedback(ctx context.Context) (err error) {
 	f := a.Feedback
 	if f == nil {
 		return nil
 	}
-	defer func() { a.finishRun(ctx, "feedback", err) }()
+	defer func() {
+		a.finishRun(ctx, "feedback", err)
+		if telegram.IsTemporary(err) && a.feedbackWorked(ctx) {
+			slog.Warn("votes not read, the next run tries again", "err", err)
+			err = nil
+		}
+	}()
 	var offset int64
 	counts := map[store.VoteResult]int{}
 	clicks := clickStats{}
@@ -160,6 +172,20 @@ func (a *App) ReadFeedback(ctx context.Context) (err error) {
 			"click_calls_skipped", clicks.skipped)
 	}
 	return nil
+}
+
+// feedbackWorked reports whether a vote check succeeded in the last
+// feedbackGrace.
+func (a *App) feedbackWorked(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
+	defer cancel()
+	v, err := a.Store.Get(ctx, kvLastFeedback)
+	if err != nil {
+		slog.Warn("feedback: read last success", "err", err)
+		return false
+	}
+	age := a.Now().Sub(time.Unix(parseUnix(v), 0))
+	return age >= 0 && age < feedbackGrace
 }
 
 // click is a button click (queryID set) or a numbered reply (replyID set)
