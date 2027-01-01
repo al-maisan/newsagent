@@ -92,3 +92,9 @@ make ci
 ```
 
 The tests need no network and no accounts: local fakes stand in for the sources, the Claude CLI and Telegram. Keep the docs in step with the code: config keys in [docs/configuration.md](docs/configuration.md), behaviour in [docs/how-it-works.md](docs/how-it-works.md).
+
+## License
+
+Copyright (C) 2026 Muharem Hrnjadovic. newsagent is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`) and comes without any warranty.
+
+The binary also contains other projects' code, under their own licenses: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
