@@ -44,7 +44,7 @@ Right after an upgrade from a version without line numbers, numbered votes don't
 - **Buttons:** newsagent answers the tap ("Saved 👍", "Saved 👎" or "Not counted") and marks the button with a ✓. Telegram may stop waiting before the answer comes; the ✓ is what counts. A later tap moves the ✓; a reaction or reply doesn't.
 - **Numbered votes** get a 👌 reaction.
 - A vote is stored before it is confirmed, so a failed confirmation never loses a vote. Each confirmation gets at most 5 seconds and is skipped when less than 20 of the run's 45 seconds are left.
-- If reading votes fails, the run fails and logs `feedback:`. Votes not stored yet are read again a minute later. Reading a vote twice gives the same result.
+- If reading votes fails, the run fails and logs `feedback:`. If Telegram is only briefly unavailable (timeout, network error, rate limit, server error), the run logs a warning and counts as a success, unless no check has worked for 15 minutes. Votes not stored yet are read again a minute later. Reading a vote twice gives the same result.
 
 ## If votes have no effect
 

@@ -140,7 +140,7 @@ func (c *Client) call(ctx context.Context, method string, body any, maxBytes int
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return nil, fmt.Errorf("telegram: %w", err)
+		return nil, &networkError{fmt.Errorf("telegram: %w", err)}
 	}
 	defer resp.Body.Close()
 	var r struct {
@@ -151,9 +151,13 @@ func (c *Client) call(ctx context.Context, method string, body any, maxBytes int
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err := json.Unmarshal(raw, &r); err != nil {
-		return nil, fmt.Errorf("telegram: http %d: bad response", resp.StatusCode)
+		err = fmt.Errorf("telegram: http %d: bad response", resp.StatusCode)
+		if rerr != nil || temporaryStatus(resp.StatusCode) { // cut off, or a proxy's error page
+			return nil, &networkError{err}
+		}
+		return nil, err
 	}
 	if !r.OK {
 		return nil, &APIError{Code: resp.StatusCode, Description: r.Description, RetryAfter: r.Parameters.RetryAfter}
@@ -314,6 +318,21 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("telegram: http %d: %s", e.Code, e.Description)
+}
+
+// networkError is a request that got no usable answer from the Bot API.
+type networkError struct{ error }
+
+func (e *networkError) Unwrap() error { return e.error }
+
+func temporaryStatus(code int) bool { return code == http.StatusTooManyRequests || code >= 500 }
+
+// IsTemporary reports whether the same call may work later: no usable answer
+// (timeout, network error), a rate limit or a server error.
+func IsTemporary(err error) bool {
+	var ne *networkError
+	var ae *APIError
+	return errors.As(err, &ne) || errors.As(err, &ae) && temporaryStatus(ae.Code)
 }
 
 // rejections are Bot API errors caused by the message itself.
