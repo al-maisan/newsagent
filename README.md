@@ -95,6 +95,6 @@ The tests need no network and no accounts: local fakes stand in for the sources,
 
 ## License
 
-Copyright (C) 2026 Muharem Hrnjadovic. newsagent is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`) and comes without any warranty.
+Copyright (C) 2026 Muharem Hrnjadovic. newsagent is free software: you can redistribute it and/or modify it under the terms of the [GNU Affero General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version (`AGPL-3.0-or-later`). It comes without any warranty.
 
 The binary also contains other projects' code, under their own licenses: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
