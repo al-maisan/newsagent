@@ -83,7 +83,7 @@ make build && scp newsagent deploy/* myhost:/tmp/
 
 For Linux amd64, static, with signed checksums; no Go needed.
 
-**Release v0.9.1 is older than this page.** It has no `backup`, `eval`, `watchdog`, `status` and `stats` commands, no alert units and no `newsagent-apply-config`, so step 4 fails with it. It also reads `xsearch` through twitterapi.io, which has shut down. Build from source, or use v0.9.1 with [its own setup page](https://github.com/al-maisan/newsagent/blob/v0.9.1/docs/setup.md). In general, use a release with the docs of its tag.
+Use a release with the docs of its tag: this page describes `main`, which can be newer. v0.9.1 and older don't work with this page.
 
 Download the three files of the [release](https://github.com/al-maisan/newsagent/releases/latest) (`newsagent-<version>-linux-amd64`, `SHA256SUMS`, `SHA256SUMS.asc`) into a checkout of this repository. Import the maintainer's public key once:
 
@@ -100,16 +100,16 @@ gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS
 - `gpg` must print `Good signature`, and its `using RSA key` line must show `753B6ECF2B458FF3D19D568C1E0A288397AE739E`. It also warns `This key is not certified with a trusted signature!`. That is expected with a freshly imported key: the fingerprint is what you check.
 - `sha256sum` must print `OK`.
 
-Then switch the checkout to the same version, so `deploy/` matches the binary, and give the file its name (put your version in place of `v0.9.1`):
+Then switch the checkout to the same version, so `deploy/` matches the binary, and give the file its name (put your version in place of `v0.10.0`):
 
 ```sh
-VERSION=v0.9.1; git checkout "$VERSION" && install -m 0755 "newsagent-$VERSION-linux-amd64" newsagent
+VERSION=v0.10.0; git checkout "$VERSION" && install -m 0755 "newsagent-$VERSION-linux-amd64" newsagent
 ```
 
 Or build the release with `go install` instead of downloading it. Without `CGO_ENABLED=0` the binary is dynamically linked and may not run on a host with an older C library:
 
 ```sh
-VERSION=v0.9.1; git checkout "$VERSION" && GOBIN="$PWD" CGO_ENABLED=0 go install "github.com/al-maisan/newsagent/cmd/newsagent@$VERSION"
+VERSION=v0.10.0; git checkout "$VERSION" && GOBIN="$PWD" CGO_ENABLED=0 go install "github.com/al-maisan/newsagent/cmd/newsagent@$VERSION"
 ```
 
 Copy the files to `/tmp/` on the host as above, without `make build`.
